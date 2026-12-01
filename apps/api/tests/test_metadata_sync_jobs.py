@@ -393,3 +393,265 @@ def test_doris_sync_job_persists_unique_and_aggregate_keys_to_modeling_input(cli
         assert payload["dup_logs"]["primary_key"] == []
     finally:
         engine.dispose()
+
+
+def test_doris_falls_back_to_show_full_columns_for_blank_column_key(tmp_path):
+    from ontofoundry_api.services.metadata_catalog import read_doris_table
+
+    class FakeResult:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def mappings(self):
+            return self
+
+        def all(self):
+            return self._rows
+
+    class FakeDorisConn:
+        def __init__(self, inner):
+            self._inner = inner
+            self.info = {"source_kind": "doris"}
+
+        def execute(self, *args, **kwargs):
+            return self._inner.execute(*args, **kwargs)
+
+        def exec_driver_sql(self, sql):
+            assert sql.startswith("SHOW FULL COLUMNS FROM")
+            return FakeResult([
+                {"Field": "order_id", "Type": "bigint(20)", "Key": "UNI"},
+                {"Field": "amount", "Type": "decimalv3(10, 2)", "Key": ""},
+            ])
+
+    engine = _doris_engine(
+        tmp_path / "doris_blank_key.db",
+        [{"s": "fiction_dw", "t": "uniq_orders", "kind": "BASE TABLE", "c": "订单宽表"}],
+        [
+            {"s": "fiction_dw", "t": "uniq_orders", "col": "order_id", "ct": "bigint(20)", "dt": "bigint", "null": "NO", "comment": "订单号", "key": "", "pos": 1},
+            {"s": "fiction_dw", "t": "uniq_orders", "col": "amount", "ct": "decimalv3(10, 2)", "dt": "decimalv3", "null": "YES", "comment": "金额", "key": "", "pos": 2},
+        ],
+    )
+    try:
+        with engine.connect() as raw:
+            table = read_doris_table(FakeDorisConn(raw), "fiction_dw", "uniq_orders", "t")
+            assert table["primary_key"] == ["order_id"]
+            assert [(c["name"], c["primary_key"]) for c in table["columns"]] == [
+                ("order_id", True),
+                ("amount", False),
+            ]
+    finally:
+        engine.dispose()
+
+
+def test_doris_show_full_columns_yes_no_respects_table_model(tmp_path):
+    """Official Doris SHOW FULL COLUMNS reports Key=YES/NO across all models;
+    only UNIQUE/AGGREGATE/PRIMARY tables produce primary keys, never DUPLICATE."""
+    from ontofoundry_api.services.metadata_catalog import read_doris_table
+
+    class FakeResult:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def mappings(self):
+            return self
+
+        def all(self):
+            return self._rows
+
+        def first(self):
+            return self._rows[0] if self._rows else None
+
+    class FakeDorisConn:
+        def __init__(self, inner, full_cols, ddls):
+            self._inner = inner
+            self._full_cols = full_cols
+            self._ddls = ddls
+            self.info = {"source_kind": "doris"}
+
+        def execute(self, *args, **kwargs):
+            return self._inner.execute(*args, **kwargs)
+
+        def exec_driver_sql(self, sql):
+            if sql.startswith("SHOW FULL COLUMNS FROM"):
+                for name, rows in self._full_cols.items():
+                    if f"`{name}`" in sql:
+                        return FakeResult(rows)
+            if sql.startswith("SHOW CREATE TABLE"):
+                for name, ddl in self._ddls.items():
+                    if f"`{name}`" in sql:
+                        if isinstance(ddl, Exception):
+                            raise ddl
+                        return FakeResult([{"Table": name, "Create Table": ddl}])
+            raise RuntimeError(f"unexpected sql: {sql}")
+
+    engine = _doris_engine(
+        tmp_path / "doris_yes_no.db",
+        [
+            {"s": "fiction_dw", "t": "t_agg", "kind": "BASE TABLE", "c": "聚合表"},
+            {"s": "fiction_dw", "t": "t_agg_no_ddl", "kind": "BASE TABLE", "c": "无DDL权限聚合表"},
+            {"s": "fiction_dw", "t": "t_uniq", "kind": "BASE TABLE", "c": "唯一模型表"},
+            {"s": "fiction_dw", "t": "t_dup", "kind": "BASE TABLE", "c": "明细排序表"},
+            {"s": "fiction_dw", "t": "t_dup_no_ddl", "kind": "BASE TABLE", "c": "无DDL权限明细表"},
+        ],
+        [
+            {"s": "fiction_dw", "t": "t_agg", "col": "k1", "ct": "tinyint", "dt": "tinyint", "null": "YES", "comment": "", "key": "", "pos": 1},
+            {"s": "fiction_dw", "t": "t_agg", "col": "k2", "ct": "decimalv3(10, 2)", "dt": "decimalv3", "null": "YES", "comment": "", "key": "", "pos": 2},
+            {"s": "fiction_dw", "t": "t_agg", "col": "v1", "ct": "char(10)", "dt": "char", "null": "YES", "comment": "", "key": "", "pos": 3},
+            {"s": "fiction_dw", "t": "t_agg", "col": "v2", "ct": "int", "dt": "int", "null": "YES", "comment": "", "key": "", "pos": 4},
+            {"s": "fiction_dw", "t": "t_agg_no_ddl", "col": "k1", "ct": "tinyint", "dt": "tinyint", "null": "YES", "comment": "", "key": "", "pos": 1},
+            {"s": "fiction_dw", "t": "t_agg_no_ddl", "col": "k2", "ct": "decimalv3(10, 2)", "dt": "decimalv3", "null": "YES", "comment": "", "key": "", "pos": 2},
+            {"s": "fiction_dw", "t": "t_agg_no_ddl", "col": "v1", "ct": "char(10)", "dt": "char", "null": "YES", "comment": "", "key": "", "pos": 3},
+            {"s": "fiction_dw", "t": "t_uniq", "col": "tenant_id", "ct": "bigint", "dt": "bigint", "null": "NO", "comment": "", "key": "", "pos": 1},
+            {"s": "fiction_dw", "t": "t_uniq", "col": "order_id", "ct": "bigint", "dt": "bigint", "null": "NO", "comment": "", "key": "", "pos": 2},
+            {"s": "fiction_dw", "t": "t_uniq", "col": "amount", "ct": "decimalv3(10, 2)", "dt": "decimalv3", "null": "YES", "comment": "", "key": "", "pos": 3},
+            {"s": "fiction_dw", "t": "t_dup", "col": "event_date", "ct": "datev2", "dt": "datev2", "null": "NO", "comment": "", "key": "", "pos": 1},
+            {"s": "fiction_dw", "t": "t_dup", "col": "event_id", "ct": "bigint", "dt": "bigint", "null": "NO", "comment": "", "key": "", "pos": 2},
+            {"s": "fiction_dw", "t": "t_dup_no_ddl", "col": "event_date", "ct": "datev2", "dt": "datev2", "null": "NO", "comment": "", "key": "", "pos": 1},
+            {"s": "fiction_dw", "t": "t_dup_no_ddl", "col": "event_id", "ct": "bigint", "dt": "bigint", "null": "NO", "comment": "", "key": "", "pos": 2},
+        ],
+    )
+    agg_rows = [
+        {"Field": "k1", "Type": "tinyint", "Key": "YES", "Extra": ""},
+        {"Field": "k2", "Type": "decimalv3(10, 2)", "Key": "YES", "Extra": ""},
+        {"Field": "v1", "Type": "char(10)", "Key": "NO", "Extra": "REPLACE"},
+        {"Field": "v2", "Type": "int", "Key": "NO", "Extra": "SUM"},
+    ]
+    full_cols = {
+        "t_agg": agg_rows,
+        "t_agg_no_ddl": agg_rows[:3],
+        "t_uniq": [
+            {"Field": "tenant_id", "Type": "bigint", "Key": "YES", "Extra": ""},
+            {"Field": "order_id", "Type": "bigint", "Key": "YES", "Extra": ""},
+            {"Field": "amount", "Type": "decimalv3(10, 2)", "Key": "NO", "Extra": ""},
+        ],
+        "t_dup": [
+            {"Field": "event_date", "Type": "datev2", "Key": "YES", "Extra": ""},
+            {"Field": "event_id", "Type": "bigint", "Key": "NO", "Extra": ""},
+        ],
+        "t_dup_no_ddl": [
+            {"Field": "event_date", "Type": "datev2", "Key": "YES", "Extra": ""},
+            {"Field": "event_id", "Type": "bigint", "Key": "NO", "Extra": ""},
+        ],
+    }
+    ddls = {
+        "t_agg": "CREATE TABLE `t_agg` (`k1` tinyint, `k2` decimalv3(10, 2), `v1` char(10) REPLACE, `v2` int SUM) ENGINE=OLAP AGGREGATE KEY(`k1`, `k2`)",
+        "t_agg_no_ddl": PermissionError("SHOW CREATE TABLE denied"),
+        "t_uniq": "CREATE TABLE `t_uniq` (`tenant_id` bigint, `order_id` bigint, `amount` decimalv3(10, 2)) ENGINE=OLAP UNIQUE KEY(`tenant_id`, `order_id`)",
+        "t_dup": "CREATE TABLE `t_dup` (`event_date` datev2, `event_id` bigint) ENGINE=OLAP DUPLICATE KEY(`event_date`)",
+        "t_dup_no_ddl": PermissionError("SHOW CREATE TABLE denied"),
+    }
+    try:
+        with engine.connect() as raw:
+            conn = FakeDorisConn(raw, full_cols, ddls)
+            assert read_doris_table(conn, "fiction_dw", "t_agg", "t")["primary_key"] == ["k1", "k2"]
+            assert read_doris_table(conn, "fiction_dw", "t_agg_no_ddl", "t")["primary_key"] == ["k1", "k2"]
+            assert read_doris_table(conn, "fiction_dw", "t_uniq", "t")["primary_key"] == ["tenant_id", "order_id"]
+            assert read_doris_table(conn, "fiction_dw", "t_dup", "t")["primary_key"] == []
+            assert read_doris_table(conn, "fiction_dw", "t_dup_no_ddl", "t")["primary_key"] == []
+    finally:
+        engine.dispose()
+
+
+def test_doris_describe_all_and_comment_containing_unique_key(tmp_path):
+    """DESCRIBE ALL reads structured IndexKeysType (ignoring rollups/comments),
+    and DDL fallback strips column comments so DUPLICATE KEY tables never false-positive."""
+    from ontofoundry_api.services.metadata_catalog import read_doris_table
+
+    class FakeResult:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def mappings(self):
+            return self
+
+        def all(self):
+            return self._rows
+
+        def first(self):
+            return self._rows[0] if self._rows else None
+
+    class FakeDorisConn:
+        def __init__(self, inner, desc_all, full_cols, ddls):
+            self._inner = inner
+            self._desc_all = desc_all
+            self._full_cols = full_cols
+            self._ddls = ddls
+            self.info = {"source_kind": "doris"}
+
+        def execute(self, *args, **kwargs):
+            return self._inner.execute(*args, **kwargs)
+
+        def exec_driver_sql(self, sql):
+            if sql.startswith("DESCRIBE "):
+                for name, rows in self._desc_all.items():
+                    if f"`{name}`" in sql:
+                        if isinstance(rows, Exception):
+                            raise rows
+                        return FakeResult(rows)
+            if sql.startswith("SHOW FULL COLUMNS FROM"):
+                for name, rows in self._full_cols.items():
+                    if f"`{name}`" in sql:
+                        return FakeResult(rows)
+            if sql.startswith("SHOW CREATE TABLE"):
+                for name, ddl in self._ddls.items():
+                    if f"`{name}`" in sql:
+                        return FakeResult([{"Table": name, "Create Table": ddl}])
+            raise RuntimeError(f"unexpected sql: {sql}")
+
+    engine = _doris_engine(
+        tmp_path / "doris_desc_all.db",
+        [
+            {"s": "fiction_dw", "t": "t_desc_agg", "kind": "BASE TABLE", "c": "结构化聚合表"},
+            {"s": "fiction_dw", "t": "t_desc_dup", "kind": "BASE TABLE", "c": "结构化明细表"},
+            {"s": "fiction_dw", "t": "t_dup_comment", "kind": "BASE TABLE", "c": "注释含UNIQUE关键字的明细表"},
+        ],
+        [
+            {"s": "fiction_dw", "t": "t_desc_agg", "col": "k1", "ct": "int", "dt": "int", "null": "NO", "comment": "", "key": "", "pos": 1},
+            {"s": "fiction_dw", "t": "t_desc_agg", "col": "k2", "ct": "varchar(32)", "dt": "varchar", "null": "NO", "comment": "", "key": "", "pos": 2},
+            {"s": "fiction_dw", "t": "t_desc_agg", "col": "v1", "ct": "bigint", "dt": "bigint", "null": "YES", "comment": "", "key": "", "pos": 3},
+            {"s": "fiction_dw", "t": "t_desc_dup", "col": "order_id", "ct": "bigint", "dt": "bigint", "null": "NO", "comment": "旧版使用 UNIQUE KEY(order_id)", "key": "", "pos": 1},
+            {"s": "fiction_dw", "t": "t_desc_dup", "col": "payload", "ct": "string", "dt": "string", "null": "YES", "comment": "", "key": "", "pos": 2},
+            {"s": "fiction_dw", "t": "t_dup_comment", "col": "order_id", "ct": "bigint", "dt": "bigint", "null": "NO", "comment": "旧版使用 UNIQUE KEY(order_id)", "key": "", "pos": 1},
+            {"s": "fiction_dw", "t": "t_dup_comment", "col": "payload", "ct": "string", "dt": "string", "null": "YES", "comment": "", "key": "", "pos": 2},
+        ],
+    )
+    desc_all = {
+        "t_desc_agg": [
+            {"IndexName": "t_desc_agg", "IndexKeysType": "AGG_KEYS", "Field": "k1", "Key": "true", "Visible": "true"},
+            {"IndexName": "", "IndexKeysType": "", "Field": "k2", "Key": "true", "Visible": "true"},
+            {"IndexName": "", "IndexKeysType": "", "Field": "v1", "Key": "false", "Visible": "true"},
+            {"IndexName": "", "IndexKeysType": "", "Field": "", "Key": "", "Visible": ""},
+            {"IndexName": "mv_rollup", "IndexKeysType": "AGG_KEYS", "Field": "v1", "Key": "true", "Visible": "true"},
+        ],
+        "t_desc_dup": [
+            {"IndexName": "t_desc_dup", "IndexKeysType": "DUP_KEYS", "Field": "order_id", "Key": "true", "Visible": "true"},
+            {"IndexName": "", "IndexKeysType": "", "Field": "payload", "Key": "false", "Visible": "true"},
+        ],
+        "t_dup_comment": RuntimeError("DESCRIBE ALL unsupported"),
+    }
+    full_cols = {
+        "t_desc_agg": [],
+        "t_desc_dup": [],
+        "t_dup_comment": [
+            {"Field": "order_id", "Type": "bigint", "Key": "YES", "Extra": ""},
+            {"Field": "payload", "Type": "string", "Key": "NO", "Extra": ""},
+        ],
+    }
+    ddls = {
+        "t_dup_comment": (
+            "CREATE TABLE `t_dup_comment` (\n"
+            "  `order_id` bigint NOT NULL COMMENT '旧版使用 UNIQUE KEY(order_id)',\n"
+            "  `payload` string NULL COMMENT 'AGGREGATE KEY(payload)'\n"
+            ") ENGINE=OLAP\n"
+            "DUPLICATE KEY(`order_id`)\n"
+            "COMMENT '说明里也有 UNIQUE KEY(order_id)'"
+        ),
+    }
+    try:
+        with engine.connect() as raw:
+            conn = FakeDorisConn(raw, desc_all, full_cols, ddls)
+            assert read_doris_table(conn, "fiction_dw", "t_desc_agg", "t")["primary_key"] == ["k1", "k2"]
+            assert read_doris_table(conn, "fiction_dw", "t_desc_dup", "t")["primary_key"] == []
+            assert read_doris_table(conn, "fiction_dw", "t_dup_comment", "t")["primary_key"] == []
+    finally:
+        engine.dispose()

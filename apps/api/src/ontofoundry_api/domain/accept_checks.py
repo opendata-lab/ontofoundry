@@ -61,18 +61,29 @@ def _touched_types(draft: CoreDraft, changes: list[Change]) -> set[UUID]:
     return found
 
 
-def _unsynced(index, dataset_id, used=()) -> str | None:
-    """The dataset's name when its columns, or the types of the columns used,
-    are unknown: then nothing that reads it can be verified (AC-04, AC-10)."""
+def _column_issues(index, dataset_id, label: str, used=()) -> list[str]:
+    """Issues when a dataset has no synced columns, is missing a used column,
+    or a used column has an unsupported physical type (AC-04, AC-10)."""
     from ontofoundry_api.domain.validation import physical_value_kind
 
     dataset = index.datasets.get(UUID(str(dataset_id)))
     if dataset is None:
-        return None
-    kinds = {c.name: physical_value_kind(c.physical_type) for c in dataset.columns or []}
-    if not kinds or any(kinds.get(column) is None for column in used):
-        return dataset.name
-    return None
+        return []
+    if not dataset.columns:
+        return [f"{label}：请先同步数据集 {dataset.name} 的表结构，列无法验证"]
+    by_name = {c.name: c for c in dataset.columns}
+    found: list[str] = []
+    for column in sorted(set(used)):
+        meta = by_name.get(column)
+        if meta is None:
+            found.append(f"{label}：数据集 {dataset.name} 缺少列 {column}，请重新同步表结构或检查映射")
+        elif physical_value_kind(meta.physical_type) is None:
+            raw = (meta.physical_type or "").strip()
+            if not raw:
+                found.append(f"{label}：请先同步数据集 {dataset.name} 的表结构，列无法验证")
+            else:
+                found.append(f"{label}：数据集 {dataset.name} 的列 {column}（{raw}）类型暂不支持自动验证")
+    return found
 
 
 def definition_issues(draft: CoreDraft, changes: list[Change]) -> list[str]:
@@ -95,9 +106,7 @@ def definition_issues(draft: CoreDraft, changes: list[Change]) -> list[str]:
         for join in binding.link_bindings.values():  # relation tables read through this binding
             datasets.update({d: () for d in _dataset_ids(join.model_dump(mode="json")) if d not in datasets})
         for dataset_id, columns in datasets.items():
-            name = _unsynced(index, dataset_id, columns)
-            if name:
-                issues.append(f"{_label(obj)}：请先同步数据集 {name} 的表结构，列无法验证")
+            issues.extend(_column_issues(index, dataset_id, _label(obj), columns))
     metrics = {str(m.id): m.model_dump(mode="json") for m in draft.metrics}
     for change in changes:
         if change.after is None or change.kind not in ("metric", "link_type"):
@@ -111,9 +120,7 @@ def definition_issues(draft: CoreDraft, changes: list[Change]) -> list[str]:
         label = change.after.get("display_name") or change.after.get("name")
         what = "指标" if change.kind == "metric" else "关系"
         for dataset_id in sorted(found):
-            name = _unsynced(index, dataset_id)
-            if name:
-                issues.append(f"{what} {label}：请先同步数据集 {name} 的表结构，列无法验证")
+            issues.extend(_column_issues(index, dataset_id, f"{what} {label}"))
     return list(dict.fromkeys(issues))
 
 

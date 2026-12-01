@@ -151,9 +151,14 @@ def test_init_lists_every_table_with_candidates(tmp_path):
 
 
 def test_init_table_list_is_cut_at_whole_lines(tmp_path):
-    lines = table_summary.summary_lines(table_summary.load_tables(FIXTURES / "qinghe-tables.json"), limit=800)
+    loaded = table_summary.load_tables(FIXTURES / "qinghe-tables.json")
+    lines = table_summary.summary_lines(loaded, limit=800)
     assert lines[-1].startswith("…其余") and "--search-tables" in lines[-1]
     assert len("\n".join(lines[:-1]).encode()) <= 800
+    # Every truncated table's key and name still appear in the compact tail so none are invisible.
+    shown_text = "\n".join(lines)
+    for table in loaded:
+        assert f"{table['key']} {table['table_name']}" in shown_text
 
 
 

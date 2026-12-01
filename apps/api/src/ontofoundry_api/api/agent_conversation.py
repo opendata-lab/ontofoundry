@@ -111,10 +111,19 @@ class InteractionRequest(BaseModel):
     payload: dict[str, Any] = Field(default_factory=dict)
 
 
-def _submission_state(db, session_id) -> dict[str, Any]:
-    current = db.get(ModelingSessionRecord, session_id)
-    manifest = (current.run_manifest_json or {}) if current is not None else {}
-    return {k: manifest[k] for k in ("repair_used", "last_failed_sha256") if k in manifest}
+def _submission_state_from(manifest: dict[str, Any] | None) -> dict[str, Any]:
+    raw = manifest or {}
+    return {
+        k: raw[k]
+        for k in (
+            "repair_used",
+            "last_failed_sha256",
+            "no_changes",
+            "no_changes_reason",
+            "preserved_batch_id",
+        )
+        if k in raw
+    }
 
 
 def run_mcp_access(
@@ -125,6 +134,7 @@ def run_mcp_access(
     return {
         "url": f"{base}/api/v1/workspaces/{workspace_id}/mcp",
         "submit_url": f"{base}/api/v1/workspaces/{workspace_id}/sessions/{session_id}/proposals",
+        "no_change_url": f"{base}/api/v1/workspaces/{workspace_id}/sessions/{session_id}/no-change",
         "version_id": item.base_version_id,
         "credential": issue_run_credential(
             settings.session_secret,
@@ -687,43 +697,69 @@ async def send_message(
 
     status = to_run_status(upstream_status)
     try:
-        with request.app.state.session_factory() as success_db:
-            claimed = success_db.execute(
-                update(ModelingSessionRecord)
-                .where(
-                    ModelingSessionRecord.id == item.id,
-                    ModelingSessionRecord.dataagent_run_token == run_token,
-                    ModelingSessionRecord.task_status == "submitting",
+        from ontofoundry_api.services.session_gate import lock_session as lock_for_register
+
+        claimed_ok = False
+        for _ in range(3):
+            with request.app.state.session_factory() as success_db:
+                locked = lock_for_register(success_db, workspace_id, item.id, allow_abandoned=True)
+                if locked.dataagent_run_token != run_token or locked.task_status != "submitting":
+                    claimed_ok = False
+                    break
+                expected_updated_at = locked.updated_at
+                expected_result_state = locked.result_state
+                # Read callback state under the session lock, and guard the UPDATE
+                # with CAS on (updated_at, result_state) so even engines without row
+                # locks (SQLite in tests) retry instead of overwriting a fast callback.
+                sub_state = _submission_state_from(locked.run_manifest_json)
+                already_settled = (
+                    bool(sub_state.get("no_changes"))
+                    or submitted_batch(success_db, workspace_id, item.id, run_token) is not None
                 )
-                .values(
-                    task_status=status,
-                    task_detail=_detail(upstream_status),
-                    dataagent_topic_id=topic_id,
-                    dataagent_task_id=task_id,
-                    dataagent_task_mode=mode,
-                    uploaded_material_ids=sorted(uploaded_ids | set(newly_uploaded)),
-                    run_manifest_json={
+                values: dict[str, Any] = {
+                    "task_status": status,
+                    "dataagent_topic_id": topic_id,
+                    "dataagent_task_id": task_id,
+                    "dataagent_task_mode": mode,
+                    "uploaded_material_ids": sorted(uploaded_ids | set(newly_uploaded)),
+                    "run_manifest_json": {
                         **manifest,
-                        # An agent may submit before its task is registered.
-                        **_submission_state(success_db, item.id),
+                        **sub_state,
                         "materials": [m for m in material_indices],
                     },
-                    updated_at=utc_now(),
-                )
-            )
-            if claimed.rowcount == 1:
-                # A fast agent can submit before its task id is recorded.
-                success_db.execute(
-                    update(ProposalBatchRecord)
+                    "updated_at": utc_now(),
+                }
+                if not already_settled:
+                    values["task_detail"] = _detail(upstream_status)
+                else:
+                    values["last_result_task_id"] = task_id
+                claimed = success_db.execute(
+                    update(ModelingSessionRecord)
                     .where(
-                        ProposalBatchRecord.session_id == item.id,
-                        ProposalBatchRecord.run_token == run_token,
-                        ProposalBatchRecord.dataagent_task_id.is_(None),
+                        ModelingSessionRecord.id == item.id,
+                        ModelingSessionRecord.dataagent_run_token == run_token,
+                        ModelingSessionRecord.task_status == "submitting",
+                        ModelingSessionRecord.updated_at == expected_updated_at,
+                        ModelingSessionRecord.result_state == expected_result_state,
                     )
-                    .values(dataagent_task_id=task_id)
+                    .values(**values)
                 )
-            success_db.commit()
-        if claimed.rowcount != 1:
+                if claimed.rowcount == 1:
+                    # A fast agent can submit before its task id is recorded.
+                    success_db.execute(
+                        update(ProposalBatchRecord)
+                        .where(
+                            ProposalBatchRecord.session_id == item.id,
+                            ProposalBatchRecord.run_token == run_token,
+                            ProposalBatchRecord.dataagent_task_id.is_(None),
+                        )
+                        .values(dataagent_task_id=task_id)
+                    )
+                    success_db.commit()
+                    claimed_ok = True
+                    break
+                success_db.rollback()
+        if not claimed_ok:
             # Another turn owns the session now. The task we just created is
             # real and running, and nothing local will ever reference it, so
             # cancel it rather than leave it burning budget unobserved.

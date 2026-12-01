@@ -4,8 +4,12 @@ The agent is still running when it submits, so every rejection reaches it as
 tool output it can fix; nothing is checked again after the run ends."""
 
 import logging
+from datetime import UTC, timedelta
+
+from sqlalchemy import select
 
 from ontofoundry_api.contracts.proposal_submit import (
+    NoChangeResponse,
     ProposalSubmitIssue,
     ProposalSubmitResponse,
 )
@@ -15,7 +19,7 @@ from ontofoundry_api.contracts.proposals import (
     RunContext,
     result_digest,
 )
-from ontofoundry_api.db_models import utc_now
+from ontofoundry_api.db_models import ProposalBatchRecord, utc_now
 from ontofoundry_api.services.changes import check_proposal
 from ontofoundry_api.services.errors import ServiceError
 from ontofoundry_api.services.material_store import discard_new_files, keep_new_files
@@ -94,12 +98,22 @@ def _round(manifest, digest):
     return used + int(bool(last) and last != digest)
 
 
+def _next_updated_at(previous):
+    """Ensure updated_at strictly advances even within one microsecond for CAS checks."""
+    now = utc_now()
+    if previous is None:
+        return now
+    prev_utc = previous.replace(tzinfo=UTC) if previous.tzinfo is None else previous.astimezone(UTC)
+    return now if now > prev_utc else prev_utc + timedelta(microseconds=1)
+
+
 def _record_rejection(db, workspace_id, session_id, digest):
     """Persist the round in its own transaction; the batch attempt rolled back."""
     session = lock_session(db, workspace_id, session_id)
     manifest = dict(session.run_manifest_json or {})
     used = _round(manifest, digest)
     session.run_manifest_json = {**manifest, "repair_used": used, "last_failed_sha256": digest}
+    session.updated_at = _next_updated_at(session.updated_at)
     db.commit()
     return used
 
@@ -146,6 +160,8 @@ def submit_result(db, settings, workspace_id, session_id, run_token, raw, *, act
             used = int((session.run_manifest_json or {}).get("repair_used") or 0)
             return _receipt(db, existing, used)
         return _rejected("RUN_ALREADY_SUBMITTED", "本轮已提交过不同内容的结果，不能再次提交")
+    if (session.run_manifest_json or {}).get("no_changes"):
+        return _rejected("RUN_ALREADY_SUBMITTED", "本轮已登记为仅答复，不能再提交提案结果")
     if session.task_status not in ACTIVE_RUN_STATUSES:
         return _rejected("RUN_NOT_ACTIVE", "本轮运行已结束，不能再提交结果")
     manifest = dict(session.run_manifest_json or {})
@@ -207,7 +223,63 @@ def submit_result(db, settings, workspace_id, session_id, run_token, raw, *, act
     # it only covers a submission made before the task id was registered.
     if session.dataagent_task_id:
         session.last_result_task_id = session.dataagent_task_id
-    session.updated_at = utc_now()
+    session.updated_at = _next_updated_at(session.updated_at)
     db.commit()
     keep_new_files(db)
     return receipt
+
+
+NO_CHANGE_DETAIL = "本轮仅作答复，未修改提案"
+
+
+def record_no_change(db, workspace_id, session_id, run_token, reason: str = "") -> NoChangeResponse:
+    """Record an explicit answer-only turn so reconcile_run settles cleanly without proposals."""
+    session = lock_session(db, workspace_id, session_id)
+    if session.dataagent_run_token != run_token:
+        return NoChangeResponse(
+            passed=False,
+            errors=[ProposalSubmitIssue(code="RUN_NOT_CURRENT", message="错误 [RUN_NOT_CURRENT]：本轮运行已不是会话的当前运行，请重新发起。")],
+        )
+    manifest = dict(session.run_manifest_json or {})
+    if manifest.get("no_changes"):
+        return NoChangeResponse(passed=True, detail=NO_CHANGE_DETAIL)
+    if submitted_batch(db, workspace_id, session_id, run_token) is not None:
+        return NoChangeResponse(
+            passed=False,
+            errors=[ProposalSubmitIssue(code="RUN_ALREADY_SUBMITTED", message="错误 [RUN_ALREADY_SUBMITTED]：本轮已提交过提案，不能再登记为仅答复。")],
+        )
+    if session.task_status not in ACTIVE_RUN_STATUSES or manifest.get("invalidated"):
+        return NoChangeResponse(
+            passed=False,
+            errors=[ProposalSubmitIssue(code="RUN_NOT_ACTIVE", message="错误 [RUN_NOT_ACTIVE]：本轮运行已结束，不能再登记仅答复。")],
+        )
+    latest_query = (
+        select(ProposalBatchRecord)
+        .where(
+            ProposalBatchRecord.workspace_id == workspace_id,
+            ProposalBatchRecord.session_id == session_id,
+        )
+        .order_by(ProposalBatchRecord.created_at.desc(), ProposalBatchRecord.id.desc())
+    )
+    if session.human_batch_id:
+        latest_query = latest_query.where(ProposalBatchRecord.id != session.human_batch_id)
+    if session.published_revision is not None:
+        latest_query = latest_query.where(
+            ProposalBatchRecord.source_session_revision >= session.published_revision
+        )
+    latest_batch = db.scalar(latest_query.limit(1))
+    cleaned = " ".join((reason or "").split())[:200]
+    session.run_manifest_json = {
+        **manifest,
+        "no_changes": True,
+        **({"no_changes_reason": cleaned} if cleaned else {}),
+        **({"preserved_batch_id": latest_batch.id} if latest_batch is not None else {}),
+    }
+    session.result_state = "done"
+    session.result_warnings = []
+    session.task_detail = NO_CHANGE_DETAIL
+    if session.dataagent_task_id:
+        session.last_result_task_id = session.dataagent_task_id
+    session.updated_at = _next_updated_at(session.updated_at)
+    db.commit()
+    return NoChangeResponse(passed=True, detail=NO_CHANGE_DETAIL)

@@ -56,6 +56,7 @@ def access_file(access: dict) -> dict:
     return {
         "url": access["url"],
         "submit_url": access["submit_url"],
+        **({"no_change_url": access["no_change_url"]} if access.get("no_change_url") else {}),
         "version_id": access["version_id"],
         "headers": {
             "Authorization": "Bearer " + access["credential"],

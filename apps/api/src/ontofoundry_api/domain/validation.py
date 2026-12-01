@@ -78,13 +78,13 @@ def physical_value_kind(physical_type: str | None) -> ValueKind | None:
         "year",  # MySQL YEAR is a four-digit integer
     }:
         return ValueKind.INTEGER
-    if name in {"decimal", "numeric", "number", "money"}:
+    if name in {"decimal", "decimalv2", "decimalv3", "numeric", "number", "money"}:
         return ValueKind.DECIMAL
     if name in {"float", "double", "real", "float4", "float8"}:
         return ValueKind.FLOAT
-    if name == "date":
+    if name in {"date", "datev2"}:
         return ValueKind.DATE
-    if name in {"datetime", "datetime2", "timestamp", "timestamptz"}:
+    if name in {"datetime", "datetime2", "datetimev2", "timestamp", "timestamptz"}:
         return ValueKind.DATETIME
     if name in {
         "char",

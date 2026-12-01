@@ -360,11 +360,85 @@ def platform_submit(pack, candidate, retry_command, origins=()):
     return False
 
 
+def platform_no_change(pack, reason, retry_command):
+    """Mark an answer-only turn on the platform without submitting a proposal batch."""
+    from urllib.error import HTTPError, URLError
+    from urllib.parse import urlsplit
+    from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+    class NoRedirect(HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    submit_file = pack.get("platform_check_file")
+    if not submit_file:
+        print(error("PLATFORM_SUBMIT_CONFIG_MISSING", "工作包没有平台提交配置", "未登记仅答复", "重新发起会话以获取运行凭据", retry=False))
+        return False
+    url, authorization = "", None
+    try:
+        config = json.loads(Path(submit_file).read_bytes())
+        url = config["no_change_url"]
+        parts = urlsplit(url)
+        if parts.scheme not in {"http", "https"} or not parts.netloc:
+            raise ValueError("登记地址无效")
+        authorization = config["headers"]["Authorization"]
+        request = Request(
+            url,
+            data=encode({"reason": reason or ""}),
+            method="POST",
+            headers={
+                "Authorization": authorization,
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+        )
+        with build_opener(NoRedirect()).open(request, timeout=30) as response:
+            report = json.load(response)
+        if (
+            not isinstance(report, dict)
+            or not isinstance(report.get("passed"), bool)
+            or not isinstance(report.get("errors", []), list)
+            or any(not isinstance(problem, dict) or not isinstance(problem.get("message"), str) for problem in report.get("errors", []))
+            or report["passed"] != (not report.get("errors", []))
+        ):
+            raise ValueError("平台未返回有效的登记结果")
+    except HTTPError as exc:
+        if exc.code < 500:
+            print(error("PLATFORM_SUBMIT_REJECTED", f"平台登记请求被拒绝（HTTP {exc.code}）", "未登记仅答复", "重新发起会话以获取有效运行凭据", retry=False))
+            return False
+        detail = submit_failure_detail(exc, url, authorization)
+        print(error("PLATFORM_SUBMIT_UNAVAILABLE", f"平台暂时不可达（HTTP {exc.code}；{detail}）", "未登记仅答复", f"稍后重试 {retry_command}"))
+        return False
+    except (OSError, ValueError, KeyError, TypeError, URLError) as exc:
+        detail = submit_failure_detail(exc, url, authorization)
+        print(error("PLATFORM_SUBMIT_UNAVAILABLE", f"平台登记未完成（{detail}）", "未登记仅答复", f"稍后重试 {retry_command}"))
+        return False
+    if report["passed"]:
+        print("本轮已登记为仅答复（未修改提案），请直接回答用户问题。")
+        return True
+    for problem in report.get("errors", []):
+        print(problem["message"])
+    return False
+
+
 def main():
     parser = HintParser(description="合并 modeling/parts/ 的片段并提交平台检查")
     parser.add_argument("--work-pack", required=True, help="本轮工作包（init_workflow 打印的路径）")
+    parser.add_argument("--no-changes", action="store_true", help="本轮仅解答疑问、不修改提案，向平台登记无改动结单")
+    parser.add_argument("--reason", default="", help="配合 --no-changes 使用，简述本轮仅答复的原因")
     parser.add_argument("fragments", nargs="*", help="片段文件、简称（01、01-types）或目录；省略时合并 modeling/parts/")
     args = parser.parse_args()
+    if args.no_changes:
+        retry_command = command("prepare_result.py", "--work-pack", args.work_pack, "--no-changes")
+        try:
+            pack = json.loads(Path(args.work_pack).read_bytes())
+        except FileNotFoundError:
+            print(error("FILE_NOT_FOUND", f"工作包 {args.work_pack} 不存在", "未登记仅答复", "路径照 init_workflow 打印的本轮工作包复制"))
+            return 1
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(error("INPUT_UNREADABLE", f"工作包 {args.work_pack} 无法使用（{type(exc).__name__}）", "未登记仅答复", retry=False))
+            return 1
+        return 0 if platform_no_change(pack, args.reason, retry_command) else 1
     if refusal := plan_not_approved():
         print(refusal)
         return 1

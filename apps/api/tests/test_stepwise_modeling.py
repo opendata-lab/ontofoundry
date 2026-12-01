@@ -120,6 +120,7 @@ def test_permission_mode_reaches_dataagent(client, fake_agent, settings, expecte
     workspace_url = f"{base}/api/v1/workspaces/{session['workspace_id']}"
     assert access["url"] == workspace_url + "/mcp"
     assert access["submit_url"] == workspace_url + f"/sessions/{session['id']}/proposals"
+    assert access["no_change_url"] == workspace_url + f"/sessions/{session['id']}/no-change"
     assert "needs_input_file" not in pack and "prior_plan_file" not in pack
     assert "待确认" not in prompts[-1]
     assert "工作流：modeling/" in prompts[-1]
@@ -244,3 +245,294 @@ def test_permanent_failure_records_only_workflow_excerpts_and_sizes(client, monk
     assert current.result_state == "failed_permanent"
     assert "没有产出提案" in current.task_detail
     assert current.draft_json == session["draft"]
+
+
+def test_no_change_turn_settles_done_and_preserves_pending_proposals(client):
+    from ontofoundry_api.services.run_credentials import RunGrant, issue
+
+    session, _ = proposals_run(client)
+    set_row(client, session["id"], task_status="running")
+    token = issue(
+        client.app.state.settings.session_secret,
+        RunGrant(
+            workspace_id=session["workspace_id"],
+            session_id=session["id"],
+            run_token=RUN_TOKEN,
+            version_id=session["base_version_id"],
+            user_id=session["created_by"],
+        ),
+    )
+    headers = {"Authorization": f"Bearer {token}"}
+    first = client.post(
+        ROOT + f"/sessions/{session['id']}/no-change",
+        json={"reason": "仅回答用户关于字段口径的疑问"},
+        headers=headers,
+    )
+    assert first.status_code == 200, first.text
+    assert first.json()["passed"] is True
+    assert "仅作答复" in first.json()["detail"]
+
+    # Idempotent retry succeeds; submitting proposals afterwards is rejected.
+    retry = client.post(
+        ROOT + f"/sessions/{session['id']}/no-change",
+        json={"reason": "重复调用"},
+        headers=headers,
+    )
+    assert retry.status_code == 200 and retry.json()["passed"] is True
+    late_submit = client.post(
+        ROOT + f"/sessions/{session['id']}/proposals",
+        json={"items": []},
+        headers=headers,
+    )
+    assert late_submit.status_code == 200 and late_submit.json()["passed"] is False
+    assert late_submit.json()["errors"][0]["code"] == "RUN_ALREADY_SUBMITTED"
+
+    # Reconciling after finish stays done instead of failing with failed_permanent.
+    set_row(client, session["id"], task_status="finished", last_result_task_id=None, result_state="pending")
+    assert reconcile(client, session["id"]) == "done"
+    current = row(client, session["id"])
+    assert current.result_state == "done"
+    assert "仅作答复" in current.task_detail
+
+
+def test_no_change_turn_keeps_existing_pending_batch_reviewable_and_survives_refresh(client, fake_agent):
+    from test_t4_proposal_decisions import create, decide, seed_batch
+
+    from ontofoundry_api.services.modeling_runs import _persist_task_projection
+    from ontofoundry_api.services.run_credentials import RunGrant, issue
+
+    session = create_session(client)
+    batch = seed_batch(
+        client,
+        session,
+        [
+            create("a", "object_type", {"name": "fiction_item_a", "display_name": "虚构甲"}),
+            create("b", "object_type", {"name": "fiction_item_b", "display_name": "虚构乙"}),
+            create("c", "object_type", {"name": "fiction_item_c", "display_name": "虚构丙"}),
+        ],
+    )
+    # Start a Q&A modeling turn while 3 proposals are pending.
+    manifest = send(client, session["id"])
+    run_token = manifest["run_token"]
+    current = row(client, session["id"])
+    token = issue(
+        client.app.state.settings.session_secret,
+        RunGrant(
+            workspace_id=session["workspace_id"],
+            session_id=session["id"],
+            run_token=run_token,
+            version_id=session["base_version_id"],
+            user_id=session["created_by"],
+        ),
+    )
+    headers = {"Authorization": f"Bearer {token}"}
+    res = client.post(
+        ROOT + f"/sessions/{session['id']}/no-change",
+        json={"reason": "解释待审提案"},
+        headers=headers,
+    )
+    assert res.status_code == 200 and res.json()["passed"] is True
+
+    # Normal status projection to finished must preserve the no-change task_detail.
+    assert (
+        _persist_task_projection(
+            client.app.state.session_factory,
+            session["id"],
+            task_id=current.dataagent_task_id,
+            upstream_status="finished",
+            detail="DataAgent 处理完成",
+        )
+        == "finished"
+    )
+    after_finish = row(client, session["id"])
+    assert after_finish.result_state == "done"
+    assert after_finish.task_detail == "本轮仅作答复，未修改提案"
+
+    # Existing pending batch must remain writable (read_only=False) for both accept and reject.
+    detail = client.get(ROOT + f"/sessions/{session['id']}/proposal-batches/{batch['id']}").json()
+    assert detail["read_only"] is False
+    latest_session = client.get(ROOT + f"/sessions/{session['id']}").json()
+    accepted = decide(client, latest_session, [(batch["items"][0]["id"], "accept")])
+    assert accepted.status_code == 200, accepted.text
+    latest_session = client.get(ROOT + f"/sessions/{session['id']}").json()
+    rejected = decide(client, latest_session, [(batch["items"][1]["id"], "reject")])
+    assert rejected.status_code == 200, rejected.text
+
+    # A second consecutive Q&A turn that gets cancelled AFTER /no-change stays settled consistently.
+    manifest2 = send(client, session["id"])
+    current2 = row(client, session["id"])
+    token2 = issue(
+        client.app.state.settings.session_secret,
+        RunGrant(
+            workspace_id=session["workspace_id"],
+            session_id=session["id"],
+            run_token=manifest2["run_token"],
+            version_id=session["base_version_id"],
+            user_id=session["created_by"],
+        ),
+    )
+    headers2 = {"Authorization": f"Bearer {token2}"}
+    assert client.post(ROOT + f"/sessions/{session['id']}/no-change", json={"reason": "再次答疑"}, headers=headers2).json()["passed"] is True
+    _persist_task_projection(
+        client.app.state.session_factory,
+        session["id"],
+        task_id=current2.dataagent_task_id,
+        upstream_status="cancelled",
+        detail="已取消",
+    )
+    after_cancel = row(client, session["id"])
+    assert after_cancel.result_state == "done"
+    assert after_cancel.task_detail == "本轮仅作答复，未修改提案"
+    assert client.post(ROOT + f"/sessions/{session['id']}/no-change", json={}, headers=headers2).json()["passed"] is True
+    # Batch is still reviewable after the second Q&A turn too.
+    assert client.get(ROOT + f"/sessions/{session['id']}/proposal-batches/{batch['id']}").json()["read_only"] is False
+
+
+def test_fast_no_change_callback_before_task_registration_is_preserved(client, monkeypatch):
+    from ontofoundry_api.services.proposal_submit import record_no_change
+
+    session = create_session(client)
+    uploads = {}
+
+    class FastCallbackAgent:
+        async def create_topic(self, *_):
+            return {"topic_id": "topic-fast"}
+
+        async def upload(self, topic_id, name, content, media_type):
+            path = "inputs/" + name
+            uploads[path] = content
+            return {"rel_path": path}
+
+        async def deliver(self, **kwargs):
+            # Simulate /no-change committing on another DB session while task_status is still "submitting".
+            current = row(client, session["id"])
+            with client.app.state.session_factory() as callback_db:
+                resp = record_no_change(
+                    callback_db,
+                    session["workspace_id"],
+                    session["id"],
+                    current.dataagent_run_token,
+                    reason="快速答疑回执",
+                )
+            assert resp.passed is True
+            return {"task_id": "fictional-fast-task", "task_status": "running"}
+
+    monkeypatch.setattr(agent_conversation, "_client", lambda *_: FastCallbackAgent())
+    monkeypatch.setattr(agent_conversation, "_require_configured", lambda *_: None)
+    manifest = send(client, session["id"])
+    assert manifest["no_changes"] is True
+    assert manifest["no_changes_reason"] == "快速答疑回执"
+    current = row(client, session["id"])
+    assert current.result_state == "done"
+    assert current.task_detail == "本轮仅作答复，未修改提案"
+    assert current.last_result_task_id == "fictional-fast-task"
+    set_row(client, session["id"], task_status="finished", last_result_task_id=None, result_state="pending")
+    assert reconcile(client, session["id"], task_id="fictional-fast-task") == "done"
+
+
+def test_no_change_committed_between_registration_read_and_write_is_not_lost(client, monkeypatch):
+    """Even on SQLite (where FOR UPDATE is a no-op), a /no-change committing AFTER
+    registration reads the manifest and BEFORE registration writes must not be lost."""
+    from ontofoundry_api.services.proposal_submit import record_no_change
+
+    session = create_session(client)
+    uploads = {}
+
+    class SlowRegisterAgent:
+        async def create_topic(self, *_):
+            return {"topic_id": "topic-race"}
+
+        async def upload(self, topic_id, name, content, media_type):
+            path = "inputs/" + name
+            uploads[path] = content
+            return {"rel_path": path}
+
+        async def deliver(self, **kwargs):
+            return {"task_id": "fictional-race-task", "task_status": "running"}
+
+    real_extract = agent_conversation._submission_state_from
+    injected = {"done": False}
+
+    def interleave_callback(manifest):
+        result = real_extract(manifest)
+        if not injected["done"]:
+            injected["done"] = True
+            current = row(client, session["id"])
+            with client.app.state.session_factory() as callback_db:
+                resp = record_no_change(
+                    callback_db,
+                    session["workspace_id"],
+                    session["id"],
+                    current.dataagent_run_token,
+                    reason="登记读写之间并发到达",
+                )
+            assert resp.passed is True
+        return result
+
+    monkeypatch.setattr(agent_conversation, "_client", lambda *_: SlowRegisterAgent())
+    monkeypatch.setattr(agent_conversation, "_require_configured", lambda *_: None)
+    monkeypatch.setattr(agent_conversation, "_submission_state_from", interleave_callback)
+
+    manifest = send(client, session["id"])
+    assert injected["done"] is True
+    assert manifest["no_changes"] is True
+    assert manifest["no_changes_reason"] == "登记读写之间并发到达"
+    current = row(client, session["id"])
+    assert current.result_state == "done"
+    assert current.task_detail == "本轮仅作答复，未修改提案"
+    assert current.last_result_task_id == "fictional-race-task"
+    set_row(client, session["id"], task_status="finished", last_result_task_id=None, result_state="pending")
+    assert reconcile(client, session["id"], task_id="fictional-race-task") == "done"
+
+
+def test_stale_submission_recovery_does_not_overwrite_concurrent_no_change(client):
+    """If /no-change commits while stale-submission recovery is querying DataAgent,
+    _fail_stale_submission must keep result_state='done' and manifest['no_changes']."""
+    from test_t4_proposal_decisions import create, seed_batch
+
+    from ontofoundry_api.services.modeling_runs import _fail_stale_submission
+    from ontofoundry_api.services.proposal_submit import record_no_change
+
+    session = create_session(client)
+    batch = seed_batch(
+        client,
+        session,
+        [create("x", "object_type", {"name": "fiction_stale_x", "display_name": "虚构超时对象"})],
+    )
+    set_row(
+        client,
+        session["id"],
+        task_status="submitting",
+        dataagent_task_id=None,
+        dataagent_run_token="stale-run-token",
+        result_state="pending",
+        run_manifest_json={"run_token": "stale-run-token", "source_session_revision": session["revision"] + 1},
+    )
+    # Snapshot taken BEFORE the remote DataAgent query (as recovery does).
+    stale_item = row(client, session["id"])
+    # /no-change commits during the remote query.
+    with client.app.state.session_factory() as callback_db:
+        resp = record_no_change(
+            callback_db,
+            session["workspace_id"],
+            session["id"],
+            "stale-run-token",
+            reason="超时查询期间已答疑",
+        )
+    assert resp.passed is True
+    # Remote query returns empty and calls _fail_stale_submission with the stale snapshot.
+    assert (
+        _fail_stale_submission(
+            client.app.state.session_factory,
+            stale_item,
+            detail="未找到上次提交对应的 DataAgent 任务，请重试",
+        )
+        is True
+    )
+    after = row(client, session["id"])
+    assert after.task_status == "failed"
+    assert after.result_state == "done"
+    assert after.task_detail == "本轮仅作答复，未修改提案"
+    assert after.run_manifest_json.get("no_changes") is True
+    assert "invalidated" not in after.run_manifest_json
+    assert client.get(ROOT + f"/sessions/{session['id']}/proposal-batches/{batch['id']}").json()["read_only"] is False
