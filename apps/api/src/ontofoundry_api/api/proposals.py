@@ -12,7 +12,11 @@ from sqlalchemy.orm import Session
 
 from ontofoundry_api.api.auth import Principal, current_principal
 from ontofoundry_api.contracts.proposal_reviews import ProposalBatchSummary
-from ontofoundry_api.contracts.proposal_submit import ProposalSubmitResponse
+from ontofoundry_api.contracts.proposal_submit import (
+    NoChangeRequest,
+    NoChangeResponse,
+    ProposalSubmitResponse,
+)
 from ontofoundry_api.contracts.read_models import ElementSaveImpact
 from ontofoundry_api.contracts.session_writes import (
     ChangeEventPageRead,
@@ -33,7 +37,7 @@ from ontofoundry_api.services import change_log, changes, instance_store
 from ontofoundry_api.services.access import can_edit_workspace, require_edit, require_read
 from ontofoundry_api.services.element_diff import element_label, field_changes, owner_label
 from ontofoundry_api.services.errors import ServiceError
-from ontofoundry_api.services.proposal_submit import submit_result
+from ontofoundry_api.services.proposal_submit import record_no_change, submit_result
 from ontofoundry_api.services.proposals import (
     batch_items as _batch_items,
 )
@@ -441,13 +445,7 @@ def _invalid():
     )
 
 
-@router.post("/proposals", response_model=ProposalSubmitResponse)
-async def submit_proposals(
-    workspace_id: str,
-    session_id: str,
-    request: Request,
-    db: Session = Depends(get_db),
-):
+def _require_run_grant(request: Request, db: Session, workspace_id: str, session_id: str):
     # Not mcp_principal: that one ends with the run, but a submitter whose
     # response was lost must still be able to fetch its receipt.
     token = request.headers.get("authorization", "").partition(" ")[2]
@@ -461,6 +459,17 @@ async def submit_proposals(
         or not can_edit_workspace(db, workspace_id, grant.user_id)
     ):
         raise _invalid()
+    return grant
+
+
+@router.post("/proposals", response_model=ProposalSubmitResponse)
+async def submit_proposals(
+    workspace_id: str,
+    session_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    grant = _require_run_grant(request, db, workspace_id, session_id)
     raw = await request.body()
     if len(raw) > MAX_RESULT_BYTES:
         raise ServiceError("建模结果超过 8 MB", code="RESULT_TOO_LARGE", status_code=413)
@@ -472,6 +481,24 @@ async def submit_proposals(
         grant.run_token,
         raw,
         actor_id=grant.user_id,
+    )
+
+
+@router.post("/no-change", response_model=NoChangeResponse)
+def mark_no_change(
+    workspace_id: str,
+    session_id: str,
+    body: NoChangeRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    grant = _require_run_grant(request, db, workspace_id, session_id)
+    return record_no_change(
+        db,
+        workspace_id,
+        session_id,
+        grant.run_token,
+        reason=body.reason,
     )
 
 

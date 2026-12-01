@@ -114,7 +114,11 @@ class InteractionRequest(BaseModel):
 def _submission_state(db, session_id) -> dict[str, Any]:
     current = db.get(ModelingSessionRecord, session_id)
     manifest = (current.run_manifest_json or {}) if current is not None else {}
-    return {k: manifest[k] for k in ("repair_used", "last_failed_sha256") if k in manifest}
+    return {
+        k: manifest[k]
+        for k in ("repair_used", "last_failed_sha256", "no_changes", "no_changes_reason")
+        if k in manifest
+    }
 
 
 def run_mcp_access(
@@ -125,6 +129,7 @@ def run_mcp_access(
     return {
         "url": f"{base}/api/v1/workspaces/{workspace_id}/mcp",
         "submit_url": f"{base}/api/v1/workspaces/{workspace_id}/sessions/{session_id}/proposals",
+        "no_change_url": f"{base}/api/v1/workspaces/{workspace_id}/sessions/{session_id}/no-change",
         "version_id": item.base_version_id,
         "credential": issue_run_credential(
             settings.session_secret,

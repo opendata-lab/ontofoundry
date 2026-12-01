@@ -393,3 +393,51 @@ def test_doris_sync_job_persists_unique_and_aggregate_keys_to_modeling_input(cli
         assert payload["dup_logs"]["primary_key"] == []
     finally:
         engine.dispose()
+
+
+def test_doris_falls_back_to_show_full_columns_for_blank_column_key(tmp_path):
+    from ontofoundry_api.services.metadata_catalog import read_doris_table
+
+    class FakeResult:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def mappings(self):
+            return self
+
+        def all(self):
+            return self._rows
+
+    class FakeDorisConn:
+        def __init__(self, inner):
+            self._inner = inner
+            self.info = {"source_kind": "doris"}
+
+        def execute(self, *args, **kwargs):
+            return self._inner.execute(*args, **kwargs)
+
+        def exec_driver_sql(self, sql):
+            assert sql.startswith("SHOW FULL COLUMNS FROM")
+            return FakeResult([
+                {"Field": "order_id", "Type": "bigint(20)", "Key": "UNI"},
+                {"Field": "amount", "Type": "decimalv3(10, 2)", "Key": ""},
+            ])
+
+    engine = _doris_engine(
+        tmp_path / "doris_blank_key.db",
+        [{"s": "fiction_dw", "t": "uniq_orders", "kind": "BASE TABLE", "c": "订单宽表"}],
+        [
+            {"s": "fiction_dw", "t": "uniq_orders", "col": "order_id", "ct": "bigint(20)", "dt": "bigint", "null": "NO", "comment": "订单号", "key": "", "pos": 1},
+            {"s": "fiction_dw", "t": "uniq_orders", "col": "amount", "ct": "decimalv3(10, 2)", "dt": "decimalv3", "null": "YES", "comment": "金额", "key": "", "pos": 2},
+        ],
+    )
+    try:
+        with engine.connect() as raw:
+            table = read_doris_table(FakeDorisConn(raw), "fiction_dw", "uniq_orders", "t")
+            assert table["primary_key"] == ["order_id"]
+            assert [(c["name"], c["primary_key"]) for c in table["columns"]] == [
+                ("order_id", True),
+                ("amount", False),
+            ]
+    finally:
+        engine.dispose()

@@ -93,16 +93,23 @@ def read_doris_table(source, schema, name, observed_at):
         params,
     ).all()
     types = {c[0]: c[1] or c[2] for c in columns}
-    # Some Doris versions leave both type columns empty; SHOW FULL COLUMNS still has them.
-    if not all(types.values()):
+    keys = {c[0]: (c[5] or "").strip().upper() for c in columns}
+    # Some Doris versions leave type or COLUMN_KEY empty in information_schema; SHOW FULL COLUMNS still has them.
+    if columns and (not all(types.values()) or not any(keys.values())):
         quote = lambda value: "`" + value.replace("`", "``") + "`"  # noqa: E731
         try:
             shown = source.exec_driver_sql(f"SHOW FULL COLUMNS FROM {quote(schema)}.{quote(name)}").mappings().all()
-            fallback = {str(row.get("Field") or row.get("field")): row.get("Type") or row.get("type") for row in shown}
-            types = {key: value or fallback.get(key) or "" for key, value in types.items()}
+            fallback_types = {str(row.get("Field") or row.get("field")): row.get("Type") or row.get("type") for row in shown}
+            fallback_keys = {
+                str(row.get("Field") or row.get("field")): str(row.get("Key") or row.get("key") or "").strip().upper()
+                for row in shown
+            }
+            types = {key: value or fallback_types.get(key) or "" for key, value in types.items()}
+            if not any(keys.values()):
+                keys = {key: fallback_keys.get(key) or "" for key in keys}
         except Exception:
             pass
-    primary = _doris_primary_key(columns)
+    primary = _doris_primary_key([(c[0], c[1], c[2], c[3], c[4], keys[c[0]]) for c in columns])
     primary_set = set(primary)
     return {
         "name": name,

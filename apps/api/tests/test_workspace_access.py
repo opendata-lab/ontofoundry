@@ -82,7 +82,7 @@ MANAGE_WRITES = [("POST", W + "/connections"), ("PATCH", W + "/connections/{conn
                  ("DELETE", W + "/connections/{connection_id}"), ("DELETE", W + "/materials/{material_id}")]
 # The run endpoint uses a separately signed write credential; no browser session
 # can submit through it. GET MCP is a protocol-level 405, not a data read.
-SPECIAL = [("POST", S + "/proposals"), ("GET", ONTOLOGY_ROOT + "/mcp")]
+SPECIAL = [("POST", S + "/proposals"), ("POST", S + "/no-change"), ("GET", ONTOLOGY_ROOT + "/mcp")]
 
 
 def route_key(route):

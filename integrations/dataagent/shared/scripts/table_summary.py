@@ -11,6 +11,7 @@ import re
 from pathlib import Path
 
 LIST_LIMIT = 6000
+COMPACT_LIMIT = 4000
 VALUES = re.compile(r"[：:]\s*([^，,；;。（(]+)")
 SPLIT = re.compile(r"[/／、]")
 FLAG = re.compile(r"1\s*[:：=]?\s*是.{0,4}0\s*[:：=]?\s*否")
@@ -104,7 +105,22 @@ def summary_lines(tables, limit=LIST_LIMIT):
         line = table_line(table, owners, by_name)
         size += len(line.encode()) + 1
         if size > limit:
-            lines.append(f"…其余 {len(tables) - n} 张未列出，用 --search-tables 按业务词检索")
+            rest = tables[n:]
+            compact, compact_size = [], 0
+            for extra in rest:
+                entry = f"{extra['key']} {extra.get('table_name') or extra.get('table')}"
+                compact_size += len(entry.encode()) + 3
+                if compact_size > COMPACT_LIMIT:
+                    break
+                compact.append(entry)
+            if len(compact) == len(rest):
+                lines.append(
+                    f"…其余 {len(rest)} 张（仅列编号与表名，详查用 --search-tables 或 --describe-tables）：{'、'.join(compact)}"
+                )
+            else:
+                lines.append(
+                    f"…其余 {len(rest)} 张（仅列部分编号与表名，未列完的用 --search-tables 按业务词检索）：{'、'.join(compact)} 等"
+                )
             break
         lines.append(line)
     return lines

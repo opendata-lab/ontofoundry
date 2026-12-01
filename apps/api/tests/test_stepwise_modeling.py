@@ -120,6 +120,7 @@ def test_permission_mode_reaches_dataagent(client, fake_agent, settings, expecte
     workspace_url = f"{base}/api/v1/workspaces/{session['workspace_id']}"
     assert access["url"] == workspace_url + "/mcp"
     assert access["submit_url"] == workspace_url + f"/sessions/{session['id']}/proposals"
+    assert access["no_change_url"] == workspace_url + f"/sessions/{session['id']}/no-change"
     assert "needs_input_file" not in pack and "prior_plan_file" not in pack
     assert "待确认" not in prompts[-1]
     assert "工作流：modeling/" in prompts[-1]
@@ -244,3 +245,51 @@ def test_permanent_failure_records_only_workflow_excerpts_and_sizes(client, monk
     assert current.result_state == "failed_permanent"
     assert "没有产出提案" in current.task_detail
     assert current.draft_json == session["draft"]
+
+
+def test_no_change_turn_settles_done_and_preserves_pending_proposals(client):
+    from ontofoundry_api.services.run_credentials import RunGrant, issue
+
+    session, _ = proposals_run(client)
+    set_row(client, session["id"], task_status="running")
+    token = issue(
+        client.app.state.settings.session_secret,
+        RunGrant(
+            workspace_id=session["workspace_id"],
+            session_id=session["id"],
+            run_token=RUN_TOKEN,
+            version_id=session["base_version_id"],
+            user_id=session["created_by"],
+        ),
+    )
+    headers = {"Authorization": f"Bearer {token}"}
+    first = client.post(
+        ROOT + f"/sessions/{session['id']}/no-change",
+        json={"reason": "仅回答用户关于字段口径的疑问"},
+        headers=headers,
+    )
+    assert first.status_code == 200, first.text
+    assert first.json()["passed"] is True
+    assert "仅作答复" in first.json()["detail"]
+
+    # Idempotent retry succeeds; submitting proposals afterwards is rejected.
+    retry = client.post(
+        ROOT + f"/sessions/{session['id']}/no-change",
+        json={"reason": "重复调用"},
+        headers=headers,
+    )
+    assert retry.status_code == 200 and retry.json()["passed"] is True
+    late_submit = client.post(
+        ROOT + f"/sessions/{session['id']}/proposals",
+        json={"items": []},
+        headers=headers,
+    )
+    assert late_submit.status_code == 200 and late_submit.json()["passed"] is False
+    assert late_submit.json()["errors"][0]["code"] == "RUN_ALREADY_SUBMITTED"
+
+    # Reconciling after finish stays done instead of failing with failed_permanent.
+    set_row(client, session["id"], task_status="finished", last_result_task_id=None, result_state="pending")
+    assert reconcile(client, session["id"]) == "done"
+    current = row(client, session["id"])
+    assert current.result_state == "done"
+    assert "仅作答复" in current.task_detail

@@ -312,6 +312,36 @@ def test_platform_failure_target_excludes_credentials_and_adds_default_port(url,
     assert detail == f"URLError: timed out；目标 {target}"
 
 
+def test_no_changes_submits_to_no_change_url_without_fragments(tmp_path, monkeypatch, capsys, platform):
+    origin, handler = platform
+    monkeypatch.chdir(tmp_path)
+    handler.requests = []
+    handler.status = 200
+    handler.report = {"passed": True, "errors": [], "detail": "本轮仅作答复，未修改提案"}
+    Path("mcp.json").write_text(
+        json.dumps(
+            {
+                "url": origin + "/prefix/api/v1/workspaces/w1/mcp",
+                "submit_url": origin + "/prefix/api/v1/workspaces/w1/sessions/s1/proposals",
+                "no_change_url": origin + "/prefix/api/v1/workspaces/w1/sessions/s1/no-change",
+                "headers": {"Authorization": "Bearer ofrun.fictional-secret"},
+            }
+        )
+    )
+    Path("pack.json").write_text(json.dumps({"platform_check_file": "mcp.json", "result_file": "output/r.json"}))
+    monkeypatch.setattr(sys, "argv", ["prepare_result.py", "--work-pack", "pack.json", "--no-changes", "--reason", "仅答疑"])
+    assert prepare.main() == 0
+    assert handler.requests == [
+        (
+            "/prefix/api/v1/workspaces/w1/sessions/s1/no-change",
+            "Bearer ofrun.fictional-secret",
+            {"reason": "仅答疑"},
+        )
+    ]
+    out = capsys.readouterr().out
+    assert "已登记为仅答复" in out and "ofrun." not in out
+
+
 
 
 

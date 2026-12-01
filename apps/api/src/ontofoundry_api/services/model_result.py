@@ -9,7 +9,11 @@ from typing import Any
 from sqlalchemy import and_, or_, update
 
 from ontofoundry_api.db_models import ModelingSessionRecord, utc_now
-from ontofoundry_api.services.dataagent import DataAgentClient, DataAgentError, session_client
+from ontofoundry_api.services.dataagent import (
+    DataAgentClient,
+    DataAgentError,
+    session_client,
+)
 from ontofoundry_api.services.proposals import batch_item_count, submitted_batch
 
 logger = logging.getLogger(__name__)
@@ -189,6 +193,14 @@ async def reconcile_run(
             app, session_id, task_id, claimed_at,
             result_state="done", result_warnings=[], task_status="finished",
             task_detail=f"已生成 {count} 条提案，请在“提案”中审阅",
+        ):
+            return "done"
+        return _current_result_state(app, session_id)
+    if manifest.get("no_changes"):
+        if _guarded_result_values(
+            app, session_id, task_id, claimed_at,
+            result_state="done", result_warnings=[], task_status="finished",
+            task_detail="本轮仅作答复，未修改提案",
         ):
             return "done"
         return _current_result_state(app, session_id)

@@ -323,3 +323,36 @@ def test_deleting_the_old_target_frees_a_many_to_one_relation(client):
     assert next(i for i in shown if i["operation"] == "create")["acceptance_issues"]
     response = decide(client, session, [(i["id"], "accept") for i in change["items"]])
     assert response.status_code == 200, response.text
+
+
+def test_doris_decimalv3_datev2_datetimev2_columns_verify_cleanly():
+    draft = sales()
+    orders = by_name(draft, "datasets", "orders")
+    for col in orders["columns"]:
+        if col["name"] == "amount":
+            col["physical_type"] = "decimalv3(10, 2)"
+        elif col["name"] == "order_date":
+            col["physical_type"] = "datev2"
+        elif col["name"] == "created_at":
+            col["physical_type"] = "datetimev2(3)"
+    mapping = next(m for m in draft["mappings"] if m["sources"][0]["dataset_id"] == orders["id"])
+    assert issues(draft, [Change("mapping", mapping["id"], mapping)]) == []
+
+
+def test_unsupported_physical_type_reports_column_type_instead_of_unsynced():
+    draft = sales()
+    customers = by_name(draft, "datasets", "customers")
+    next(c for c in customers["columns"] if c["name"] == "region")["physical_type"] = "json"
+    mapping = next(m for m in draft["mappings"] if m["sources"][0]["dataset_id"] == customers["id"])
+    found = issues(draft, [Change("mapping", mapping["id"], mapping)])
+    assert any("数据集 customers 的列 region（json）类型暂不支持自动验证" in p for p in found)
+    assert not any("请先同步数据集" in p for p in found)
+
+
+def test_missing_column_on_synced_dataset_names_the_column():
+    draft = sales()
+    customers = by_name(draft, "datasets", "customers")
+    customers["columns"] = [c for c in customers["columns"] if c["name"] != "region"]
+    mapping = next(m for m in draft["mappings"] if m["sources"][0]["dataset_id"] == customers["id"])
+    found = issues(draft, [Change("mapping", mapping["id"], mapping)])
+    assert any("数据集 customers 缺少列 region" in p for p in found)

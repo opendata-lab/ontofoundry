@@ -6,6 +6,7 @@ tool output it can fix; nothing is checked again after the run ends."""
 import logging
 
 from ontofoundry_api.contracts.proposal_submit import (
+    NoChangeResponse,
     ProposalSubmitIssue,
     ProposalSubmitResponse,
 )
@@ -146,6 +147,8 @@ def submit_result(db, settings, workspace_id, session_id, run_token, raw, *, act
             used = int((session.run_manifest_json or {}).get("repair_used") or 0)
             return _receipt(db, existing, used)
         return _rejected("RUN_ALREADY_SUBMITTED", "本轮已提交过不同内容的结果，不能再次提交")
+    if (session.run_manifest_json or {}).get("no_changes"):
+        return _rejected("RUN_ALREADY_SUBMITTED", "本轮已登记为仅答复，不能再提交提案结果")
     if session.task_status not in ACTIVE_RUN_STATUSES:
         return _rejected("RUN_NOT_ACTIVE", "本轮运行已结束，不能再提交结果")
     manifest = dict(session.run_manifest_json or {})
@@ -211,3 +214,43 @@ def submit_result(db, settings, workspace_id, session_id, run_token, raw, *, act
     db.commit()
     keep_new_files(db)
     return receipt
+
+
+NO_CHANGE_DETAIL = "本轮仅作答复，未修改提案"
+
+
+def record_no_change(db, workspace_id, session_id, run_token, reason: str = "") -> NoChangeResponse:
+    """Record an explicit answer-only turn so reconcile_run settles cleanly without proposals."""
+    session = lock_session(db, workspace_id, session_id)
+    if session.dataagent_run_token != run_token:
+        return NoChangeResponse(
+            passed=False,
+            errors=[ProposalSubmitIssue(code="RUN_NOT_CURRENT", message="错误 [RUN_NOT_CURRENT]：本轮运行已不是会话的当前运行，请重新发起。")],
+        )
+    manifest = dict(session.run_manifest_json or {})
+    if manifest.get("no_changes"):
+        return NoChangeResponse(passed=True, detail=NO_CHANGE_DETAIL)
+    if submitted_batch(db, workspace_id, session_id, run_token) is not None:
+        return NoChangeResponse(
+            passed=False,
+            errors=[ProposalSubmitIssue(code="RUN_ALREADY_SUBMITTED", message="错误 [RUN_ALREADY_SUBMITTED]：本轮已提交过提案，不能再登记为仅答复。")],
+        )
+    if session.task_status not in ACTIVE_RUN_STATUSES:
+        return NoChangeResponse(
+            passed=False,
+            errors=[ProposalSubmitIssue(code="RUN_NOT_ACTIVE", message="错误 [RUN_NOT_ACTIVE]：本轮运行已结束，不能再登记仅答复。")],
+        )
+    cleaned = " ".join((reason or "").split())[:200]
+    session.run_manifest_json = {
+        **manifest,
+        "no_changes": True,
+        **({"no_changes_reason": cleaned} if cleaned else {}),
+    }
+    session.result_state = "done"
+    session.result_warnings = []
+    session.task_detail = NO_CHANGE_DETAIL
+    if session.dataagent_task_id:
+        session.last_result_task_id = session.dataagent_task_id
+    session.updated_at = utc_now()
+    db.commit()
+    return NoChangeResponse(passed=True, detail=NO_CHANGE_DETAIL)

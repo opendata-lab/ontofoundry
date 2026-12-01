@@ -20,3 +20,13 @@ class ProposalSubmitResponse(Strict):
     batch_id: str | None = None
     repair_used: int = Field(default=0, ge=0)
     repair_limit: int = Field(default=3, ge=0)
+
+
+class NoChangeRequest(Strict):
+    reason: str = Field(default="", max_length=500)
+
+
+class NoChangeResponse(Strict):
+    passed: bool
+    errors: list[ProposalSubmitIssue] = Field(default_factory=list)
+    detail: str = ""
