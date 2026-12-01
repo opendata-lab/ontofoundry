@@ -12,7 +12,11 @@ from typing import Any
 from sqlalchemy import update
 
 from ontofoundry_api.db_models import ModelingSessionRecord, utc_now
-from ontofoundry_api.services.dataagent import DataAgentClient, DataAgentError, session_client
+from ontofoundry_api.services.dataagent import (
+    DataAgentClient,
+    DataAgentError,
+    session_client,
+)
 from ontofoundry_api.services.model_result import reconcile_run
 from ontofoundry_api.services.proposals import submitted_batch
 from ontofoundry_api.services.run_status import (
@@ -88,34 +92,39 @@ def _persist_task_projection(
     upstream_status: str,
     detail: str,
 ) -> str | None:
+    from ontofoundry_api.services.errors import NotFoundError
+    from ontofoundry_api.services.session_gate import lock_session
+
     status = to_run_status(upstream_status)
     with session_factory() as db:
-        values = {"dataagent_task_id": task_id, "task_status": status, "task_detail": detail}
-        current = db.get(ModelingSessionRecord, session_id)
-        # A submitted batch settles the run's result (SC-10): a later failure
-        # or stop changes the run status only.
-        submitted = current is not None and submitted_batch(
-            db, current.workspace_id, session_id, current.dataagent_run_token
-        ) is not None
-        if submitted:
-            # Keep the submit's "已生成 N 条提案" detail: the agent keeps running
-            # for a few turns to write its answer, and those refreshes, like a
-            # later finish or stop, change the run status only.
-            values.pop("task_detail")
-        if status in {"failed", "cancelled"} and not submitted:
-            values.update(result_state="failed_permanent", last_result_task_id=task_id)
-            if status == "cancelled" and current is not None:
-                values["run_manifest_json"] = {**(current.run_manifest_json or {}), "invalidated": True}
-        changed = db.execute(
-            update(ModelingSessionRecord)
-            .where(
-                ModelingSessionRecord.id == session_id,
-                ModelingSessionRecord.dataagent_task_id == task_id,
-            )
-            .values(**values, updated_at=utc_now())
+        probe = db.get(ModelingSessionRecord, session_id)
+        if probe is None:
+            return None
+        try:
+            current = lock_session(db, probe.workspace_id, session_id, allow_abandoned=True)
+        except NotFoundError:
+            return None
+        if current.dataagent_task_id != task_id:
+            return None
+        manifest = current.run_manifest_json or {}
+        # A submitted batch or explicit no-change settles the run's result (SC-10):
+        # a later finish, failure, or stop changes the run status only.
+        settled = (
+            submitted_batch(db, current.workspace_id, session_id, current.dataagent_run_token)
+            is not None
+            or bool(manifest.get("no_changes"))
         )
+        current.task_status = status
+        if not settled:
+            current.task_detail = detail
+        if status in {"failed", "cancelled"} and not settled:
+            current.result_state = "failed_permanent"
+            current.last_result_task_id = task_id
+            if status == "cancelled":
+                current.run_manifest_json = {**manifest, "invalidated": True}
+        current.updated_at = utc_now()
         db.commit()
-    return status if changed.rowcount == 1 else None
+    return status
 
 
 def replacement_task_id(messages: list[dict[str, Any]], task_id: str) -> str | None:

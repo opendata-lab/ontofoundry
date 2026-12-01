@@ -512,3 +512,12 @@ def test_backup_and_test_tables_are_listed_after_the_real_ones():
     lines = table_summary.summary_lines(tables)
     order = [line.split()[1] for line in lines]
     assert order[:2] == ["orders", "stores"] and set(order[2:]) == {"deprecated_orders", "orders_bak", "orders_20250613", "test_orders"}
+
+
+def test_init_and_skill_print_runnable_no_changes_command(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "uploads").mkdir()
+    out = _init(tmp_path, monkeypatch, capsys, "qa-turn")
+    assert "prepare_result.py --work-pack uploads/pack.json --no-changes" in out
+    discovery = (SKILLS / "ontology-discovery/SKILL.md").read_text()
+    assert "prepare_result.py --work-pack <工作包> --no-changes" in discovery

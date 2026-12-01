@@ -82,7 +82,12 @@ def batch_read_only(session, batch):
     if batch_closed(session, batch):
         return True
     manifest = session.run_manifest_json or {}
-    # The next run can reuse the same pending material import after a retry.
-    if batch.id in (session.human_batch_id, manifest.get("session_material_import_batch_id")):
+    # The next run can reuse the same pending material import after a retry,
+    # and an explicit no-change Q&A turn keeps the latest open batch reviewable.
+    if batch.id in (
+        session.human_batch_id,
+        manifest.get("session_material_import_batch_id"),
+        manifest.get("preserved_batch_id") if manifest.get("no_changes") else None,
+    ):
         return False
     return manifest.get("source_session_revision", -1) > batch.source_session_revision

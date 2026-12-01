@@ -5,6 +5,8 @@ tool output it can fix; nothing is checked again after the run ends."""
 
 import logging
 
+from sqlalchemy import select
+
 from ontofoundry_api.contracts.proposal_submit import (
     NoChangeResponse,
     ProposalSubmitIssue,
@@ -16,7 +18,7 @@ from ontofoundry_api.contracts.proposals import (
     RunContext,
     result_digest,
 )
-from ontofoundry_api.db_models import utc_now
+from ontofoundry_api.db_models import ProposalBatchRecord, utc_now
 from ontofoundry_api.services.changes import check_proposal
 from ontofoundry_api.services.errors import ServiceError
 from ontofoundry_api.services.material_store import discard_new_files, keep_new_files
@@ -235,16 +237,32 @@ def record_no_change(db, workspace_id, session_id, run_token, reason: str = "") 
             passed=False,
             errors=[ProposalSubmitIssue(code="RUN_ALREADY_SUBMITTED", message="错误 [RUN_ALREADY_SUBMITTED]：本轮已提交过提案，不能再登记为仅答复。")],
         )
-    if session.task_status not in ACTIVE_RUN_STATUSES:
+    if session.task_status not in ACTIVE_RUN_STATUSES or manifest.get("invalidated"):
         return NoChangeResponse(
             passed=False,
             errors=[ProposalSubmitIssue(code="RUN_NOT_ACTIVE", message="错误 [RUN_NOT_ACTIVE]：本轮运行已结束，不能再登记仅答复。")],
         )
+    latest_query = (
+        select(ProposalBatchRecord)
+        .where(
+            ProposalBatchRecord.workspace_id == workspace_id,
+            ProposalBatchRecord.session_id == session_id,
+        )
+        .order_by(ProposalBatchRecord.created_at.desc(), ProposalBatchRecord.id.desc())
+    )
+    if session.human_batch_id:
+        latest_query = latest_query.where(ProposalBatchRecord.id != session.human_batch_id)
+    if session.published_revision is not None:
+        latest_query = latest_query.where(
+            ProposalBatchRecord.source_session_revision >= session.published_revision
+        )
+    latest_batch = db.scalar(latest_query.limit(1))
     cleaned = " ".join((reason or "").split())[:200]
     session.run_manifest_json = {
         **manifest,
         "no_changes": True,
         **({"no_changes_reason": cleaned} if cleaned else {}),
+        **({"preserved_batch_id": latest_batch.id} if latest_batch is not None else {}),
     }
     session.result_state = "done"
     session.result_warnings = []

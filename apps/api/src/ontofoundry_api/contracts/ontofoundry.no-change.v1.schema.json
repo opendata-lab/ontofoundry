@@ -1,0 +1,72 @@
+{
+  "$defs": {
+    "NoChangeRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "reason": {
+          "default": "",
+          "maxLength": 500,
+          "title": "Reason",
+          "type": "string"
+        }
+      },
+      "title": "NoChangeRequest",
+      "type": "object"
+    },
+    "NoChangeResponse": {
+      "additionalProperties": false,
+      "properties": {
+        "detail": {
+          "default": "",
+          "title": "Detail",
+          "type": "string"
+        },
+        "errors": {
+          "items": {
+            "$ref": "#/$defs/ProposalSubmitIssue"
+          },
+          "title": "Errors",
+          "type": "array"
+        },
+        "passed": {
+          "title": "Passed",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "passed"
+      ],
+      "title": "NoChangeResponse",
+      "type": "object"
+    },
+    "ProposalSubmitIssue": {
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "title": "Code",
+          "type": "string"
+        },
+        "message": {
+          "title": "Message",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ],
+      "title": "ProposalSubmitIssue",
+      "type": "object"
+    }
+  },
+  "$id": "ontofoundry.no-change.v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/NoChangeRequest"
+    },
+    {
+      "$ref": "#/$defs/NoChangeResponse"
+    }
+  ]
+}

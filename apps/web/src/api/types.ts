@@ -1237,6 +1237,16 @@ export type ProposalSubmitResponse = {
   repair_limit: number;
 };
 
+export type NoChangeRequest = {
+  reason?: string;
+};
+
+export type NoChangeResponse = {
+  passed: boolean;
+  errors: { code: string; message: string }[];
+  detail: string;
+};
+
 // --- external-agent gateway: tokens, feedback, audit ----------------------
 
 export type TokenPermission = "ontology:read" | "mappings:read";

@@ -111,13 +111,18 @@ class InteractionRequest(BaseModel):
     payload: dict[str, Any] = Field(default_factory=dict)
 
 
-def _submission_state(db, session_id) -> dict[str, Any]:
-    current = db.get(ModelingSessionRecord, session_id)
-    manifest = (current.run_manifest_json or {}) if current is not None else {}
+def _submission_state_from(manifest: dict[str, Any] | None) -> dict[str, Any]:
+    raw = manifest or {}
     return {
-        k: manifest[k]
-        for k in ("repair_used", "last_failed_sha256", "no_changes", "no_changes_reason")
-        if k in manifest
+        k: raw[k]
+        for k in (
+            "repair_used",
+            "last_failed_sha256",
+            "no_changes",
+            "no_changes_reason",
+            "preserved_batch_id",
+        )
+        if k in raw
     }
 
 
@@ -692,31 +697,36 @@ async def send_message(
 
     status = to_run_status(upstream_status)
     try:
+        from ontofoundry_api.services.session_gate import lock_session as lock_for_register
+
         with request.app.state.session_factory() as success_db:
-            claimed = success_db.execute(
-                update(ModelingSessionRecord)
-                .where(
-                    ModelingSessionRecord.id == item.id,
-                    ModelingSessionRecord.dataagent_run_token == run_token,
-                    ModelingSessionRecord.task_status == "submitting",
-                )
-                .values(
-                    task_status=status,
-                    task_detail=_detail(upstream_status),
-                    dataagent_topic_id=topic_id,
-                    dataagent_task_id=task_id,
-                    dataagent_task_mode=mode,
-                    uploaded_material_ids=sorted(uploaded_ids | set(newly_uploaded)),
-                    run_manifest_json={
-                        **manifest,
-                        # An agent may submit before its task is registered.
-                        **_submission_state(success_db, item.id),
-                        "materials": [m for m in material_indices],
-                    },
-                    updated_at=utc_now(),
-                )
+            locked = lock_for_register(success_db, workspace_id, item.id, allow_abandoned=True)
+            claimed_ok = (
+                locked.dataagent_run_token == run_token and locked.task_status == "submitting"
             )
-            if claimed.rowcount == 1:
+            if claimed_ok:
+                # Read callback state under the same session lock as /proposals and /no-change
+                # so a fast callback cannot be lost between read and manifest write.
+                sub_state = _submission_state_from(locked.run_manifest_json)
+                already_settled = (
+                    bool(sub_state.get("no_changes"))
+                    or submitted_batch(success_db, workspace_id, item.id, run_token) is not None
+                )
+                locked.task_status = status
+                if not already_settled:
+                    locked.task_detail = _detail(upstream_status)
+                else:
+                    locked.last_result_task_id = task_id
+                locked.dataagent_topic_id = topic_id
+                locked.dataagent_task_id = task_id
+                locked.dataagent_task_mode = mode
+                locked.uploaded_material_ids = sorted(uploaded_ids | set(newly_uploaded))
+                locked.run_manifest_json = {
+                    **manifest,
+                    **sub_state,
+                    "materials": [m for m in material_indices],
+                }
+                locked.updated_at = utc_now()
                 # A fast agent can submit before its task id is recorded.
                 success_db.execute(
                     update(ProposalBatchRecord)
@@ -727,8 +737,8 @@ async def send_message(
                     )
                     .values(dataagent_task_id=task_id)
                 )
-            success_db.commit()
-        if claimed.rowcount != 1:
+                success_db.commit()
+        if not claimed_ok:
             # Another turn owns the session now. The task we just created is
             # real and running, and nothing local will ever reference it, so
             # cancel it rather than leave it burning budget unobserved.

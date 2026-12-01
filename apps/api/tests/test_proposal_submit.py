@@ -11,7 +11,10 @@ from test_t1_proposal_contract import context, create, parse
 from test_t1_proposal_contract import result as contract_result
 from test_t3_proposal_results import proposals_run, result, some_items, stored
 
-from ontofoundry_api.contracts.proposal_submit import ProposalSubmitResponse
+from ontofoundry_api.contracts.proposal_submit import (
+    ProposalSubmitResponse,
+    no_change_schema,
+)
 from ontofoundry_api.contracts.proposals import ProposalContractError
 from ontofoundry_api.db_models import ModelingSessionRecord, ProposalBatchRecord
 from ontofoundry_api.services.run_credentials import RunGrant, issue
@@ -270,6 +273,7 @@ def test_submit_schema_is_generated_from_model():
         schema = json.loads((root / f"ontofoundry.{name}.v1.schema.json").read_text())
         schema.pop("$schema")
         assert schema == model.model_json_schema()
+    assert json.loads((root / "ontofoundry.no-change.v1.schema.json").read_text()) == no_change_schema()
 
 
 def test_invalid_join_rejects_the_whole_batch():
