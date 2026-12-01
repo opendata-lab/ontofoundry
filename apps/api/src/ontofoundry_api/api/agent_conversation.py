@@ -699,45 +699,66 @@ async def send_message(
     try:
         from ontofoundry_api.services.session_gate import lock_session as lock_for_register
 
-        with request.app.state.session_factory() as success_db:
-            locked = lock_for_register(success_db, workspace_id, item.id, allow_abandoned=True)
-            claimed_ok = (
-                locked.dataagent_run_token == run_token and locked.task_status == "submitting"
-            )
-            if claimed_ok:
-                # Read callback state under the same session lock as /proposals and /no-change
-                # so a fast callback cannot be lost between read and manifest write.
+        claimed_ok = False
+        for _ in range(3):
+            with request.app.state.session_factory() as success_db:
+                locked = lock_for_register(success_db, workspace_id, item.id, allow_abandoned=True)
+                if locked.dataagent_run_token != run_token or locked.task_status != "submitting":
+                    claimed_ok = False
+                    break
+                expected_updated_at = locked.updated_at
+                expected_result_state = locked.result_state
+                # Read callback state under the session lock, and guard the UPDATE
+                # with CAS on (updated_at, result_state) so even engines without row
+                # locks (SQLite in tests) retry instead of overwriting a fast callback.
                 sub_state = _submission_state_from(locked.run_manifest_json)
                 already_settled = (
                     bool(sub_state.get("no_changes"))
                     or submitted_batch(success_db, workspace_id, item.id, run_token) is not None
                 )
-                locked.task_status = status
-                if not already_settled:
-                    locked.task_detail = _detail(upstream_status)
-                else:
-                    locked.last_result_task_id = task_id
-                locked.dataagent_topic_id = topic_id
-                locked.dataagent_task_id = task_id
-                locked.dataagent_task_mode = mode
-                locked.uploaded_material_ids = sorted(uploaded_ids | set(newly_uploaded))
-                locked.run_manifest_json = {
-                    **manifest,
-                    **sub_state,
-                    "materials": [m for m in material_indices],
+                values: dict[str, Any] = {
+                    "task_status": status,
+                    "dataagent_topic_id": topic_id,
+                    "dataagent_task_id": task_id,
+                    "dataagent_task_mode": mode,
+                    "uploaded_material_ids": sorted(uploaded_ids | set(newly_uploaded)),
+                    "run_manifest_json": {
+                        **manifest,
+                        **sub_state,
+                        "materials": [m for m in material_indices],
+                    },
+                    "updated_at": utc_now(),
                 }
-                locked.updated_at = utc_now()
-                # A fast agent can submit before its task id is recorded.
-                success_db.execute(
-                    update(ProposalBatchRecord)
+                if not already_settled:
+                    values["task_detail"] = _detail(upstream_status)
+                else:
+                    values["last_result_task_id"] = task_id
+                claimed = success_db.execute(
+                    update(ModelingSessionRecord)
                     .where(
-                        ProposalBatchRecord.session_id == item.id,
-                        ProposalBatchRecord.run_token == run_token,
-                        ProposalBatchRecord.dataagent_task_id.is_(None),
+                        ModelingSessionRecord.id == item.id,
+                        ModelingSessionRecord.dataagent_run_token == run_token,
+                        ModelingSessionRecord.task_status == "submitting",
+                        ModelingSessionRecord.updated_at == expected_updated_at,
+                        ModelingSessionRecord.result_state == expected_result_state,
                     )
-                    .values(dataagent_task_id=task_id)
+                    .values(**values)
                 )
-                success_db.commit()
+                if claimed.rowcount == 1:
+                    # A fast agent can submit before its task id is recorded.
+                    success_db.execute(
+                        update(ProposalBatchRecord)
+                        .where(
+                            ProposalBatchRecord.session_id == item.id,
+                            ProposalBatchRecord.run_token == run_token,
+                            ProposalBatchRecord.dataagent_task_id.is_(None),
+                        )
+                        .values(dataagent_task_id=task_id)
+                    )
+                    success_db.commit()
+                    claimed_ok = True
+                    break
+                success_db.rollback()
         if not claimed_ok:
             # Another turn owns the session now. The task we just created is
             # real and running, and nothing local will ever reference it, so

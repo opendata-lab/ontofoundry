@@ -4,6 +4,7 @@ The agent is still running when it submits, so every rejection reaches it as
 tool output it can fix; nothing is checked again after the run ends."""
 
 import logging
+from datetime import UTC, timedelta
 
 from sqlalchemy import select
 
@@ -97,12 +98,22 @@ def _round(manifest, digest):
     return used + int(bool(last) and last != digest)
 
 
+def _next_updated_at(previous):
+    """Ensure updated_at strictly advances even within one microsecond for CAS checks."""
+    now = utc_now()
+    if previous is None:
+        return now
+    prev_utc = previous.replace(tzinfo=UTC) if previous.tzinfo is None else previous.astimezone(UTC)
+    return now if now > prev_utc else prev_utc + timedelta(microseconds=1)
+
+
 def _record_rejection(db, workspace_id, session_id, digest):
     """Persist the round in its own transaction; the batch attempt rolled back."""
     session = lock_session(db, workspace_id, session_id)
     manifest = dict(session.run_manifest_json or {})
     used = _round(manifest, digest)
     session.run_manifest_json = {**manifest, "repair_used": used, "last_failed_sha256": digest}
+    session.updated_at = _next_updated_at(session.updated_at)
     db.commit()
     return used
 
@@ -212,7 +223,7 @@ def submit_result(db, settings, workspace_id, session_id, run_token, raw, *, act
     # it only covers a submission made before the task id was registered.
     if session.dataagent_task_id:
         session.last_result_task_id = session.dataagent_task_id
-    session.updated_at = utc_now()
+    session.updated_at = _next_updated_at(session.updated_at)
     db.commit()
     keep_new_files(db)
     return receipt
@@ -269,6 +280,6 @@ def record_no_change(db, workspace_id, session_id, run_token, reason: str = "") 
     session.task_detail = NO_CHANGE_DETAIL
     if session.dataagent_task_id:
         session.last_result_task_id = session.dataagent_task_id
-    session.updated_at = utc_now()
+    session.updated_at = _next_updated_at(session.updated_at)
     db.commit()
     return NoChangeResponse(passed=True, detail=NO_CHANGE_DETAIL)

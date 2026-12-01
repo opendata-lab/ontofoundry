@@ -60,28 +60,62 @@ def _fail_stale_submission(
     *,
     detail: str,
 ) -> bool:
-    """Release only the stale submitting generation observed by this request."""
-    with session_factory() as db:
-        changed = db.execute(
-            update(ModelingSessionRecord)
-            .where(
-                ModelingSessionRecord.id == item.id,
-                ModelingSessionRecord.task_status == "submitting",
-                ModelingSessionRecord.dataagent_run_token
-                == str(item.dataagent_run_token or ""),
-                ModelingSessionRecord.dataagent_task_id.is_(None),
+    """Release only the stale submitting generation observed by this request.
+
+    Re-read the locked session row before mutating so a /proposals or /no-change
+    callback that committed while querying DataAgent is never overwritten.
+    """
+    from ontofoundry_api.services.errors import NotFoundError
+    from ontofoundry_api.services.session_gate import lock_session
+
+    token = str(item.dataagent_run_token or "")
+    for _ in range(3):
+        with session_factory() as db:
+            try:
+                current = lock_session(db, item.workspace_id, item.id, allow_abandoned=True)
+            except NotFoundError:
+                return False
+            if (
+                current.task_status != "submitting"
+                or str(current.dataagent_run_token or "") != token
+                or current.dataagent_task_id is not None
+            ):
+                return False
+            expected_updated_at = current.updated_at
+            expected_result_state = current.result_state
+            manifest = dict(current.run_manifest_json or {})
+            settled = (
+                submitted_batch(db, current.workspace_id, current.id, token) is not None
+                or bool(manifest.get("no_changes"))
             )
-            .values(
-                dataagent_task_id=None,
-                task_status="failed",
-                task_detail=detail,
-                result_state="failed_permanent",
-                run_manifest_json={**(item.run_manifest_json or {}), "invalidated": True},
-                updated_at=utc_now(),
+            values: dict[str, Any] = {
+                "dataagent_task_id": None,
+                "task_status": "failed",
+                "updated_at": utc_now(),
+            }
+            if not settled:
+                values.update(
+                    task_detail=detail,
+                    result_state="failed_permanent",
+                    run_manifest_json={**manifest, "invalidated": True},
+                )
+            changed = db.execute(
+                update(ModelingSessionRecord)
+                .where(
+                    ModelingSessionRecord.id == item.id,
+                    ModelingSessionRecord.task_status == "submitting",
+                    ModelingSessionRecord.dataagent_run_token == token,
+                    ModelingSessionRecord.dataagent_task_id.is_(None),
+                    ModelingSessionRecord.updated_at == expected_updated_at,
+                    ModelingSessionRecord.result_state == expected_result_state,
+                )
+                .values(**values)
             )
-        )
-        db.commit()
-        return changed.rowcount == 1
+            if changed.rowcount == 1:
+                db.commit()
+                return True
+            db.rollback()
+    return False
 
 
 def _persist_task_projection(
@@ -96,35 +130,53 @@ def _persist_task_projection(
     from ontofoundry_api.services.session_gate import lock_session
 
     status = to_run_status(upstream_status)
-    with session_factory() as db:
-        probe = db.get(ModelingSessionRecord, session_id)
-        if probe is None:
-            return None
-        try:
-            current = lock_session(db, probe.workspace_id, session_id, allow_abandoned=True)
-        except NotFoundError:
-            return None
-        if current.dataagent_task_id != task_id:
-            return None
-        manifest = current.run_manifest_json or {}
-        # A submitted batch or explicit no-change settles the run's result (SC-10):
-        # a later finish, failure, or stop changes the run status only.
-        settled = (
-            submitted_batch(db, current.workspace_id, session_id, current.dataagent_run_token)
-            is not None
-            or bool(manifest.get("no_changes"))
-        )
-        current.task_status = status
-        if not settled:
-            current.task_detail = detail
-        if status in {"failed", "cancelled"} and not settled:
-            current.result_state = "failed_permanent"
-            current.last_result_task_id = task_id
-            if status == "cancelled":
-                current.run_manifest_json = {**manifest, "invalidated": True}
-        current.updated_at = utc_now()
-        db.commit()
-    return status
+    for _ in range(3):
+        with session_factory() as db:
+            probe = db.get(ModelingSessionRecord, session_id)
+            if probe is None:
+                return None
+            try:
+                current = lock_session(db, probe.workspace_id, session_id, allow_abandoned=True)
+            except NotFoundError:
+                return None
+            if current.dataagent_task_id != task_id:
+                return None
+            expected_updated_at = current.updated_at
+            expected_result_state = current.result_state
+            manifest = dict(current.run_manifest_json or {})
+            # A submitted batch or explicit no-change settles the run's result (SC-10):
+            # a later finish, failure, or stop changes the run status only.
+            settled = (
+                submitted_batch(db, current.workspace_id, session_id, current.dataagent_run_token)
+                is not None
+                or bool(manifest.get("no_changes"))
+            )
+            values: dict[str, Any] = {
+                "task_status": status,
+                "updated_at": utc_now(),
+            }
+            if not settled:
+                values["task_detail"] = detail
+            if status in {"failed", "cancelled"} and not settled:
+                values["result_state"] = "failed_permanent"
+                values["last_result_task_id"] = task_id
+                if status == "cancelled":
+                    values["run_manifest_json"] = {**manifest, "invalidated": True}
+            changed = db.execute(
+                update(ModelingSessionRecord)
+                .where(
+                    ModelingSessionRecord.id == session_id,
+                    ModelingSessionRecord.dataagent_task_id == task_id,
+                    ModelingSessionRecord.updated_at == expected_updated_at,
+                    ModelingSessionRecord.result_state == expected_result_state,
+                )
+                .values(**values)
+            )
+            if changed.rowcount == 1:
+                db.commit()
+                return status
+            db.rollback()
+    return None
 
 
 def replacement_task_id(messages: list[dict[str, Any]], task_id: str) -> str | None:
@@ -178,27 +230,55 @@ async def _reconcile_stale_submission(
         None,
     )
     if task_id:
+        from ontofoundry_api.services.errors import NotFoundError
+        from ontofoundry_api.services.session_gate import lock_session
+
         task = await dataagent.task(task_id)
         upstream_status = str(task.get("task_status") or "")
-        with app.state.session_factory() as db:
-            claimed = db.execute(
-                update(ModelingSessionRecord)
-                .where(
-                    ModelingSessionRecord.id == item.id,
-                    ModelingSessionRecord.task_status == "submitting",
-                    ModelingSessionRecord.dataagent_run_token == token,
-                    ModelingSessionRecord.dataagent_task_id.is_(None),
+        for _ in range(3):
+            with app.state.session_factory() as db:
+                try:
+                    current = lock_session(db, item.workspace_id, item.id, allow_abandoned=True)
+                except NotFoundError:
+                    return None, None
+                if (
+                    current.task_status != "submitting"
+                    or str(current.dataagent_run_token or "") != token
+                    or current.dataagent_task_id is not None
+                ):
+                    return None, None
+                expected_updated_at = current.updated_at
+                expected_result_state = current.result_state
+                manifest = current.run_manifest_json or {}
+                settled = (
+                    submitted_batch(db, current.workspace_id, current.id, token) is not None
+                    or bool(manifest.get("no_changes"))
                 )
-                .values(
-                    dataagent_task_id=task_id,
-                    task_status=to_run_status(upstream_status),
-                    task_detail=_detail(upstream_status, task.get("error")),
-                    updated_at=utc_now(),
+                values: dict[str, Any] = {
+                    "dataagent_task_id": task_id,
+                    "task_status": to_run_status(upstream_status),
+                    "updated_at": utc_now(),
+                }
+                if not settled:
+                    values["task_detail"] = _detail(upstream_status, task.get("error"))
+                else:
+                    values["last_result_task_id"] = task_id
+                claimed = db.execute(
+                    update(ModelingSessionRecord)
+                    .where(
+                        ModelingSessionRecord.id == item.id,
+                        ModelingSessionRecord.task_status == "submitting",
+                        ModelingSessionRecord.dataagent_run_token == token,
+                        ModelingSessionRecord.dataagent_task_id.is_(None),
+                        ModelingSessionRecord.updated_at == expected_updated_at,
+                        ModelingSessionRecord.result_state == expected_result_state,
+                    )
+                    .values(**values)
                 )
-            )
-            db.commit()
-        if claimed.rowcount == 1:
-            return task_id, task
+                if claimed.rowcount == 1:
+                    db.commit()
+                    return task_id, task
+                db.rollback()
         return None, None
 
     _fail_stale_submission(

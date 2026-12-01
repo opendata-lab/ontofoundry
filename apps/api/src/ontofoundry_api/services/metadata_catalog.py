@@ -17,8 +17,154 @@ _DORIS_AGG_EXTRA = frozenset({
     "QUANTILE_UNION",
     "GENERIC",
 })
+_DORIS_UNIQUE_OR_AGG_INDEX_TYPES = frozenset({"UNIQUE_KEYS", "AGG_KEYS", "PRIMARY_KEYS"})
 _DORIS_UNIQUE_OR_AGG_DDL = re.compile(r"\b(?:UNIQUE|AGGREGATE|PRIMARY)\s+KEY\s*\(", re.IGNORECASE)
 _DORIS_DUP_DDL = re.compile(r"\bDUPLICATE\s+KEY\s*\(", re.IGNORECASE)
+
+
+def _strip_sql_literals(sql: str) -> str:
+    """Replace single/double-quoted string literals with spaces so comments never match DDL keywords."""
+    out: list[str] = []
+    quote: str | None = None
+    i, n = 0, len(sql)
+    while i < n:
+        ch = sql[i]
+        if quote is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == quote:
+                if i + 1 < n and sql[i + 1] == quote:
+                    i += 2
+                    continue
+                quote = None
+            i += 1
+            continue
+        if ch in {"'", '"'}:
+            quote = ch
+            out.append(" ")
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _ddl_table_options(ddl: str) -> str:
+    """Extract only the clause after CREATE TABLE (...) so column definitions and comments are excluded."""
+    cleaned = _strip_sql_literals(ddl)
+    start = cleaned.find("(")
+    if start < 0:
+        return ""
+    depth = 0
+    for idx in range(start, len(cleaned)):
+        if cleaned[idx] == "(":
+            depth += 1
+        elif cleaned[idx] == ")":
+            depth -= 1
+            if depth == 0:
+                return cleaned[idx + 1 :]
+    return ""
+
+
+def _doris_describe_all_primary_key(source, schema, name, columns) -> list[str] | None:
+    """Read structured IndexKeysType and Key columns from Doris `DESCRIBE table ALL`.
+
+    Returns the ordered primary key list when DESCRIBE ALL provides a structured
+    base-table IndexKeysType (including [] for DUP_KEYS), or None if unavailable.
+    """
+    quote = lambda value: "`" + value.replace("`", "``") + "`"  # noqa: E731
+    try:
+        rows = source.exec_driver_sql(f"DESCRIBE {quote(schema)}.{quote(name)} ALL").mappings().all()
+    except Exception:
+        return None
+    if not rows:
+        return None
+    col_order = [c[0] for c in columns]
+    col_set = set(col_order)
+    current_index = ""
+    base_keys_type = ""
+    base_key_fields: set[str] = set()
+    saw_index_type = False
+    base_name = name.lower()
+    for row in rows:
+        idx_name = str(row.get("IndexName") or row.get("indexname") or "").strip()
+        idx_type = str(row.get("IndexKeysType") or row.get("indexkeystype") or "").strip().upper()
+        field = str(row.get("Field") or row.get("field") or "").strip()
+        key_val = str(row.get("Key") or row.get("key") or "").strip().upper()
+        if idx_name:
+            current_index = idx_name
+            if idx_type:
+                saw_index_type = True
+                if current_index.lower() == base_name:
+                    base_keys_type = idx_type
+        elif not field and current_index.lower() == base_name:
+            # Blank separator row ends the base index section before any rollup/MV.
+            break
+        if (
+            current_index.lower() == base_name
+            and field in col_set
+            and key_val in {"TRUE", "YES", "1", "PRI", "UNI", "AGG"}
+        ):
+            base_key_fields.add(field)
+    if not saw_index_type or not base_keys_type:
+        return None
+    if base_keys_type in _DORIS_UNIQUE_OR_AGG_INDEX_TYPES:
+        return [col for col in col_order if col in base_key_fields]
+    return []
+
+
+def _doris_fallback_primary_key(source, schema, name, columns, shown, *, is_view: bool):
+    """Resolve primary keys when information_schema.COLUMN_KEY is blank.
+
+    Prefers structured `DESCRIBE table ALL` (IndexKeysType = UNIQUE_KEYS/AGG_KEYS/DUP_KEYS).
+    Falls back to SHOW FULL COLUMNS + parsed table-options clause of SHOW CREATE TABLE
+    (with string literals/comments stripped) so Duplicate Key tables are never misclassified.
+    """
+    if is_view:
+        return []
+    described = _doris_describe_all_primary_key(source, schema, name, columns)
+    if described is not None:
+        return described
+    by_field = {str(row.get("Field") or row.get("field")): row for row in shown}
+    shown_keys = [
+        (c[0], str((by_field.get(c[0]) or {}).get("Key") or (by_field.get(c[0]) or {}).get("key") or "").strip().upper())
+        for c in columns
+    ]
+    if any(key in {"PRI", "UNI", "AGG"} for _, key in shown_keys):
+        return _doris_primary_key(
+            [(c[0], c[1], c[2], c[3], c[4], key) for c, (_, key) in zip(columns, shown_keys, strict=True)]
+        )
+    yes_cols = [col for col, key in shown_keys if key == "YES"]
+    if not yes_cols:
+        return []
+    quote = lambda value: "`" + value.replace("`", "``") + "`"  # noqa: E731
+    try:
+        ddl_row = source.exec_driver_sql(f"SHOW CREATE TABLE {quote(schema)}.{quote(name)}").mappings().first()
+        ddl = ""
+        if ddl_row:
+            ddl = str(
+                ddl_row.get("Create Table")
+                or ddl_row.get("create table")
+                or (list(ddl_row.values())[1] if len(ddl_row) > 1 else "")
+                or ""
+            )
+        options = _ddl_table_options(ddl)
+        if _DORIS_UNIQUE_OR_AGG_DDL.search(options):
+            return yes_cols
+        if _DORIS_DUP_DDL.search(options):
+            return []
+    except Exception:
+        pass
+    # If neither DESCRIBE ALL nor DDL is available, only treat YES columns as keys when
+    # non-key columns explicitly carry Doris Aggregate model functions in Extra.
+    for col, key in shown_keys:
+        if key == "YES":
+            continue
+        extra = str((by_field.get(col) or {}).get("Extra") or (by_field.get(col) or {}).get("extra") or "").strip().upper()
+        if any(token in _DORIS_AGG_EXTRA for token in re.split(r"[\s,;()]+", extra) if token):
+            return yes_cols
+    return []
 
 # MySQL and Doris list their own system databases next to business ones.
 SYSTEM_SCHEMAS = {"information_schema", "mysql", "performance_schema", "sys", "__internal_schema"}
@@ -92,56 +238,6 @@ def _doris_primary_key(columns):
     return [name for name, key in keys if key in {"UNI", "AGG"}]
 
 
-def _doris_fallback_primary_key(source, schema, name, columns, shown, *, is_view: bool):
-    """Resolve primary keys from SHOW FULL COLUMNS when information_schema.COLUMN_KEY is blank.
-
-    Official Doris SHOW FULL COLUMNS reports Key as YES/NO for all key models
-    (including Duplicate Key sort prefixes), so YES columns are only treated as
-    primary keys when SHOW CREATE TABLE confirms UNIQUE/AGGREGATE/PRIMARY KEY
-    (or, if DDL cannot be read, non-key Extra carries Doris aggregate functions).
-    """
-    if is_view:
-        return []
-    by_field = {str(row.get("Field") or row.get("field")): row for row in shown}
-    shown_keys = [
-        (c[0], str((by_field.get(c[0]) or {}).get("Key") or (by_field.get(c[0]) or {}).get("key") or "").strip().upper())
-        for c in columns
-    ]
-    if any(key in {"PRI", "UNI", "AGG"} for _, key in shown_keys):
-        return _doris_primary_key(
-            [(c[0], c[1], c[2], c[3], c[4], key) for c, (_, key) in zip(columns, shown_keys, strict=True)]
-        )
-    yes_cols = [col for col, key in shown_keys if key == "YES"]
-    if not yes_cols:
-        return []
-    quote = lambda value: "`" + value.replace("`", "``") + "`"  # noqa: E731
-    try:
-        ddl_row = source.exec_driver_sql(f"SHOW CREATE TABLE {quote(schema)}.{quote(name)}").mappings().first()
-        ddl = ""
-        if ddl_row:
-            ddl = str(
-                ddl_row.get("Create Table")
-                or ddl_row.get("create table")
-                or (list(ddl_row.values())[1] if len(ddl_row) > 1 else "")
-                or ""
-            )
-        if _DORIS_UNIQUE_OR_AGG_DDL.search(ddl):
-            return yes_cols
-        if _DORIS_DUP_DDL.search(ddl):
-            return []
-    except Exception:
-        pass
-    # If DDL is unavailable, only treat YES columns as keys when non-key columns
-    # explicitly carry Doris Aggregate model functions in Extra (never guess on Duplicate).
-    for col, key in shown_keys:
-        if key == "YES":
-            continue
-        extra = str((by_field.get(col) or {}).get("Extra") or (by_field.get(col) or {}).get("extra") or "").strip().upper()
-        if any(token in _DORIS_AGG_EXTRA for token in re.split(r"[\s,;()]+", extra) if token):
-            return yes_cols
-    return []
-
-
 def read_doris_table(source, schema, name, observed_at):
     require_source_schema(source, schema)
     params = {"schema": schema, "name": name}
@@ -172,9 +268,9 @@ def read_doris_table(source, schema, name, observed_at):
             shown = None
     if any(keys.values()):
         primary = _doris_primary_key(columns)
-    elif shown:
+    elif columns:
         primary = _doris_fallback_primary_key(
-            source, schema, name, columns, shown, is_view=(table[0] == "VIEW")
+            source, schema, name, columns, shown or [], is_view=(table[0] == "VIEW")
         )
     else:
         primary = []
