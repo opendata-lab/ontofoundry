@@ -39,7 +39,9 @@ def test_migration_guide_covers_upgrade_order_token_odw_and_non_preview_snapshot
         "tools/list",
         "MCP-Protocol-Version: 2025-11-25",
         "Accept: application/json, text/event-stream",
-        ". ./.env",
+        "TOKEN=$(docker compose exec -T of-backend printenv ONTOFOUNDRY_MODELING_MCP_TOKEN)",
+        "Authorization: Bearer ${TOKEN}",
+        "offline-compose.yaml",
         "关闭计划超时自动批准",
         "plan_timeout_action",
         "odw_query_readonly",
@@ -51,6 +53,9 @@ def test_migration_guide_covers_upgrade_order_token_odw_and_non_preview_snapshot
         "待审批次",
     ):
         assert required in v070, required
+
+    assert ". ./.env" not in v070
+    assert "source .env" not in v070
 
     # Services must be started before admin MCP registration and SQL refresh.
     assert v070.index("启动两边服务") < v070.index("登记建模 MCP")
