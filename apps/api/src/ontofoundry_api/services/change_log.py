@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
@@ -102,7 +102,9 @@ def append_event(
         id=str(uuid4()),
         workspace_id=workspace_id,
         session_id=session_id,
-        at=at or utc_now(),
+        at=(at.replace(tzinfo=UTC) if at.tzinfo is None else at.astimezone(UTC))
+        if at is not None
+        else utc_now(),
         seq=_next_seq(db, session_id),
         actor_id=actor_id,
         actor_kind=actor_kind,

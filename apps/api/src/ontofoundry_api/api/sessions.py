@@ -268,7 +268,6 @@ def list_unpublished_changes(
     target_id: str | None = None,
     actor_id: str | None = None,
     actor_kind: ActorKind | None = None,
-    include_undone: bool = False,
     limit: int = Query(default=50, ge=1, le=200),
     cursor: str | None = None,
     db: Session = Depends(get_db),
@@ -283,7 +282,6 @@ def list_unpublished_changes(
         target_id=target_id,
         actor_id=actor_id,
         actor_kind=actor_kind,
-        include_undone=include_undone,
         limit=limit,
         cursor=cursor,
     )

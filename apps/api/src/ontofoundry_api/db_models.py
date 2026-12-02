@@ -764,9 +764,10 @@ class ChangeEventRecord(Base):
 
 
 class ChangeLogCutoffRecord(Base):
-    """Persisted upgrade timestamp boundary for change-event undo eligibility (MM-15)."""
+    """Persisted undo cutoff boundaries (global upgrade and per-session merge-resolve, MM-15)."""
 
     __tablename__ = "change_log_cutoffs"
 
     name: Mapped[str] = mapped_column(String(64), primary_key=True)
     cutoff_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    cutoff_seq: Mapped[int | None] = mapped_column(Integer, nullable=True)

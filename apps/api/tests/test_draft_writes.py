@@ -100,10 +100,17 @@ def test_migration_adds_and_drops_change_event_undo_columns():
             sa.text("SELECT atomic_group_id, undone_at FROM change_events WHERE id = 'e1'")
         ).one() == (None, None)
         assert "change_log_cutoffs" in sa.inspect(db).get_table_names()
+        cutoff_cols = {c["name"] for c in sa.inspect(db).get_columns("change_log_cutoffs")}
+        assert {"name", "cutoff_at", "cutoff_seq"} <= cutoff_cols
         cutoff_rows = db.execute(
-            sa.text("SELECT name, cutoff_at FROM change_log_cutoffs")
+            sa.text("SELECT name, cutoff_at, cutoff_seq FROM change_log_cutoffs")
         ).all()
-        assert len(cutoff_rows) == 1 and cutoff_rows[0][0] == "draft_undo" and cutoff_rows[0][1] is not None
+        assert (
+            len(cutoff_rows) == 1
+            and cutoff_rows[0][0] == "draft_undo"
+            and cutoff_rows[0][1] is not None
+            and cutoff_rows[0][2] is None
+        )
 
         migration.downgrade()
         cols_after = {c["name"] for c in sa.inspect(db).get_columns("change_events")}
@@ -675,12 +682,16 @@ def test_undo_cascades_live_dependents_and_cross_actor_edits(client):
 
     # Check unpublished-changes query filters & dependent_event_ids preview!
     listing = _unpublished(client, session["id"])
-    assert listing["total_active"] == 4
-    root_entry = next(item for item in listing["items"] if item["id"] == obj_event_id)
+    assert listing["total"] == 3
+    root_entry = next(item for item in listing["items"] if item["target_id"] == obj_id)
+    assert root_entry["undo_event_id"] == obj_event_id
+    assert root_entry["undoable_event_ids"] == [obj_event_id, patch_event_id]
+    assert root_entry["actor_id"] == other_user
+    assert root_entry["actor_kind"] == "human"
     assert set(root_entry["dependent_event_ids"]) == {patch_event_id, prop_event_id, inst_event_id}
 
     only_human = _unpublished(client, session["id"], actor_id=other_user)
-    assert [i["id"] for i in only_human["items"]] == [patch_event_id]
+    assert [i["target_id"] for i in only_human["items"]] == [obj_id]
 
     # Undoing the root creation cascades to other user's patch, the property, and the instance!
     undone = _undo(client, session["id"], obj_event_id)
@@ -698,11 +709,11 @@ def test_undo_cascades_live_dependents_and_cross_actor_edits(client):
         base = instance_store.baseline(db, session["workspace_id"], session["id"])
         assert all(i["target_id"] != inst_id for i in base["items"])
 
-    # Active unpublished list is now empty; include_undone=true shows all 4 marked undone.
+    # Unpublished diff list is now empty; audit change-events keeps all 4 marked undone.
     assert _unpublished(client, session["id"])["items"] == []
-    with_undone = _unpublished(client, session["id"], include_undone=True)
-    assert len(with_undone["items"]) == 4
-    assert all(i["undone"] is True and i["undone_at"] is not None for i in with_undone["items"])
+    audit_events = client.get(ROOT + f"/sessions/{session['id']}/change-events").json()["items"]
+    assert len(audit_events) == 4
+    assert all(e["undone_at"] is not None for e in audit_events)
 
 
 def test_undo_non_structural_patch_does_not_cascade_later_property(client):
@@ -910,15 +921,17 @@ def test_publish_blocks_on_strict_instance_values_multiplicity_and_rules(client)
 # --- 8. Review fix round 1 regressions (#1-#4, #6-#8) -------------------------
 
 
-def test_resolve_merge_synced_published_changes_are_not_undoable(client):
-    """Fix #1: synced published changes from another session cannot be undone."""
+def test_resolve_merge_diff_list_and_undo_cutoff(client):
+    """Fix2 #1 & #2: unpublished list diffs draft vs session baseline; resolve-merge
+    advances the undo cutoff so pre-merge/merge edits stay visible without undo while
+    post-merge edits can be undone safely."""
     from test_modeling import published_snapshot
 
     session_a = create_session(client)
     session_b = create_session(client)
     obj_a, obj_b = session_a["draft"]["object_types"][:2]
 
-    # Session A edits BOTH obj_a and obj_b and publishes v2.
+    # Session A edits obj_a (both display_name and description) and obj_b, and publishes v2.
     _apply(
         client,
         session_a["id"],
@@ -927,7 +940,7 @@ def test_resolve_merge_synced_published_changes_are_not_undoable(client):
                 "operation": "patch",
                 "target_kind": "object_type",
                 "target_id": obj_a["id"],
-                "fields": {"description": "甲发布A"},
+                "fields": {"display_name": "甲显示名A", "description": "甲发布A"},
             },
             {
                 "operation": "patch",
@@ -941,8 +954,8 @@ def test_resolve_merge_synced_published_changes_are_not_undoable(client):
     assert pub_a.status_code == 200, pub_a.text
     v2_id = pub_a.json()["version"]["version_id"]
 
-    # Session B edits ONLY obj_a -> conflict on obj_a, while obj_b auto-syncs from v2.
-    _apply(
+    # Session B edits obj_a.description (conflicts with A) AND creates a new local object_type.
+    b_pre = _apply(
         client,
         session_b["id"],
         [
@@ -951,9 +964,18 @@ def test_resolve_merge_synced_published_changes_are_not_undoable(client):
                 "target_kind": "object_type",
                 "target_id": obj_a["id"],
                 "fields": {"description": "乙冲突A"},
-            }
+            },
+            {
+                "operation": "create",
+                "target_kind": "object_type",
+                "client_ref": "local_c",
+                "fields": {"name": "fiction_local_c", "display_name": "本地C"},
+            },
         ],
     )
+    local_c_id = next(w["target_id"] for w in b_pre["written"] if w["client_ref"] == "local_c")
+    local_c_ev_id = next(w["event_id"] for w in b_pre["written"] if w["client_ref"] == "local_c")
+
     sb = _current(client, session_b["id"])
     preview_err = client.post(
         ROOT + f"/sessions/{sb['id']}/publish-preview",
@@ -971,29 +993,146 @@ def test_resolve_merge_synced_published_changes_are_not_undoable(client):
     )
     assert resolved.status_code == 200, resolved.text
 
-    # obj_b's synced draft event exists in audit log, but NOT in unpublished-changes!
-    audit_b = client.get(
-        ROOT + f"/sessions/{sb['id']}/change-events",
-        params={"target_id": obj_b["id"]},
-    ).json()["items"]
-    assert len(audit_b) == 1 and audit_b[0]["version_id"] == v2_id
+    # Unpublished list is computed by diffing draft vs v2 (session baseline):
+    # - obj_b matches v2 ("甲发布B") -> NOT in unpublished-changes!
+    # - obj_a differs from v2 (keeps A's display_name "甲显示名A", description "甲发布A" -> "乙合并A") -> visible, undo_event_id=None!
+    # - local_c differs from v2 (added) -> visible, undo_event_id=None!
+    unpub = _unpublished(client, sb["id"])
+    by_target = {item["target_id"]: item for item in unpub["items"]}
+    assert obj_b["id"] not in by_target
+    assert obj_a["id"] in by_target
+    assert by_target[obj_a["id"]]["before"]["description"] == "甲发布A"
+    assert by_target[obj_a["id"]]["before"]["display_name"] == "甲显示名A"
+    assert by_target[obj_a["id"]]["after"]["description"] == "乙合并A"
+    assert by_target[obj_a["id"]]["after"]["display_name"] == "甲显示名A"
+    assert by_target[obj_a["id"]]["undo_event_id"] is None
+    assert by_target[obj_a["id"]]["undoable_event_ids"] == []
+    assert local_c_id in by_target
+    assert by_target[local_c_id]["undo_event_id"] is None
 
-    unpub = _unpublished(client, sb["id"], include_undone=True)["items"]
-    assert all(item["target_id"] != obj_b["id"] for item in unpub)
-    assert any(item["target_id"] == obj_a["id"] and item["after"]["description"] == "乙合并A" for item in unpub)
+    # Direct undo against ANY pre-merge or merge-resolve event (synced, custom, or local) is rejected!
+    audit_all = client.get(ROOT + f"/sessions/{sb['id']}/change-events").json()["items"]
+    audit_b = next(e for e in audit_all if e["target_id"] == obj_b["id"])
+    audit_a_merge = next(
+        e
+        for e in audit_all
+        if e["target_id"] == obj_a["id"] and (e["after"] or {}).get("description") == "乙合并A"
+    )
+    for blocked_ev_id in (audit_b["id"], audit_a_merge["id"], local_c_ev_id):
+        res_undo = _undo(client, sb["id"], blocked_ev_id)
+        assert res_undo.status_code == 409
+        assert res_undo.json()["error"]["code"] == "CHANGE_NOT_UNDOABLE"
 
-    # Direct undo against obj_b's synced event is rejected with 409 CHANGE_NOT_UNDOABLE.
-    undo_synced = _undo(client, sb["id"], audit_b[0]["id"])
-    assert undo_synced.status_code == 409
-    assert undo_synced.json()["error"]["code"] == "CHANGE_NOT_UNDOABLE"
+    # A NEW edit after resolve-merge IS undoable and restores post-merge state (preserving A's display_name!).
+    post_merge = _apply(
+        client,
+        sb["id"],
+        [
+            {
+                "operation": "patch",
+                "target_kind": "object_type",
+                "target_id": obj_a["id"],
+                "fields": {"description": "乙合并后再改A"},
+            }
+        ],
+    )
+    post_ev_id = post_merge["written"][0]["event_id"]
+    unpub_after = _unpublished(client, sb["id"])
+    a_entry = next(i for i in unpub_after["items"] if i["target_id"] == obj_a["id"])
+    assert a_entry["undo_event_id"] == post_ev_id
+    assert a_entry["after"]["description"] == "乙合并后再改A"
 
-    # Publishing session B preserves A's published description on obj_b.
+    undone_post = _undo(client, sb["id"], post_ev_id)
+    assert undone_post.status_code == 200, undone_post.text
+    restored_a = next(
+        o for o in undone_post.json()["session"]["draft"]["object_types"] if o["id"] == obj_a["id"]
+    )
+    assert restored_a["description"] == "乙合并A"
+    assert restored_a["display_name"] == "甲显示名A"
+
+    # Publishing session B preserves A's published obj_b and obj_a.display_name.
     pub_b = publish(client, _current(client, sb["id"]))
     assert pub_b.status_code == 200, pub_b.text
     snap = published_snapshot(client)
-    by_id = {o["id"]: o["description"] for o in snap["object_types"]}
-    assert by_id[obj_b["id"]] == "甲发布B"
-    assert by_id[obj_a["id"]] == "乙合并A"
+    by_id = {o["id"]: o for o in snap["object_types"]}
+    assert by_id[obj_b["id"]]["description"] == "甲发布B"
+    assert by_id[obj_a["id"]]["display_name"] == "甲显示名A"
+    assert by_id[obj_a["id"]]["description"] == "乙合并A"
+
+
+def test_resolve_merge_keeps_local_field_visible_when_same_element_syncs_other_field(client):
+    """Review1 regression #1: syncing one field on an element never hides the local
+    unpublished edit on another field of the same element."""
+    session_a = create_session(client)
+    session_b = create_session(client)
+    obj_a, obj_b = session_a["draft"]["object_types"][:2]
+
+    # Session A edits obj_a.display_name and obj_b.description, publishes v2.
+    _apply(
+        client,
+        session_a["id"],
+        [
+            {
+                "operation": "patch",
+                "target_kind": "object_type",
+                "target_id": obj_a["id"],
+                "fields": {"display_name": "甲新标题"},
+            },
+            {
+                "operation": "patch",
+                "target_kind": "object_type",
+                "target_id": obj_b["id"],
+                "fields": {"description": "甲冲突B"},
+            },
+        ],
+    )
+    pub_a = publish(client, _current(client, session_a["id"]))
+    assert pub_a.status_code == 200, pub_a.text
+    v2_id = pub_a.json()["version"]["version_id"]
+
+    # Session B edits obj_a.description (no conflict with A's display_name) and obj_b.description (conflict).
+    _apply(
+        client,
+        session_b["id"],
+        [
+            {
+                "operation": "patch",
+                "target_kind": "object_type",
+                "target_id": obj_a["id"],
+                "fields": {"description": "乙保留说明"},
+            },
+            {
+                "operation": "patch",
+                "target_kind": "object_type",
+                "target_id": obj_b["id"],
+                "fields": {"description": "乙冲突B"},
+            },
+        ],
+    )
+    sb = _current(client, session_b["id"])
+    conflicts = client.post(
+        ROOT + f"/sessions/{sb['id']}/publish-preview",
+        json={"expected_session_revision": sb["revision"]},
+    ).json()["error"]["conflicts"]
+    resolved = client.post(
+        ROOT + f"/sessions/{sb['id']}/resolve-merge",
+        json={
+            "expected_session_revision": sb["revision"],
+            "expected_current_version_id": v2_id,
+            "resolutions": {c["key"]: {"choice": "latest"} for c in conflicts},
+        },
+    )
+    assert resolved.status_code == 200, resolved.text
+
+    # obj_b chose latest -> disappears from unpublished list;
+    # obj_a STILL appears in unpublished list with its local description diff (undo_event_id=None).
+    items = _unpublished(client, sb["id"])["items"]
+    assert [i["target_id"] for i in items] == [obj_a["id"]]
+    assert items[0]["before"]["display_name"] == "甲新标题"
+    assert items[0]["after"]["display_name"] == "甲新标题"
+    assert items[0]["after"]["description"] == "乙保留说明"
+    assert [fc["path"] for fc in items[0]["field_changes"]] == ["description"]
+    assert items[0]["undo_event_id"] is None
 
 
 def test_definition_change_breaking_staged_instance_rejected_atomically(client):
@@ -1041,8 +1180,9 @@ def test_definition_change_breaking_staged_instance_rejected_atomically(client):
         assert db.get(InstanceLinkRecord, link_id).state == "staged"
 
 
-def test_pre_upgrade_change_events_excluded_from_list_and_undo(client):
-    """Fix #3: change events recorded at/before upgrade cutoff are hidden and not undoable."""
+def test_pre_upgrade_change_events_visible_in_list_without_undo(client):
+    """Fix #3 / Fix2 #1-#2: pre-upgrade draft diffs remain visible in the list without
+    an undo_event_id, and direct undo returns 409 CHANGE_PRE_UPGRADE."""
     from datetime import UTC, datetime, timedelta
 
     from ontofoundry_api.db_models import ChangeLogCutoffRecord
@@ -1053,9 +1193,13 @@ def test_pre_upgrade_change_events_excluded_from_list_and_undo(client):
     cutoff_time = datetime.now(UTC) - timedelta(seconds=5)
     pre_time = cutoff_time - timedelta(minutes=10)
 
-    # Seed cutoff and one pre-upgrade draft event directly in DB.
+    # Seed cutoff, pre-upgrade draft mutation, and pre-upgrade event directly in DB.
     with client.app.state.session_factory() as db:
         db.add(ChangeLogCutoffRecord(name="draft_undo", cutoff_at=cutoff_time))
+        row = db.get(ModelingSessionRecord, session["id"])
+        updated_draft = deepcopy(row.draft_json)
+        updated_draft["object_types"][0]["description"] = "升级前已接受"
+        row.draft_json = updated_draft
         pre_event = change_log.record_draft_event(
             db,
             workspace_id=session["workspace_id"],
@@ -1088,10 +1232,14 @@ def test_pre_upgrade_change_events_excluded_from_list_and_undo(client):
     )
     post_event_id = post["written"][0]["event_id"]
 
-    # Listing (both default and include_undone) excludes pre-upgrade event.
-    listed = _unpublished(client, session["id"], include_undone=True)
-    assert [i["id"] for i in listed["items"]] == [post_event_id]
-    assert listed["total_active"] == 1
+    # Both diffs are visible in the list; pre-upgrade has undo_event_id=None, post-upgrade has post_event_id.
+    listed = _unpublished(client, session["id"])
+    assert listed["total"] == 2
+    by_target = {i["target_id"]: i for i in listed["items"]}
+    assert by_target[customer["id"]]["after"]["description"] == "升级前已接受"
+    assert by_target[customer["id"]]["undo_event_id"] is None
+    assert by_target[customer["id"]]["undoable_event_ids"] == []
+    assert by_target[other["id"]]["undo_event_id"] == post_event_id
 
     # Direct undo of pre-upgrade event returns 409 CHANGE_PRE_UPGRADE.
     rejected = _undo(client, session["id"], pre_event_id)
@@ -1099,8 +1247,9 @@ def test_pre_upgrade_change_events_excluded_from_list_and_undo(client):
     assert rejected.json()["error"]["code"] == "CHANGE_PRE_UPGRADE"
 
 
-def test_undo_blocked_by_incompatible_link_names_blocking_element_and_event(client):
-    """Fix #4: undo blocked by endpoint type mismatch names the blocking link & event id."""
+def test_undo_blocked_by_incompatible_link_names_blocking_element_and_creating_event(client):
+    """Fix #4 / Fix2 #6: undo blocked by endpoint type mismatch names the blocking link
+    and its CREATING event id (even after a later evidence patch on that link)."""
     session = create_session(client)
     draft = session["draft"]
     customer = next(o for o in draft["object_types"] if o["name"] == "customer")
@@ -1155,19 +1304,38 @@ def test_undo_blocked_by_incompatible_link_names_blocking_element_and_event(clie
     link_event_id = r3["written"][0]["event_id"]
     link_id = r3["written"][0]["target_id"]
 
-    # 4. Undoing type_change_event_id fails cleanly, naming the blocking link & its event_id.
+    # 4. Patch the link later to attach manual evidence (must NOT replace link_event_id in blocker hint!).
+    r4 = _apply(
+        client,
+        session["id"],
+        [
+            {
+                "operation": "patch",
+                "target_kind": "material_link",
+                "target_id": link_id,
+                "fields": {"evidence": [{"kind": "manual", "note": "后来补录的证据"}]},
+            }
+        ],
+    )
+    evidence_patch_event_id = r4["written"][0]["event_id"]
+    assert evidence_patch_event_id != link_event_id
+
+    # 5. Undoing type_change_event_id names the blocking link & its CREATING event_id (not evidence patch).
     blocked = _undo(client, session["id"], type_change_event_id)
     assert blocked.status_code == 409, blocked.text
     err = blocked.json()["error"]
     assert err["code"] == "UNDO_BLOCKED"
     assert link_event_id in err["message"]
+    assert evidence_patch_event_id not in err["message"]
     assert any(
         b["target_id"] == link_id and b["event_id"] == link_event_id and b["display_name"] in err["message"]
         for b in err["blockers"]
     )
 
-    # 5. Undoing the blocking link first unblocks undoing the type change.
-    assert _undo(client, session["id"], link_event_id).status_code == 200
+    # 6. Following the hint (undoing link_event_id) cascades the evidence patch and unblocks type change undo!
+    undo_link = _undo(client, session["id"], link_event_id)
+    assert undo_link.status_code == 200, undo_link.text
+    assert set(undo_link.json()["undone_event_ids"]) == {link_event_id, evidence_patch_event_id}
     ok = _undo(client, session["id"], type_change_event_id)
     assert ok.status_code == 200, ok.text
     with client.app.state.session_factory() as db:
@@ -1396,7 +1564,20 @@ def test_query_dataset_readonly_sql_enforced_with_and_without_connection(client)
         ("mapping", {"type_id": "{customer_id}", "sources": None}, "sources"),
         ("mapping", {"type_id": "{customer_id}", "sources": ["bad"]}, "sources[0]"),
         ("mapping", {"type_id": "{customer_id}", "inherited_link_bindings": "bad"}, "inherited_link_bindings"),
+        (
+            "mapping",
+            {
+                "type_id": "{customer_id}",
+                "inherited_link_bindings": [{"link_type_id": "{link_type_id}", "data_join": None}],
+            },
+            "inherited_link_bindings[0].data_join",
+        ),
         ("object_type", {"name": "fiction_bad_derived", "derived_by": "bad"}, "derived_by"),
+        (
+            "object_type",
+            {"name": "fiction_bad_derived_path", "derived_by": [{"conditions": [{"path": None}]}]},
+            "derived_by[0].conditions[0].path",
+        ),
         (
             "link_type",
             {
@@ -1407,24 +1588,105 @@ def test_query_dataset_readonly_sql_enforced_with_and_without_connection(client)
             },
             "data_join.source_property_ids",
         ),
+        (
+            "link_type",
+            {
+                "name": "fiction_bad_join_kind",
+                "source_type_id": "{customer_id}",
+                "target_type_id": "{order_id}",
+                "data_join": {"kind": None},
+            },
+            "data_join.kind",
+        ),
+        (
+            "link_type",
+            {
+                "name": "fiction_bad_source_key",
+                "source_type_id": "{customer_id}",
+                "target_type_id": "{order_id}",
+                "data_join": {
+                    "kind": "mapping_table",
+                    "dataset_id": "{dataset_id}",
+                    "source_columns": ["a"],
+                    "target_columns": ["b"],
+                    "source_key": None,
+                    "target_key": {"kind": "mapping_key"},
+                },
+            },
+            "data_join.source_key",
+        ),
+        (
+            "link_type",
+            {
+                "name": "fiction_bad_target_key",
+                "source_type_id": "{customer_id}",
+                "target_type_id": "{order_id}",
+                "data_join": {
+                    "kind": "mapping_table",
+                    "dataset_id": "{dataset_id}",
+                    "source_columns": ["a"],
+                    "target_columns": ["b"],
+                    "source_key": {"kind": "mapping_key"},
+                    "target_key": None,
+                },
+            },
+            "data_join.target_key",
+        ),
+        (
+            "link_type",
+            {
+                "name": "fiction_bad_key_props",
+                "source_type_id": "{customer_id}",
+                "target_type_id": "{order_id}",
+                "data_join": {
+                    "kind": "mapping_table",
+                    "dataset_id": "{dataset_id}",
+                    "source_columns": ["a"],
+                    "target_columns": ["b"],
+                    "source_key": {"kind": "properties", "property_ids": None},
+                    "target_key": {"kind": "mapping_key"},
+                },
+            },
+            "data_join.source_key.property_ids",
+        ),
+        (
+            "metric",
+            {
+                "name": "fiction_bad_filter",
+                "kind": "atomic",
+                "aggregation": "count",
+                "filters": [{"column": None, "op": "eq", "value": "x"}],
+            },
+            "filters[0].column",
+        ),
         ("object_type", {"name": "fiction_bad_ev", "evidence": "not-a-list"}, "evidence"),
     ],
 )
 def test_invalid_container_field_types_return_422_with_field_path(
     client, target_kind, fields, expected_path
 ):
-    """Fix #8: malformed containers return 422 VALIDATION_FAILED with field path, never 500."""
+    """Fix #8 / Fix2 #7: malformed nested containers return 422 VALIDATION_FAILED with field path, never 500."""
     session = create_session(client)
     customer_id = next(o["id"] for o in session["draft"]["object_types"] if o["name"] == "customer")
     order_id = next(o["id"] for o in session["draft"]["object_types"] if o["name"] == "order")
-    resolved = {
-        k: (
-            v.format(customer_id=customer_id, order_id=order_id)
-            if isinstance(v, str)
-            else v
-        )
-        for k, v in fields.items()
-    }
+    link_type_id = session["draft"]["link_types"][0]["id"]
+    dataset_id = session["draft"]["datasets"][0]["id"]
+
+    def _subst(val):
+        if isinstance(val, str):
+            return val.format(
+                customer_id=customer_id,
+                order_id=order_id,
+                link_type_id=link_type_id,
+                dataset_id=dataset_id,
+            )
+        if isinstance(val, list):
+            return [_subst(v) for v in val]
+        if isinstance(val, dict):
+            return {k: _subst(v) for k, v in val.items()}
+        return val
+
+    resolved = _subst(fields)
     with pytest.raises(ServiceError) as exc:
         _apply(
             client,
@@ -1435,3 +1697,252 @@ def test_invalid_container_field_types_return_422_with_field_path(
     assert exc.value.code == "VALIDATION_FAILED"
     assert any(err["path"] == expected_path for err in (exc.value.details or {}).get("errors", []))
 
+
+# --- 9. Review fix round 2 regressions (#3, #4, #5) ---------------------------
+
+
+def test_publish_issues_returns_structural_failure_on_invalid_three_way_merge(client):
+    """Fix2 #3: structurally invalid 3-way merge returns failure report (200, publishable=False),
+    skipping dataset_checks instead of crashing with 500."""
+    seed = create_session(client)
+    created = _apply(
+        client,
+        seed["id"],
+        [
+            {
+                "operation": "create",
+                "target_kind": "object_type",
+                "client_ref": "p_parent",
+                "fields": {"name": "fiction_parent", "display_name": "父对象"},
+            },
+            {
+                "operation": "create",
+                "target_kind": "property",
+                "client_ref": "p_tier",
+                "fields": {
+                    "owner_type_id": {"client_ref": "p_parent"},
+                    "name": "tier",
+                    "value_kind": "string",
+                },
+            },
+            {
+                "operation": "create",
+                "target_kind": "object_type",
+                "client_ref": "p_child",
+                "fields": {
+                    "name": "fiction_child",
+                    "display_name": "子对象",
+                    "extends": {"client_ref": "p_parent"},
+                },
+            },
+        ],
+    )
+    ids = {w["client_ref"]: w["target_id"] for w in created["written"]}
+    assert publish(client, _current(client, seed["id"])).status_code == 200
+
+    session_a = create_session(client)
+    session_b = create_session(client)
+
+    # Session B adds derived_by referencing parent's property on p_child and publishes v2.
+    _apply(
+        client,
+        session_b["id"],
+        [
+            {
+                "operation": "patch",
+                "target_kind": "object_type",
+                "target_id": ids["p_child"],
+                "fields": {
+                    "derived_by": [
+                        {
+                            "kind": "simple",
+                            "conditions": [
+                                {
+                                    "path": {"property_id": ids["p_tier"], "links": []},
+                                    "operator": "eq",
+                                    "values": ["vip"],
+                                }
+                            ],
+                        }
+                    ]
+                },
+            }
+        ],
+    )
+    assert publish(client, _current(client, session_b["id"])).status_code == 200
+
+    # Session A removes extends from p_child -> clean 3-way merge yields derived_by without extends!
+    _apply(
+        client,
+        session_a["id"],
+        [
+            {
+                "operation": "patch",
+                "target_kind": "object_type",
+                "target_id": ids["p_child"],
+                "fields": {"extends": None},
+            }
+        ],
+    )
+
+    issues = _publish_issues(client, session_a["id"])
+    assert issues["publishable"] is False
+    assert any(i["category"] == "structure" for i in issues["issues"])
+
+    sa_cur = _current(client, session_a["id"])
+    preview = client.post(
+        ROOT + f"/sessions/{sa_cur['id']}/publish-preview",
+        json={"expected_session_revision": sa_cur["revision"]},
+    )
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["validation"]["publishable"] is False
+
+
+def test_broken_staged_instance_does_not_block_unrelated_save_but_blocks_publish(client):
+    """Fix2 #4: an already-broken staged instance does not prevent saving unrelated definitions,
+    while publish-issues and publish still reject it."""
+    session_a = create_session(client)
+    session_b = create_session(client)
+    draft = session_a["draft"]
+    customer = next(o for o in draft["object_types"] if o["name"] == "customer")
+    order = next(o for o in draft["object_types"] if o["name"] == "order")
+    link_type = draft["link_types"][0]
+    src_type, tgt_type = (
+        (order, customer) if link_type["source_type_id"] == order["id"] else (customer, order)
+    )
+    src_vals = {"order_no": "O-ORPHAN"} if src_type["name"] == "order" else {"label": "源"}
+    tgt_vals = {"label": "客"} if tgt_type["name"] == "customer" else {"order_no": "O-ORPHAN2"}
+
+    # Session A stages a material_link referencing link_type AND edits customer.description (for conflict).
+    _apply(
+        client,
+        session_a["id"],
+        [
+            {"operation": "create", "target_kind": "material_object", "client_ref": "s", "fields": {"type_id": src_type["id"], "values": src_vals}},
+            {"operation": "create", "target_kind": "material_object", "client_ref": "t", "fields": {"type_id": tgt_type["id"], "values": tgt_vals}},
+            {"operation": "create", "target_kind": "material_link", "client_ref": "l", "fields": {"type_id": link_type["id"], "source_id": {"client_ref": "s"}, "target_id": {"client_ref": "t"}}},
+            {"operation": "patch", "target_kind": "object_type", "target_id": customer["id"], "fields": {"description": "甲说明"}},
+        ],
+    )
+
+    # Session B deletes link_type and edits customer.description, then publishes v2.
+    _apply(
+        client,
+        session_b["id"],
+        [
+            {"operation": "delete", "target_kind": "link_type", "target_id": link_type["id"]},
+            {"operation": "patch", "target_kind": "object_type", "target_id": customer["id"], "fields": {"description": "乙说明"}},
+        ],
+    )
+    pub_b = publish(client, _current(client, session_b["id"]))
+    assert pub_b.status_code == 200, pub_b.text
+    v2_id = pub_b.json()["version"]["version_id"]
+
+    # Session A resolves the conflict on customer -> syncs deletion of link_type, leaving staged link broken!
+    sa = _current(client, session_a["id"])
+    conflicts = client.post(
+        ROOT + f"/sessions/{sa['id']}/publish-preview",
+        json={"expected_session_revision": sa["revision"]},
+    ).json()["error"]["conflicts"]
+    resolved = client.post(
+        ROOT + f"/sessions/{sa['id']}/resolve-merge",
+        json={
+            "expected_session_revision": sa["revision"],
+            "expected_current_version_id": v2_id,
+            "resolutions": {c["key"]: {"choice": "latest"} for c in conflicts},
+        },
+    )
+    assert resolved.status_code == 200, resolved.text
+
+    # Session A can STILL edit an unrelated object_type (order) without being blocked by the broken staged link!
+    ok = _apply(
+        client,
+        sa["id"],
+        [
+            {
+                "operation": "patch",
+                "target_kind": "object_type",
+                "target_id": order["id"],
+                "fields": {"description": "无关修改应成功"},
+            }
+        ],
+    )
+    assert len(ok["written"]) == 1
+
+    # Publishing and /publish-issues STILL block on the broken staged link!
+    issues = _publish_issues(client, sa["id"])
+    assert issues["publishable"] is False
+    assert any(i["category"] == "instance" for i in issues["issues"])
+    pub_a = publish(client, _current(client, sa["id"]))
+    assert pub_a.status_code == 409
+    assert pub_a.json()["error"]["code"] == "INSTANCE_REFERENCES_BLOCK_PUBLISH"
+
+
+def test_unpublished_changes_cursor_pagination_across_definitions_and_instances(client):
+    """Fix2 #5: cursor + limit pagination spans definition and staged instance diffs cleanly,
+    validates cursors, and supports SQL-pushed actor filtering."""
+    session = create_session(client)
+    other_user = str(uuid4())
+    with client.app.state.session_factory() as db:
+        db.add(UserRecord(id=other_user, username="fiction-pager", display_name="分页用户"))
+        db.commit()
+
+    customer = next(o for o in session["draft"]["object_types"] if o["name"] == "customer")
+
+    # Create 2 definition diffs + 3 staged instance diffs (total 5) across 2 actors.
+    r1 = _apply(
+        client,
+        session["id"],
+        [
+            {"operation": "create", "target_kind": "object_type", "client_ref": "o_a", "fields": {"name": "fiction_pg_a", "display_name": "甲"}},
+            {"operation": "create", "target_kind": "object_type", "client_ref": "o_b", "fields": {"name": "fiction_pg_b", "display_name": "乙"}},
+            {"operation": "create", "target_kind": "material_object", "client_ref": "i_1", "fields": {"type_id": customer["id"], "values": {"label": "实例1"}}},
+            {"operation": "create", "target_kind": "material_object", "client_ref": "i_2", "fields": {"type_id": customer["id"], "values": {"label": "实例2"}}},
+        ],
+        actor=DEV_USER_ID,
+        actor_kind="agent",
+    )
+    r2 = _apply(
+        client,
+        session["id"],
+        [
+            {"operation": "create", "target_kind": "material_object", "client_ref": "i_3", "fields": {"type_id": customer["id"], "values": {"label": "实例3"}}},
+        ],
+        actor=other_user,
+        actor_kind="human",
+    )
+    expected_ids = sorted(
+        [w["target_id"] for w in r1["written"]] + [w["target_id"] for w in r2["written"]]
+    )
+
+    # Walk all pages with limit=2.
+    collected = []
+    cursor = None
+    pages = 0
+    while True:
+        params = {"limit": 2}
+        if cursor is not None:
+            params["cursor"] = cursor
+        page = _unpublished(client, session["id"], **params)
+        assert page["total"] == 5
+        collected.extend(page["items"])
+        pages += 1
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+    assert pages == 3
+    assert [i["target_id"] for i in collected] == expected_ids
+
+    # Actor filter + pagination returns only other_user's item.
+    human_page = _unpublished(client, session["id"], actor_id=other_user, limit=1)
+    assert human_page["total"] == 1
+    assert human_page["next_cursor"] is None
+    assert [i["target_id"] for i in human_page["items"]] == [r2["written"][0]["target_id"]]
+
+    # Invalid cursor returns 422 INVALID_CURSOR.
+    bad = client.get(
+        ROOT + f"/sessions/{session['id']}/unpublished-changes",
+        params={"cursor": "non-existent-cursor"},
+    )
+    assert bad.status_code == 422
+    assert bad.json()["error"]["code"] == "INVALID_CURSOR"

@@ -27,12 +27,13 @@ def upgrade():
         "change_log_cutoffs",
         sa.Column("name", sa.String(64), primary_key=True),
         sa.Column("cutoff_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("cutoff_seq", sa.Integer(), nullable=True),
     )
     # Record the upgrade timestamp as the undo cutoff so pre-upgrade accepted
     # changes stay in the draft without becoming individually undoable (MM-15).
     op.bulk_insert(
         cutoffs,
-        [{"name": DRAFT_UNDO_CUTOFF_NAME, "cutoff_at": datetime.now(UTC)}],
+        [{"name": DRAFT_UNDO_CUTOFF_NAME, "cutoff_at": datetime.now(UTC), "cutoff_seq": None}],
     )
 
 

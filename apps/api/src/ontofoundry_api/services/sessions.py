@@ -362,12 +362,6 @@ def resolve_merge(
     # The draft now starts from the current version: resolved conflicts are
     # its content, and the base moves so they are never asked again.
     all_diffs = element_changes(draft, merge.merged)
-    synced_diffs = [
-        d for d in all_diffs if (d["element_kind"], d["element_id"]) not in custom
-    ]
-    custom_diffs = [
-        d for d in all_diffs if (d["element_kind"], d["element_id"]) in custom
-    ]
     revise(
         db,
         item,
@@ -378,44 +372,21 @@ def resolve_merge(
     )
     actor = user_id or item.created_by
     now = utc_now()
-    # Synced elements from the published version carry version_id so they remain
-    # in the audit log without appearing as undoable session edits (fix #1).
-    if synced_diffs:
-        from ontofoundry_api.db_models import ChangeEventRecord
-        from ontofoundry_api.services import change_log
+    _record_draft_diffs(
+        db,
+        workspace_id=workspace_id,
+        session_id=session_id,
+        actor_id=actor,
+        diffs=all_diffs,
+        at=now,
+    )
+    db.flush()
+    from ontofoundry_api.services import draft_writes
 
-        synced_ids = {d["element_id"] for d in synced_diffs}
-        superseded = list(
-            db.scalars(
-                select(ChangeEventRecord).where(
-                    ChangeEventRecord.workspace_id == workspace_id,
-                    ChangeEventRecord.session_id == session_id,
-                    ChangeEventRecord.subject == "draft",
-                    ChangeEventRecord.version_id.is_(None),
-                    ChangeEventRecord.undone_at.is_(None),
-                    ChangeEventRecord.target_id.in_(synced_ids),
-                )
-            ).all()
-        )
-        if superseded:
-            change_log.mark_undone(superseded, at=now)
-    _record_draft_diffs(
-        db,
-        workspace_id=workspace_id,
-        session_id=session_id,
-        actor_id=actor,
-        diffs=synced_diffs,
-        version_id=space.current_version_id,
-        at=now,
-    )
-    _record_draft_diffs(
-        db,
-        workspace_id=workspace_id,
-        session_id=session_id,
-        actor_id=actor,
-        diffs=custom_diffs,
-        at=now,
-    )
+    # Advance this session's undo cutoff past the merge resolution (same cutoff
+    # mechanism as the upgrade boundary): pre-merge diffs remain visible in the
+    # unpublished-changes list but are no longer individually undoable.
+    draft_writes.advance_session_undo_cutoff(db, workspace_id, session_id, at=now)
     db.commit()
     db.refresh(item)
     return session_response(db, item)
@@ -926,7 +897,6 @@ def evaluate_merged_publish(
         }
 
     report = validate_draft(merge.merged, space)
-    checks = dataset_checks(db, workspace_id, merge.latest, merge.merged, settings)
     issues: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = list(report.get("warnings") or [])
 
@@ -941,6 +911,23 @@ def evaluate_merged_publish(
             }
         )
 
+    instance_impact = {"instance_change_sequence": 0, "affected_instances": []}
+    if not report["publishable"]:
+        # Stop before dataset_checks/CoreDraft parsing when structural validation
+        # already failed on the merged snapshot (prevents 500 on invalid merges).
+        instance_impact["instance_change_sequence"] = change_sequence(db, workspace_id)
+        return {
+            "space": space,
+            "merge": merge,
+            "conflicts": [],
+            "report": report,
+            "dataset_checks": [],
+            "instance_impact": instance_impact,
+            "issues": issues,
+            "warnings": warnings,
+        }
+
+    checks = dataset_checks(db, workspace_id, merge.latest, merge.merged, settings)
     for check in checks:
         if not check["valid"]:
             for diag in check["diagnostics"]:
@@ -955,55 +942,51 @@ def evaluate_merged_publish(
                         }
                     )
 
-    instance_impact = {"instance_change_sequence": 0, "affected_instances": []}
-    if report["publishable"]:
-        merged_model = OntologyDraft.model_validate(merge.merged)
-        def_entries = _merged_definition_issue_entries(
-            db, workspace_id, space.current_version_id, merged_model
-        )
-        if def_entries:
-            issues.extend(def_entries)
-            def_messages = list(dict.fromkeys(e["message"] for e in def_entries))
-            report = {
-                **report,
-                "errors": [
-                    *(report.get("errors") or []),
-                    *[
-                        {"severity": "error", "code": "ACCEPT_CHECK_FAILED", "message": msg}
-                        for msg in def_messages
-                    ],
+    merged_model = OntologyDraft.model_validate(merge.merged)
+    def_entries = _merged_definition_issue_entries(
+        db, workspace_id, space.current_version_id, merged_model
+    )
+    if def_entries:
+        issues.extend(def_entries)
+        def_messages = list(dict.fromkeys(e["message"] for e in def_entries))
+        report = {
+            **report,
+            "errors": [
+                *(report.get("errors") or []),
+                *[
+                    {"severity": "error", "code": "ACCEPT_CHECK_FAILED", "message": msg}
+                    for msg in def_messages
                 ],
-                "publishable": False,
-            }
-        instance_impact, notices = publish_impact_with_notices(
-            db, workspace_id, merge.merged, item.id
-        )
-        if notices:
-            notice_warnings = [
-                {"severity": "warning", "code": "RULE_NOT_CHECKED", "message": msg}
-                for msg in notices
-            ]
-            warnings.extend(notice_warnings)
-            report = {
-                **report,
-                "warnings": [*(report.get("warnings") or []), *notice_warnings],
-            }
-        if instance_impact["affected_instances"]:
-            report = {**report, "publishable": False}
-            for inst in instance_impact["affected_instances"]:
-                issues.append(
-                    {
-                        "target_kind": inst["target_kind"],
-                        "target_id": inst["target_id"],
-                        "code": "INSTANCE_CHECK_FAILED",
-                        "message": inst["reason"],
-                        "category": "instance",
-                    }
-                )
-        if any(not c["valid"] for c in checks):
-            report = {**report, "publishable": False}
-    else:
-        instance_impact["instance_change_sequence"] = change_sequence(db, workspace_id)
+            ],
+            "publishable": False,
+        }
+    instance_impact, notices = publish_impact_with_notices(
+        db, workspace_id, merge.merged, item.id
+    )
+    if notices:
+        notice_warnings = [
+            {"severity": "warning", "code": "RULE_NOT_CHECKED", "message": msg}
+            for msg in notices
+        ]
+        warnings.extend(notice_warnings)
+        report = {
+            **report,
+            "warnings": [*(report.get("warnings") or []), *notice_warnings],
+        }
+    if instance_impact["affected_instances"]:
+        report = {**report, "publishable": False}
+        for inst in instance_impact["affected_instances"]:
+            issues.append(
+                {
+                    "target_kind": inst["target_kind"],
+                    "target_id": inst["target_id"],
+                    "code": "INSTANCE_CHECK_FAILED",
+                    "message": inst["reason"],
+                    "category": "instance",
+                }
+            )
+    if any(not c["valid"] for c in checks):
+        report = {**report, "publishable": False}
 
     return {
         "space": space,
@@ -1055,6 +1038,12 @@ def preview_definition(
         if item.base_version_id
         else None
     )
+    try:
+        merged_sha = merge.merged_sha256
+    except ValidationError:
+        from ontofoundry_api.domain.canonical import domain_sha256
+
+        merged_sha = domain_sha256(merge.merged)
     return {
         "revision": item.revision,
         "session_revision": item.revision,
@@ -1072,7 +1061,7 @@ def preview_definition(
         )
         + 1,
         "current_version_sha256": snapshot_sha256(merge.latest),
-        "merged_snapshot_sha256": merge.merged_sha256,
+        "merged_snapshot_sha256": merged_sha,
         **instance_impact,
         "merged_model": merge.merged,
         "validation": report,

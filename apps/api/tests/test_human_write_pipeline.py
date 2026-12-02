@@ -59,7 +59,8 @@ def test_save_writes_directly_to_draft_and_never_publishes(client):
     assert event["target_id"] == draft["object_types"][0]["id"]
     assert event["before"] == session["draft"]["object_types"][0]
     assert event["after"] == saved["draft"]["object_types"][0]
-    assert event["undone"] is False
+    assert event["undo_event_id"] is not None
+    assert event["undoable_event_ids"] == [event["undo_event_id"]]
     with client.app.state.session_factory() as db:
         assert db.scalar(sa.select(sa.func.count()).select_from(ProposalBatchRecord)) == 0
         assert db.scalar(sa.select(sa.func.count()).select_from(ElementSaveRequestRecord)) == 0
@@ -69,15 +70,16 @@ def test_repeated_save_records_each_change_and_return_to_original_clears_diff(cl
     initial = create_session(client)
     first = submit(client, edited(initial, "第一次"), session=initial).json()
     second = submit(client, edited(first, "第二次"), session=first).json()
-    events = draft_events(client, second)
-    assert len(events) == 2
-    assert events[0]["before"]["description"] == "第一次"
-    assert events[0]["after"]["description"] == "第二次"
-    assert events[1]["before"] == initial["draft"]["object_types"][0]
+    items = draft_events(client, second)
+    assert len(items) == 1
+    assert items[0]["before"] == initial["draft"]["object_types"][0]
+    assert items[0]["after"]["description"] == "第二次"
+    assert len(items[0]["undoable_event_ids"]) == 2
     assert second["unpublished_change_count"] == 1
     reverted = submit(client, initial["draft"], session=second).json()
     assert reverted["unpublished_change_count"] == 0
     assert reverted["draft"] == initial["draft"]
+    assert draft_events(client, reverted) == []
 
 
 def test_unbound_property_succeeds_with_write_issues_and_blocks_publish(client):
@@ -154,7 +156,7 @@ def test_publish_then_save_starts_fresh_unpublished_list(client):
     assert draft_events(client, current) == []
     second = submit(client, edited(current, "新的修改"), session=current).json()
     [new_ev] = draft_events(client, second)
-    assert new_ev["id"] != old_ev["id"]
+    assert new_ev["undo_event_id"] != old_ev["undo_event_id"]
     assert new_ev["before"] == current["draft"]["object_types"][0]
 
 
@@ -275,10 +277,10 @@ def test_human_save_undo_restores_first_before_image_with_cascade(client):
     initial = create_session(client)
     first = submit(client, edited(initial, "第一次修改"), session=initial).json()
     second = submit(client, edited(first, "第二次修改"), session=first).json()
-    events = draft_events(client, second)
-    first_event = events[-1]
+    [diff_item] = draft_events(client, second)
+    assert len(diff_item["undoable_event_ids"]) == 2
     response = client.post(
-        ROOT + f"/sessions/{second['id']}/unpublished-changes/{first_event['id']}/undo",
+        ROOT + f"/sessions/{second['id']}/unpublished-changes/{diff_item['undo_event_id']}/undo",
         json={"expected_session_revision": second["revision"]},
     )
     assert response.status_code == 200, response.text
@@ -362,7 +364,7 @@ def test_multi_element_save_records_shared_atomic_group_and_undoes_together(clie
     assert events[0]["atomic_group_id"] == events[1]["atomic_group_id"]
 
     undone = client.post(
-        ROOT + f"/sessions/{first['id']}/unpublished-changes/{events[0]['id']}/undo",
+        ROOT + f"/sessions/{first['id']}/unpublished-changes/{events[0]['undo_event_id']}/undo",
         json={"expected_session_revision": first["revision"]},
     )
     assert undone.status_code == 200, undone.text

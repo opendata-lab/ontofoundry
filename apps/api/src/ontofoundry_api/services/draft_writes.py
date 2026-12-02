@@ -13,8 +13,8 @@ from typing import Any, Literal
 from uuid import UUID, uuid4, uuid5
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
-from sqlalchemy import func, select, update
-from sqlalchemy.orm import Session
+from sqlalchemy import and_, func, select, update
+from sqlalchemy.orm import Session, load_only
 
 from ontofoundry_api.config import get_settings
 from ontofoundry_api.contracts.proposals import (
@@ -35,6 +35,10 @@ from ontofoundry_api.contracts.session_writes import (
 from ontofoundry_api.db_models import (
     ChangeEventRecord,
     ChangeLogCutoffRecord,
+    DocumentInstanceRecord,
+    InstanceDraftRecord,
+    InstanceEvidenceRecord,
+    InstanceLinkRecord,
     MetadataSnapshotRecord,
     ModelingSessionRecord,
     UserRecord,
@@ -77,7 +81,12 @@ from ontofoundry_api.services.dataset_sql import (
     parse_query,
     physical_tables,
 )
-from ontofoundry_api.services.element_diff import element_label, field_changes, owner_label
+from ontofoundry_api.services.element_diff import (
+    element_changes,
+    element_label,
+    field_changes,
+    owner_label,
+)
 from ontofoundry_api.services.errors import (
     ConflictError,
     DatasetSourceError,
@@ -100,6 +109,12 @@ from ontofoundry_api.services.proposal_apply import (
 from ontofoundry_api.services.session_gate import lock_session
 
 DRAFT_UNDO_CUTOFF_NAME = "draft_undo"
+SESSION_UNDO_CUTOFF_PREFIX = "session_undo:"
+_DIFF_ACTION_MAP: dict[str, Literal["added", "updated", "removed"]] = {
+    "created": "added",
+    "updated": "updated",
+    "deleted": "removed",
+}
 
 _SYSTEM_SCHEMAS = frozenset(
     {"information_schema", "pg_catalog", "mysql", "sys", "performance_schema"}
@@ -343,33 +358,36 @@ def _require_list_of_dicts(value: Any, path: str) -> list[dict[str, Any]]:
     return value
 
 
-def _validate_data_join_shape(node: Any, path: str) -> None:
+def _validate_data_join_shape(node: Any, path: str, *, allow_none: bool = True) -> None:
     if node is None:
-        return
+        if allow_none:
+            return
+        raise _field_type_error(path, "对象")
     if not isinstance(node, dict):
-        raise _field_type_error(path, "对象或 null")
+        raise _field_type_error(path, "对象或 null" if allow_none else "对象")
     join_kind = node.get("kind")
     if join_kind == "direct":
         for name in ("source_property_ids", "target_property_ids"):
-            if name in node and not isinstance(node[name], list):
+            if not isinstance(node.get(name), list):
                 raise _field_type_error(f"{path}.{name}", "数组")
     elif join_kind == "mapping_table":
         for side in ("source_key", "target_key"):
             key_node = node.get(side)
-            if key_node is None:
-                continue
             if not isinstance(key_node, dict):
                 raise _field_type_error(f"{path}.{side}", "对象")
-            if key_node.get("kind") == "properties" and "property_ids" in key_node and not isinstance(
-                key_node["property_ids"], list
-            ):
+            key_kind = key_node.get("kind")
+            if key_kind not in ("mapping_key", "properties"):
+                raise _field_type_error(
+                    f"{path}.{side}.kind", "'mapping_key' 或 'properties'"
+                )
+            if key_kind == "properties" and not isinstance(key_node.get("property_ids"), list):
                 raise _field_type_error(f"{path}.{side}.property_ids", "数组")
-    elif join_kind is not None and not isinstance(join_kind, str):
-        raise _field_type_error(f"{path}.kind", "字符串")
+    else:
+        raise _field_type_error(f"{path}.kind", "'direct' 或 'mapping_table'")
 
 
 def _validate_container_shapes(kind: str, value: dict[str, Any]) -> None:
-    """Validate nested container shapes before ``walk_references`` traverses them (fix #8)."""
+    """Validate nested container shapes before ``walk_references`` traverses them (fix #8, fix2 #7)."""
     if "evidence" in value:
         _require_list_of_dicts(value["evidence"], "evidence")
 
@@ -381,26 +399,25 @@ def _validate_container_shapes(kind: str, value: dict[str, Any]) -> None:
                         _require_list_of_dicts(branch["conditions"], f"derived_by[{i}].conditions")
                     ):
                         path_node = cond.get("path")
-                        if path_node is not None:
-                            if not isinstance(path_node, dict):
-                                raise _field_type_error(
-                                    f"derived_by[{i}].conditions[{j}].path", "对象"
-                                )
-                            if "links" in path_node:
-                                _require_list_of_dicts(
-                                    path_node["links"],
-                                    f"derived_by[{i}].conditions[{j}].path.links",
-                                )
+                        if not isinstance(path_node, dict):
+                            raise _field_type_error(
+                                f"derived_by[{i}].conditions[{j}].path", "对象"
+                            )
+                        if "links" in path_node:
+                            _require_list_of_dicts(
+                                path_node["links"],
+                                f"derived_by[{i}].conditions[{j}].path.links",
+                            )
     elif kind == "link_type":
         if "data_join" in value:
-            _validate_data_join_shape(value["data_join"], "data_join")
+            _validate_data_join_shape(value["data_join"], "data_join", allow_none=True)
     elif kind == "metric":
         for name in ("measure", "time_field"):
             if name in value and value[name] is not None and not isinstance(value[name], dict):
                 raise _field_type_error(name, "对象或 null")
         if "filters" in value:
             for i, cond in enumerate(_require_list_of_dicts(value["filters"], "filters")):
-                if "column" in cond and not isinstance(cond["column"], dict):
+                if not isinstance(cond.get("column"), dict):
                     raise _field_type_error(f"filters[{i}].column", "对象")
     elif kind == "mapping":
         if "sources" in value:
@@ -416,12 +433,21 @@ def _validate_container_shapes(kind: str, value: dict[str, Any]) -> None:
                             f"inherited_link_bindings[{i}]",
                             "包含 link_type_id 和 data_join 的对象",
                         )
+                    if not isinstance(entry["link_type_id"], (str, dict)):
+                        raise _field_type_error(
+                            f"inherited_link_bindings[{i}].link_type_id",
+                            "UUID 字符串或 client_ref 对象",
+                        )
                     _validate_data_join_shape(
-                        entry["data_join"], f"inherited_link_bindings[{i}].data_join"
+                        entry["data_join"],
+                        f"inherited_link_bindings[{i}].data_join",
+                        allow_none=False,
                     )
             elif isinstance(inherited, dict):
                 for key, binding in inherited.items():
-                    _validate_data_join_shape(binding, f"inherited_link_bindings.{key}")
+                    _validate_data_join_shape(
+                        binding, f"inherited_link_bindings.{key}", allow_none=False
+                    )
             else:
                 raise _field_type_error("inherited_link_bindings", "数组或对象")
     elif kind == "action":
@@ -660,40 +686,144 @@ def _parse_ops(
     return items, noops
 
 
+def _propagate_descendants(
+    roots: set[str], children_by_parent: dict[str, set[str]]
+) -> set[str]:
+    result = set(roots)
+    frontier = list(roots)
+    while frontier:
+        parent = frontier.pop()
+        for child in children_by_parent.get(parent, ()):
+            if child not in result:
+                result.add(child)
+                frontier.append(child)
+    return result
+
+
+def _affected_staged_instance_ids(
+    before_defs: dict[str, Any],
+    after_defs: dict[str, Any],
+    changed_defs: list[tuple[str, str, dict[str, Any] | None, dict[str, Any] | None]],
+    baseline: dict[str, Any],
+    deleted_ids: set[str],
+) -> tuple[set[str], set[str]]:
+    """Return ``(affected_object_ids, affected_link_ids)`` among staged instances
+    referencing definitions touched by this write (fix2 #4).
+
+    Unrelated pre-existing broken staged instances are excluded here so they do not
+    block unrelated saves; publish checks still validate all instances."""
+    if not changed_defs:
+        return set(), set()
+
+    children_by_parent: dict[str, set[str]] = defaultdict(set)
+    prop_owners_by_vt: dict[str, set[str]] = defaultdict(set)
+    for defs in (before_defs, after_defs):
+        for obj in defs.get("object_types", []):
+            if obj.get("extends"):
+                children_by_parent[str(obj["extends"])].add(str(obj["id"]))
+        for prop in defs.get("properties", []):
+            if prop.get("value_type_id") and prop.get("owner_type_id"):
+                prop_owners_by_vt[str(prop["value_type_id"])].add(str(prop["owner_type_id"]))
+
+    affected_obj_types: set[str] = set()
+    hierarchy_obj_types: set[str] = set()
+    affected_link_types: set[str] = set()
+
+    for kind, tid, before, after in changed_defs:
+        if kind == "object_type":
+            extends_changed = (before or {}).get("extends") != (after or {}).get("extends")
+            if after is None or extends_changed:
+                affected_obj_types.add(tid)
+                hierarchy_obj_types.add(tid)
+            if before is None or after is None or extends_changed:
+                for snap in (before, after):
+                    if snap and snap.get("extends"):
+                        affected_obj_types.add(str(snap["extends"]))
+        elif kind == "property":
+            for snap in (before, after):
+                if snap and snap.get("owner_type_id"):
+                    affected_obj_types.add(str(snap["owner_type_id"]))
+        elif kind == "value_type":
+            affected_obj_types.update(prop_owners_by_vt.get(tid, ()))
+        elif kind == "mapping":
+            for snap in (before, after):
+                if snap and snap.get("type_id"):
+                    affected_obj_types.add(str(snap["type_id"]))
+        elif kind == "link_type":
+            affected_link_types.add(tid)
+
+    affected_obj_types = _propagate_descendants(affected_obj_types, children_by_parent)
+    hierarchy_obj_types = _propagate_descendants(hierarchy_obj_types, children_by_parent)
+
+    obj_type_by_id = {
+        entry["target_id"]: str(entry["element"].get("type_id", ""))
+        for entry in baseline.get("items", [])
+        if entry["target_kind"] == "material_object"
+    }
+    affected_object_ids: set[str] = set()
+    affected_link_ids: set[str] = set()
+    for entry in baseline.get("items", []):
+        tid = entry["target_id"]
+        if entry["state"] != "staged" or tid in deleted_ids:
+            continue
+        el = entry["element"]
+        if entry["target_kind"] == "material_object":
+            if str(el.get("type_id", "")) in affected_obj_types:
+                affected_object_ids.add(tid)
+        elif entry["target_kind"] == "material_link" and (
+            str(el.get("type_id", "")) in affected_link_types
+            or obj_type_by_id.get(str(el.get("source_id", "")), "") in hierarchy_obj_types
+            or obj_type_by_id.get(str(el.get("target_id", "")), "") in hierarchy_obj_types
+        ):
+            affected_link_ids.add(tid)
+    return affected_object_ids, affected_link_ids
+
+
 def _validate_instance_structures(
     model: OntologyDraft,
+    before_defs: dict[str, Any],
     candidate: dict[str, Any],
     items: list[ParsedItem],
     baseline: dict[str, Any],
 ) -> None:
     """Structural (lenient) instance validation: reject unknown types/properties/endpoints.
 
-    Checks directly touched instances as well as existing staged instances in this
-    session whenever definitions change (fix #2)."""
-    changed_instances = {i.target_id for i in items if i.target_kind in INSTANCE_KINDS}
-    changed_defs = any(i.target_kind not in INSTANCE_KINDS for i in items)
+    Checks directly touched instances plus only staged instances affected by
+    definitions changed or deleted in this write (fix #2, fix2 #4)."""
     deleted = {i.target_id for i in items if i.operation == "delete"}
-    staged_ids = (
-        {
-            entry["target_id"]
-            for entry in baseline.get("items", [])
-            if entry["state"] == "staged"
-        }
-        - deleted
-        if changed_defs
-        else set()
+    changed_obj_ids = {
+        i.target_id
+        for i in items
+        if i.target_kind == "material_object" and i.operation != "delete"
+    }
+    changed_link_ids = {
+        i.target_id
+        for i in items
+        if i.target_kind == "material_link" and i.operation != "delete"
+    }
+    changed_defs = [
+        (i.target_kind, i.target_id, i.before, i.after)
+        for i in items
+        if i.target_kind not in INSTANCE_KINDS
+    ]
+    affected_staged_objs, affected_staged_links = _affected_staged_instance_ids(
+        before_defs, definitions(candidate), changed_defs, baseline, deleted
     )
-    check_ids = changed_instances | staged_ids
-    if not check_ids:
+    check_obj_ids = changed_obj_ids | affected_staged_objs
+    check_link_ids = changed_link_ids | affected_staged_links
+    if not check_obj_ids and not check_link_ids:
         return
     objects = {o["id"]: o for o in candidate.get("material_objects", [])}
     links = [
         link
         for link in candidate.get("material_links", [])
-        if (link["id"] in check_ids or {link["source_id"], link["target_id"]} & check_ids)
+        if (
+            link["id"] in check_link_ids
+            or {link["source_id"], link["target_id"]} & changed_obj_ids
+        )
         and not {link["source_id"], link["target_id"]} & deleted
     ]
-    ids = (check_ids & set(objects)) | {
+    ids = (check_obj_ids & set(objects)) | {
         end for link in links for end in (link["source_id"], link["target_id"])
     }
     validate_instances(model, [objects[key] for key in ids if key in objects], links)
@@ -807,16 +937,23 @@ def apply_changes(
                     item.atomic_group_id = group
                 _unfold_groups(items)
 
-            # Reconcile evidence ownership/immutability against before state.
+            # Reconcile evidence ownership/immutability against before state and re-dump
+            # to canonical Pydantic JSON (e.g. Z timestamps) so change_events.after matches
+            # instance_store.content() during undo comparison.
             for item in items:
                 if item.after is not None and item.target_kind in INSTANCE_KINDS:
-                    item.after = instance_store.reconcile_evidence(
+                    reconciled = instance_store.reconcile_evidence(
                         item.before,
                         item.after,
                         item.target_kind,
                         lookup=lookup,
                         actor=actor,
                         now=now,
+                    )
+                    item.after = (
+                        TypeAdapter(ELEMENT_MODELS[ElementKind(item.target_kind)])
+                        .validate_python(reconciled)
+                        .model_dump(mode="json")
                     )
 
             candidate = apply_items(before_combined, items)
@@ -842,7 +979,9 @@ def apply_changes(
             candidate = apply_items(before_combined, items)
             model = OntologyDraft.model_validate(definitions(candidate))
             _no_required_rules(model, items)
-            _validate_instance_structures(model, candidate, items, baseline)
+            _validate_instance_structures(
+                model, definitions(before_combined), candidate, items, baseline
+            )
             check_batch_evidence(db, workspace_id, before_combined, candidate, items, lookup)
             check_identities(db, workspace_id, element_kinds(candidate))
 
@@ -853,6 +992,12 @@ def apply_changes(
             # Persist definitions + staged instances + change_events in one transaction.
             new_revision = locked.revision + 1
             final_defs = model.model_dump(mode="json")
+            final_by_id = {
+                e["id"]: e for c in COLLECTIONS.values() for e in final_defs.get(c, [])
+            }
+            for item in items:
+                if item.after is not None and item.target_kind not in INSTANCE_KINDS:
+                    item.after = final_by_id[item.target_id]
             expected_rev = (
                 expected_session_revision
                 if expected_session_revision is not None
@@ -1011,45 +1156,106 @@ def _utc(dt: datetime) -> datetime:
     return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
 
 
-def _undo_cutoff(db: Session) -> datetime | None:
-    record = db.get(ChangeLogCutoffRecord, DRAFT_UNDO_CUTOFF_NAME)
-    return _utc(record.cutoff_at) if record is not None else None
+def _session_undo_cutoff_name(session_id: str) -> str:
+    return f"{SESSION_UNDO_CUTOFF_PREFIX}{session_id}"
 
 
-def _is_undoable_event(
-    event: ChangeEventRecord,
+def advance_session_undo_cutoff(
+    db: Session,
+    workspace_id: str,
+    session_id: str,
+    *,
+    at: datetime | None = None,
+) -> ChangeLogCutoffRecord:
+    """Advance this session's undo boundary past its latest event (fix2 #2).
+
+    Uses the same ``change_log_cutoffs`` mechanism as the global upgrade cutoff:
+    edits at or before the boundary stay visible in the unpublished-changes diff
+    list without being individually undoable."""
+    now = _utc(at) if at is not None else utc_now()
+    max_seq = (
+        db.scalar(
+            select(func.max(ChangeEventRecord.seq)).where(
+                ChangeEventRecord.workspace_id == workspace_id,
+                ChangeEventRecord.session_id == session_id,
+            )
+        )
+        or 0
+    )
+    name = _session_undo_cutoff_name(session_id)
+    record = db.get(ChangeLogCutoffRecord, name)
+    if record is None:
+        record = ChangeLogCutoffRecord(name=name, cutoff_at=now, cutoff_seq=max_seq)
+        db.add(record)
+    else:
+        record.cutoff_at = max(_utc(record.cutoff_at), now)
+        record.cutoff_seq = max(record.cutoff_seq or 0, max_seq)
+    db.flush()
+    return record
+
+
+def _undo_boundaries(
+    db: Session, workspace_id: str, session_id: str
+) -> tuple[int, datetime | None, int | None, datetime | None]:
+    """Return ``(published_seq, upgrade_cutoff_at, session_cutoff_seq, session_cutoff_at)``."""
+    published_seq = _last_published_seq(db, workspace_id, session_id)
+    upgrade_rec = db.get(ChangeLogCutoffRecord, DRAFT_UNDO_CUTOFF_NAME)
+    upgrade_cutoff_at = _utc(upgrade_rec.cutoff_at) if upgrade_rec is not None else None
+    session_rec = db.get(ChangeLogCutoffRecord, _session_undo_cutoff_name(session_id))
+    session_cutoff_seq = session_rec.cutoff_seq if session_rec is not None else None
+    session_cutoff_at = _utc(session_rec.cutoff_at) if session_rec is not None else None
+    return published_seq, upgrade_cutoff_at, session_cutoff_seq, session_cutoff_at
+
+
+def _undoable_event_conditions(
+    workspace_id: str,
+    session_id: str,
     *,
     published_seq: int,
-    cutoff: datetime | None,
-    include_undone: bool = False,
-) -> bool:
-    """Shared eligibility predicate for unpublished-changes listing and undo (fixes #1, #3)."""
-    if event.subject != "draft":
-        return False
-    if event.version_id is not None:
-        return False
-    if event.seq <= published_seq:
-        return False
-    if cutoff is not None and _utc(event.at) <= cutoff:
-        return False
-    return include_undone or event.undone_at is None
+    upgrade_cutoff_at: datetime | None,
+    session_cutoff_seq: int | None,
+    session_cutoff_at: datetime | None,
+) -> list[Any]:
+    """SQL WHERE conditions shared by active-event queries and undoable-event lookups."""
+    min_seq = max(published_seq, session_cutoff_seq or 0)
+    conditions: list[Any] = [
+        ChangeEventRecord.workspace_id == workspace_id,
+        ChangeEventRecord.session_id == session_id,
+        ChangeEventRecord.subject == "draft",
+        ChangeEventRecord.seq > min_seq,
+        ChangeEventRecord.undone_at.is_(None),
+    ]
+    if upgrade_cutoff_at is not None:
+        conditions.append(ChangeEventRecord.at > upgrade_cutoff_at)
+    if session_cutoff_seq is None and session_cutoff_at is not None:
+        conditions.append(ChangeEventRecord.at > session_cutoff_at)
+    return conditions
 
 
 def _check_undo_eligibility(
     event: ChangeEventRecord,
     *,
     published_seq: int,
-    cutoff: datetime | None,
+    upgrade_cutoff_at: datetime | None,
+    session_cutoff_seq: int | None,
+    session_cutoff_at: datetime | None,
 ) -> None:
-    """Validate that one event is eligible to undo, using the same rules as listing."""
+    """Validate that one event is eligible to undo (only after last publish,
+    upgrade cutoff, and last merge-conflict resolution)."""
     if event.subject != "draft":
         raise ServiceError("只能撤销草稿层的变更记录", code="CHANGE_NOT_UNDOABLE", status_code=422)
-    if event.version_id is not None:
-        raise ConflictError("同步自已发布版本的修改不能撤销", code="CHANGE_NOT_UNDOABLE")
     if event.seq <= published_seq:
         raise ConflictError("该修改已发布，不能撤销", code="CHANGE_ALREADY_PUBLISHED")
-    if cutoff is not None and _utc(event.at) <= cutoff:
+    if upgrade_cutoff_at is not None and _utc(event.at) <= upgrade_cutoff_at:
         raise ConflictError("升级前的修改不能逐条撤销", code="CHANGE_PRE_UPGRADE")
+    if session_cutoff_seq is not None and event.seq <= session_cutoff_seq:
+        raise ConflictError("解决合并冲突之前的修改不能逐条撤销", code="CHANGE_NOT_UNDOABLE")
+    if (
+        session_cutoff_seq is None
+        and session_cutoff_at is not None
+        and _utc(event.at) <= session_cutoff_at
+    ):
+        raise ConflictError("解决合并冲突之前的修改不能逐条撤销", code="CHANGE_NOT_UNDOABLE")
     if event.undone_at is not None:
         raise ConflictError("该修改已撤销", code="CHANGE_ALREADY_UNDONE")
 
@@ -1058,26 +1264,27 @@ def _active_draft_events(
     db: Session,
     workspace_id: str,
     session_id: str,
+    *,
     published_seq: int,
-    cutoff: datetime | None,
+    upgrade_cutoff_at: datetime | None,
+    session_cutoff_seq: int | None,
+    session_cutoff_at: datetime | None,
 ) -> list[ChangeEventRecord]:
-    rows = db.scalars(
-        select(ChangeEventRecord)
-        .where(
-            ChangeEventRecord.workspace_id == workspace_id,
-            ChangeEventRecord.session_id == session_id,
-            ChangeEventRecord.subject == "draft",
-            ChangeEventRecord.version_id.is_(None),
-            ChangeEventRecord.seq > published_seq,
-            ChangeEventRecord.undone_at.is_(None),
-        )
-        .order_by(ChangeEventRecord.seq.asc(), ChangeEventRecord.id.asc())
-    ).all()
-    return [
-        row
-        for row in rows
-        if _is_undoable_event(row, published_seq=published_seq, cutoff=cutoff)
-    ]
+    conditions = _undoable_event_conditions(
+        workspace_id,
+        session_id,
+        published_seq=published_seq,
+        upgrade_cutoff_at=upgrade_cutoff_at,
+        session_cutoff_seq=session_cutoff_seq,
+        session_cutoff_at=session_cutoff_at,
+    )
+    return list(
+        db.scalars(
+            select(ChangeEventRecord)
+            .where(*conditions)
+            .order_by(ChangeEventRecord.seq.asc(), ChangeEventRecord.id.asc())
+        ).all()
+    )
 
 
 def _live_reverse_refs(
@@ -1317,6 +1524,24 @@ def _format_undo_blockers(
     )
 
 
+def _blocking_event_for_target(
+    target_id: str,
+    events_by_target: dict[str, list[ChangeEventRecord]],
+    selected_ids: set[str],
+) -> ChangeEventRecord | None:
+    """Pick the event that created the blocking element (or its earliest active
+    modification if it predated the cutoff), not a later evidence patch (fix2 #6)."""
+    candidates = [
+        ev for ev in events_by_target.get(target_id, ()) if ev.id not in selected_ids
+    ]
+    if not candidates:
+        return None
+    for ev in reversed(candidates):
+        if ev.action == "added":
+            return ev
+    return candidates[0]
+
+
 def _find_instance_undo_blockers(
     model: OntologyDraft,
     objects: dict[str, dict[str, Any]],
@@ -1328,10 +1553,10 @@ def _find_instance_undo_blockers(
     label_elements: dict[str, tuple[str, dict[str, Any]]],
 ) -> list[dict[str, Any]]:
     """Pinpoint the specific surviving link or object blocking an undo."""
-    latest_event: dict[str, ChangeEventRecord] = {}
+    events_by_target: dict[str, list[ChangeEventRecord]] = defaultdict(list)
     for ev in active_events:
-        if ev.id not in selected_ids and ev.target_id:
-            latest_event[ev.target_id] = ev
+        if ev.target_id:
+            events_by_target[ev.target_id].append(ev)
 
     blockers: list[dict[str, Any]] = []
     seen_targets: set[str] = set()
@@ -1348,7 +1573,7 @@ def _find_instance_undo_blockers(
             if lid in seen_targets:
                 continue
             seen_targets.add(lid)
-            ev = latest_event.get(lid)
+            ev = _blocking_event_for_target(lid, events_by_target, selected_ids)
             blockers.append(
                 {
                     "target_kind": "material_link",
@@ -1366,7 +1591,7 @@ def _find_instance_undo_blockers(
             validate_instances(model, [obj], [])
         except ValueError as exc:
             seen_targets.add(oid)
-            ev = latest_event.get(oid)
+            ev = _blocking_event_for_target(oid, events_by_target, selected_ids)
             blockers.append(
                 {
                     "target_kind": "material_object",
@@ -1389,10 +1614,10 @@ def _find_definition_undo_blockers(
     reason: str,
 ) -> list[dict[str, Any]]:
     """Identify active non-selected referrers that block reverting a definition."""
-    latest_event: dict[str, ChangeEventRecord] = {}
+    events_by_target: dict[str, list[ChangeEventRecord]] = defaultdict(list)
     for ev in active_events:
-        if ev.id not in selected_ids and ev.target_id:
-            latest_event[ev.target_id] = ev
+        if ev.target_id:
+            events_by_target[ev.target_id].append(ev)
 
     blockers: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -1400,7 +1625,7 @@ def _find_definition_undo_blockers(
         for owner_id, _path, _col in reverse_refs.get(tid, ()):
             if owner_id in seen or owner_id in undone_target_ids:
                 continue
-            ev = latest_event.get(owner_id)
+            ev = _blocking_event_for_target(owner_id, events_by_target, selected_ids)
             if ev is None:
                 continue
             seen.add(owner_id)
@@ -1448,11 +1673,26 @@ def undo_change(
             or event.session_id != session_id
         ):
             raise NotFoundError("变更记录不存在")
-        published_seq = _last_published_seq(db, workspace_id, session_id)
-        cutoff = _undo_cutoff(db)
-        _check_undo_eligibility(event, published_seq=published_seq, cutoff=cutoff)
+        published_seq, upgrade_cutoff_at, session_cutoff_seq, session_cutoff_at = (
+            _undo_boundaries(db, workspace_id, session_id)
+        )
+        _check_undo_eligibility(
+            event,
+            published_seq=published_seq,
+            upgrade_cutoff_at=upgrade_cutoff_at,
+            session_cutoff_seq=session_cutoff_seq,
+            session_cutoff_at=session_cutoff_at,
+        )
 
-        active_events = _active_draft_events(db, workspace_id, session_id, published_seq, cutoff)
+        active_events = _active_draft_events(
+            db,
+            workspace_id,
+            session_id,
+            published_seq=published_seq,
+            upgrade_cutoff_at=upgrade_cutoff_at,
+            session_cutoff_seq=session_cutoff_seq,
+            session_cutoff_at=session_cutoff_at,
+        )
         baseline = instance_store.baseline(db, workspace_id, session_id)
         current_combined = combined_snapshot(locked.draft_json, baseline)
         current_elements = _snapshot_elements(current_combined)
@@ -1506,43 +1746,50 @@ def undo_change(
             restored_combined = {**restored_combined, **checked_defs}
 
             # Validate surviving instances touching undone instances or staged instances
-            # affected by undone definitions.
+            # affected by undone definitions (fix2 #4).
             instance_targets = {
                 (kind, tid): group[-1].before
                 for (kind, tid), group in by_target.items()
                 if kind in INSTANCE_KINDS
             }
-            changed_defs = any(kind not in INSTANCE_KINDS for kind, _ in by_target)
-            staged_ids = (
-                {
-                    entry["target_id"]
-                    for entry in baseline.get("items", [])
-                    if entry["state"] == "staged"
-                }
-                if changed_defs
-                else set()
+            undone_def_changes = [
+                (kind, tid, group[0].after, group[-1].before)
+                for (kind, tid), group in by_target.items()
+                if kind not in INSTANCE_KINDS
+            ]
+            undone_deleted_ids = {
+                tid for (_kind, tid), restored in instance_targets.items() if restored is None
+            }
+            affected_staged_objs, affected_staged_links = _affected_staged_instance_ids(
+                definitions(current_combined),
+                checked_defs,
+                undone_def_changes,
+                baseline,
+                undone_deleted_ids,
             )
-            check_instance_ids = {tid for _, tid in instance_targets} | staged_ids
-            if check_instance_ids:
+            direct_obj_ids = {
+                tid
+                for (kind, tid), restored in instance_targets.items()
+                if kind == "material_object" and restored is not None
+            }
+            direct_link_ids = {
+                tid
+                for (kind, tid), restored in instance_targets.items()
+                if kind == "material_link" and restored is not None
+            }
+            touched_obj_ids = direct_obj_ids | affected_staged_objs
+            touched_link_ids = direct_link_ids | affected_staged_links
+            if touched_obj_ids or touched_link_ids or undone_deleted_ids:
                 objects = {o["id"]: o for o in restored_combined.get("material_objects", [])}
                 links = list(restored_combined.get("material_links", []))
-                touched_obj_ids = {
-                    tid
-                    for kind, tid in instance_targets
-                    if kind == "material_object"
-                } | (staged_ids & set(objects))
-                touched_link_ids = {
-                    tid
-                    for kind, tid in instance_targets
-                    if kind == "material_link"
-                } | (staged_ids - set(objects))
                 relevant_links = [
                     link
                     for link in links
                     if link["id"] in touched_link_ids
-                    or {link["source_id"], link["target_id"]} & touched_obj_ids
+                    or {link["source_id"], link["target_id"]} & direct_obj_ids
+                    or {link["source_id"], link["target_id"]} & undone_deleted_ids
                 ]
-                needed_obj_ids = set(touched_obj_ids) | {
+                needed_obj_ids = (touched_obj_ids & set(objects)) | {
                     end
                     for link in relevant_links
                     for end in (link["source_id"], link["target_id"])
@@ -1663,6 +1910,381 @@ def undo_change(
             raise
 
 
+def _latest_draft_events_for_targets(
+    db: Session,
+    workspace_id: str,
+    session_id: str,
+    published_seq: int,
+    target_ids: list[str] | None = None,
+    *,
+    actor_id: str | None = None,
+    actor_kind: ActorKind | None = None,
+) -> dict[str, ChangeEventRecord]:
+    """Fetch only metadata columns of the latest non-undone draft event per target
+    after ``published_seq`` (never loading before/after JSON blobs)."""
+    if target_ids is not None and not target_ids:
+        return {}
+    base_conds: list[Any] = [
+        ChangeEventRecord.workspace_id == workspace_id,
+        ChangeEventRecord.session_id == session_id,
+        ChangeEventRecord.subject == "draft",
+        ChangeEventRecord.seq > published_seq,
+        ChangeEventRecord.undone_at.is_(None),
+    ]
+    if target_ids is not None:
+        base_conds.append(ChangeEventRecord.target_id.in_(target_ids))
+
+    latest_sq = (
+        select(
+            ChangeEventRecord.target_id.label("target_id"),
+            func.max(ChangeEventRecord.seq).label("max_seq"),
+        )
+        .where(*base_conds)
+        .group_by(ChangeEventRecord.target_id)
+        .subquery()
+    )
+    stmt = (
+        select(ChangeEventRecord)
+        .join(
+            latest_sq,
+            and_(
+                ChangeEventRecord.target_id == latest_sq.c.target_id,
+                ChangeEventRecord.seq == latest_sq.c.max_seq,
+            ),
+        )
+        .options(
+            load_only(
+                ChangeEventRecord.id,
+                ChangeEventRecord.target_id,
+                ChangeEventRecord.seq,
+                ChangeEventRecord.actor_id,
+                ChangeEventRecord.actor_kind,
+                ChangeEventRecord.at,
+                ChangeEventRecord.atomic_group_id,
+            )
+        )
+        .where(*base_conds)
+    )
+    if actor_id is not None:
+        stmt = stmt.where(ChangeEventRecord.actor_id == actor_id)
+    if actor_kind is not None:
+        stmt = stmt.where(ChangeEventRecord.actor_kind == actor_kind)
+
+    rows = db.scalars(stmt).all()
+    return {row.target_id: row for row in rows if row.target_id}
+
+
+def _undoable_events_for_targets(
+    db: Session,
+    workspace_id: str,
+    session_id: str,
+    target_ids: list[str],
+    *,
+    published_seq: int,
+    upgrade_cutoff_at: datetime | None,
+    session_cutoff_seq: int | None,
+    session_cutoff_at: datetime | None,
+) -> dict[str, list[ChangeEventRecord]]:
+    """Fetch only metadata columns of undoable draft events for the current page's targets."""
+    if not target_ids:
+        return {}
+    conditions = _undoable_event_conditions(
+        workspace_id,
+        session_id,
+        published_seq=published_seq,
+        upgrade_cutoff_at=upgrade_cutoff_at,
+        session_cutoff_seq=session_cutoff_seq,
+        session_cutoff_at=session_cutoff_at,
+    )
+    conditions.append(ChangeEventRecord.target_id.in_(target_ids))
+    rows = db.scalars(
+        select(ChangeEventRecord)
+        .options(
+            load_only(
+                ChangeEventRecord.id,
+                ChangeEventRecord.target_id,
+                ChangeEventRecord.seq,
+                ChangeEventRecord.atomic_group_id,
+            )
+        )
+        .where(*conditions)
+        .order_by(ChangeEventRecord.seq.asc(), ChangeEventRecord.id.asc())
+    ).all()
+    grouped: dict[str, list[ChangeEventRecord]] = defaultdict(list)
+    for row in rows:
+        if row.target_id:
+            grouped[row.target_id].append(row)
+    return grouped
+
+
+def _load_instance_evidence_map(
+    db: Session, workspace_id: str, owner_kind: str, owner_ids: list[str]
+) -> dict[str, list[InstanceEvidenceRecord]]:
+    if not owner_ids:
+        return {}
+    grouped: dict[str, list[InstanceEvidenceRecord]] = defaultdict(list)
+    for entry in db.scalars(
+        select(InstanceEvidenceRecord)
+        .where(
+            InstanceEvidenceRecord.workspace_id == workspace_id,
+            InstanceEvidenceRecord.owner_kind == owner_kind,
+            InstanceEvidenceRecord.owner_id.in_(owner_ids),
+        )
+        .order_by(InstanceEvidenceRecord.id)
+    ):
+        grouped[entry.owner_id].append(entry)
+    return grouped
+
+
+def _cursor_exists_in_session_diffs(
+    db: Session,
+    workspace_id: str,
+    session_id: str,
+    cursor: str,
+    def_diffs_by_id: dict[str, dict[str, Any]],
+    *,
+    target_id: str | None,
+) -> bool:
+    if target_id is not None and cursor != target_id:
+        return False
+    if cursor in def_diffs_by_id:
+        return True
+    if (
+        db.scalar(
+            select(DocumentInstanceRecord.id).where(
+                DocumentInstanceRecord.workspace_id == workspace_id,
+                DocumentInstanceRecord.session_id == session_id,
+                DocumentInstanceRecord.state == "staged",
+                DocumentInstanceRecord.id == cursor,
+            )
+        )
+        is not None
+    ):
+        return True
+    if (
+        db.scalar(
+            select(InstanceLinkRecord.id).where(
+                InstanceLinkRecord.workspace_id == workspace_id,
+                InstanceLinkRecord.session_id == session_id,
+                InstanceLinkRecord.state == "staged",
+                InstanceLinkRecord.id == cursor,
+            )
+        )
+        is not None
+    ):
+        return True
+    return (
+        db.scalar(
+            select(InstanceDraftRecord.target_id).where(
+                InstanceDraftRecord.workspace_id == workspace_id,
+                InstanceDraftRecord.session_id == session_id,
+                InstanceDraftRecord.target_id == cursor,
+            )
+        )
+        is not None
+    )
+
+
+def _materialize_page_diffs(
+    db: Session,
+    workspace_id: str,
+    session_id: str,
+    page_stubs: list[tuple[str, str, Any]],
+    draft_defs: dict[str, Any],
+    base_defs: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Materialize full diff dicts (before/after/labels/field_changes) only for the
+    current page's entries."""
+    staged_obj_rows = [
+        payload for src, _tid, payload in page_stubs if src == "staged_obj"
+    ]
+    staged_link_rows = [
+        payload for src, _tid, payload in page_stubs if src == "staged_link"
+    ]
+    inst_draft_rows = [
+        payload for src, _tid, payload in page_stubs if src == "inst_draft"
+    ]
+
+    draft_obj_ids = [d.target_id for d in inst_draft_rows if d.kind == "material_object"]
+    draft_link_ids = [d.target_id for d in inst_draft_rows if d.kind == "material_link"]
+    active_objs_by_id = (
+        {
+            r.id: r
+            for r in db.scalars(
+                select(DocumentInstanceRecord).where(
+                    DocumentInstanceRecord.workspace_id == workspace_id,
+                    DocumentInstanceRecord.id.in_(draft_obj_ids),
+                )
+            )
+        }
+        if draft_obj_ids
+        else {}
+    )
+    active_links_by_id = (
+        {
+            r.id: r
+            for r in db.scalars(
+                select(InstanceLinkRecord).where(
+                    InstanceLinkRecord.workspace_id == workspace_id,
+                    InstanceLinkRecord.id.in_(draft_link_ids),
+                )
+            )
+        }
+        if draft_link_ids
+        else {}
+    )
+
+    obj_ev = _load_instance_evidence_map(
+        db,
+        workspace_id,
+        "instance",
+        [r.id for r in staged_obj_rows] + list(active_objs_by_id),
+    )
+    link_ev = _load_instance_evidence_map(
+        db,
+        workspace_id,
+        "link",
+        [r.id for r in staged_link_rows] + list(active_links_by_id),
+    )
+
+    # Pre-build raw instance entries so we can gather endpoint object IDs for link labels.
+    raw_entries: list[dict[str, Any]] = []
+    label_elements: dict[str, tuple[str, dict[str, Any]]] = {
+        **_snapshot_elements(base_defs),
+        **_snapshot_elements(draft_defs),
+    }
+    needed_endpoint_ids: set[str] = set()
+
+    for src, tid, payload in page_stubs:
+        if src == "def":
+            raw_entries.append(
+                {
+                    "target_kind": payload["element_kind"],
+                    "target_id": tid,
+                    "action": _DIFF_ACTION_MAP[payload["change"]],
+                    "display_name": payload["label"],
+                    "owner_label": payload["owner_label"],
+                    "before": payload["before"],
+                    "after": payload["after"],
+                    "field_changes": payload["field_changes"],
+                    "_needs_label": False,
+                }
+            )
+        elif src == "staged_obj":
+            elem = instance_store.content(
+                db, "material_object", payload, obj_ev.get(tid, [])
+            )
+            label_elements[tid] = ("material_object", elem)
+            raw_entries.append(
+                {
+                    "target_kind": "material_object",
+                    "target_id": tid,
+                    "action": "added",
+                    "before": None,
+                    "after": elem,
+                    "field_changes": [],
+                    "_needs_label": True,
+                }
+            )
+        elif src == "staged_link":
+            elem = instance_store.content(
+                db, "material_link", payload, link_ev.get(tid, [])
+            )
+            needed_endpoint_ids.update((elem["source_id"], elem["target_id"]))
+            raw_entries.append(
+                {
+                    "target_kind": "material_link",
+                    "target_id": tid,
+                    "action": "added",
+                    "before": None,
+                    "after": elem,
+                    "field_changes": [],
+                    "_needs_label": True,
+                }
+            )
+        elif src == "inst_draft":
+            kind = payload.kind
+            row = (
+                active_objs_by_id.get(tid)
+                if kind == "material_object"
+                else active_links_by_id.get(tid)
+            )
+            ev_map = obj_ev if kind == "material_object" else link_ev
+            before_elem = (
+                instance_store.content(db, kind, row, ev_map.get(tid, []))
+                if row is not None
+                else None
+            )
+            after_elem = payload.content_json
+            action: Literal["added", "updated", "removed"] = (
+                "removed"
+                if after_elem is None
+                else ("added" if before_elem is None else "updated")
+            )
+            snap = after_elem or before_elem or {}
+            if kind == "material_object" and snap:
+                label_elements[tid] = ("material_object", snap)
+            elif kind == "material_link" and snap:
+                needed_endpoint_ids.update((snap["source_id"], snap["target_id"]))
+            raw_entries.append(
+                {
+                    "target_kind": kind,
+                    "target_id": tid,
+                    "action": action,
+                    "before": before_elem,
+                    "after": after_elem,
+                    "field_changes": (
+                        field_changes(before_elem, after_elem)
+                        if before_elem and after_elem
+                        else []
+                    ),
+                    "_needs_label": True,
+                }
+            )
+
+    missing_endpoints = sorted(needed_endpoint_ids - set(label_elements))
+    if missing_endpoints:
+        ep_rows = list(
+            db.scalars(
+                select(DocumentInstanceRecord).where(
+                    DocumentInstanceRecord.workspace_id == workspace_id,
+                    DocumentInstanceRecord.id.in_(missing_endpoints),
+                )
+            ).all()
+        )
+        ep_drafts = {
+            d.target_id: d
+            for d in db.scalars(
+                select(InstanceDraftRecord).where(
+                    InstanceDraftRecord.workspace_id == workspace_id,
+                    InstanceDraftRecord.session_id == session_id,
+                    InstanceDraftRecord.kind == "material_object",
+                    InstanceDraftRecord.target_id.in_(missing_endpoints),
+                )
+            )
+        }
+        ep_ev = _load_instance_evidence_map(
+            db, workspace_id, "instance", [r.id for r in ep_rows]
+        )
+        for ep in ep_rows:
+            draft_override = ep_drafts.get(ep.id)
+            if draft_override is not None and draft_override.content_json is not None:
+                elem = draft_override.content_json
+            else:
+                elem = instance_store.content(
+                    db, "material_object", ep, ep_ev.get(ep.id, [])
+                )
+            label_elements[ep.id] = ("material_object", elem)
+
+    for entry in raw_entries:
+        if entry.pop("_needs_label"):
+            snap = entry["after"] or entry["before"] or {}
+            kind = entry["target_kind"]
+            entry["display_name"] = element_label(kind, snap, label_elements)
+            entry["owner_label"] = owner_label(kind, snap, label_elements)
+    return raw_entries
+
+
 def list_unpublished_changes(
     db: Session,
     workspace_id: str,
@@ -1671,129 +2293,316 @@ def list_unpublished_changes(
     target_id: str | None = None,
     actor_id: str | None = None,
     actor_kind: ActorKind | None = None,
-    include_undone: bool = False,
     limit: int = 50,
     cursor: str | None = None,
 ) -> dict[str, Any]:
-    """Return this session's unpublished draft changes (MM-03, plan §1.A.4)."""
+    """Return this session's unpublished changes computed as the diff between
+    the current draft (definitions + staged/pending instances) and the session's
+    published baseline (fix2 #1, #2, #5).
+
+    Each item carries ``undo_event_id`` only when it has an eligible change event
+    after the last publish, upgrade cutoff, and last merge-conflict resolution.
+    Instance and change-event queries push filtering, cursor, and limit into SQL.
+    """
+    from ontofoundry_api.services.sessions import version_snapshot
+
     session = db.get(ModelingSessionRecord, session_id)
     if session is None or session.workspace_id != workspace_id:
         raise NotFoundError("建模会话不存在")
 
-    published_seq = _last_published_seq(db, workspace_id, session_id)
-    cutoff = _undo_cutoff(db)
-    active_events = _active_draft_events(db, workspace_id, session_id, published_seq, cutoff)
-    total_active = len(active_events)
+    base_defs = version_snapshot(db, workspace_id, session.base_version_id)
+    draft_defs = session.draft_json
+    all_def_diffs = element_changes(base_defs, draft_defs)
+    if target_id is not None:
+        all_def_diffs = [d for d in all_def_diffs if d["element_id"] == target_id]
+    def_diffs_by_id = {d["element_id"]: d for d in all_def_diffs}
 
-    baseline = instance_store.baseline(db, workspace_id, session_id)
-    current_combined = combined_snapshot(session.draft_json, baseline)
-    current_elements = _snapshot_elements(current_combined)
-    reverse_refs = _live_reverse_refs(current_combined)
-
-    query = select(ChangeEventRecord).where(
-        ChangeEventRecord.workspace_id == workspace_id,
-        ChangeEventRecord.session_id == session_id,
-        ChangeEventRecord.subject == "draft",
-        ChangeEventRecord.version_id.is_(None),
-        ChangeEventRecord.seq > published_seq,
+    published_seq, upgrade_cutoff_at, session_cutoff_seq, session_cutoff_at = (
+        _undo_boundaries(db, workspace_id, session_id)
     )
-    if not include_undone:
-        query = query.where(ChangeEventRecord.undone_at.is_(None))
-    if target_id:
-        query = query.where(ChangeEventRecord.target_id == target_id)
-    if actor_id:
-        query = query.where(ChangeEventRecord.actor_id == actor_id)
-    if actor_kind:
-        query = query.where(ChangeEventRecord.actor_kind == actor_kind)
 
-    anchor: ChangeEventRecord | None = None
-    if cursor:
-        anchor = db.get(ChangeEventRecord, cursor)
-        if (
-            anchor is None
-            or anchor.workspace_id != workspace_id
-            or anchor.session_id != session_id
-            or not _is_undoable_event(
-                anchor, published_seq=published_seq, cutoff=cutoff, include_undone=include_undone
-            )
+    page_stubs: list[tuple[str, str, Any]] = []
+    next_cursor: str | None = None
+    total = 0
+
+    if actor_id is None and actor_kind is None:
+        if cursor is not None and not _cursor_exists_in_session_diffs(
+            db, workspace_id, session_id, cursor, def_diffs_by_id, target_id=target_id
         ):
             raise ServiceError("游标无效", code="INVALID_CURSOR", status_code=422)
 
-    all_rows = db.scalars(
-        query.order_by(ChangeEventRecord.seq.desc(), ChangeEventRecord.id.desc())
-    ).all()
-    eligible = [
-        row
-        for row in all_rows
-        if _is_undoable_event(
-            row, published_seq=published_seq, cutoff=cutoff, include_undone=include_undone
+        obj_conds: list[Any] = [
+            DocumentInstanceRecord.workspace_id == workspace_id,
+            DocumentInstanceRecord.session_id == session_id,
+            DocumentInstanceRecord.state == "staged",
+        ]
+        link_conds: list[Any] = [
+            InstanceLinkRecord.workspace_id == workspace_id,
+            InstanceLinkRecord.session_id == session_id,
+            InstanceLinkRecord.state == "staged",
+        ]
+        draft_conds: list[Any] = [
+            InstanceDraftRecord.workspace_id == workspace_id,
+            InstanceDraftRecord.session_id == session_id,
+        ]
+        if target_id is not None:
+            obj_conds.append(DocumentInstanceRecord.id == target_id)
+            link_conds.append(InstanceLinkRecord.id == target_id)
+            draft_conds.append(InstanceDraftRecord.target_id == target_id)
+
+        total = (
+            len(all_def_diffs)
+            + (db.scalar(select(func.count()).select_from(DocumentInstanceRecord).where(*obj_conds)) or 0)
+            + (db.scalar(select(func.count()).select_from(InstanceLinkRecord).where(*link_conds)) or 0)
+            + (db.scalar(select(func.count()).select_from(InstanceDraftRecord).where(*draft_conds)) or 0)
         )
-        and (
-            anchor is None
-            or (row.seq, row.id) < (anchor.seq, anchor.id)
+
+        # Fetch at most limit + 1 candidates strictly after cursor from each source in SQL.
+        fetch_n = limit + 1
+        candidates: list[tuple[str, str, Any]] = []
+        for d in all_def_diffs:
+            if cursor is None or d["element_id"] > cursor:
+                candidates.append(("def", d["element_id"], d))
+                if len(candidates) >= fetch_n:
+                    break
+
+        obj_page_conds = list(obj_conds)
+        link_page_conds = list(link_conds)
+        draft_page_conds = list(draft_conds)
+        if cursor is not None:
+            obj_page_conds.append(DocumentInstanceRecord.id > cursor)
+            link_page_conds.append(InstanceLinkRecord.id > cursor)
+            draft_page_conds.append(InstanceDraftRecord.target_id > cursor)
+
+        for row in db.scalars(
+            select(DocumentInstanceRecord)
+            .where(*obj_page_conds)
+            .order_by(DocumentInstanceRecord.id.asc())
+            .limit(fetch_n)
+        ):
+            candidates.append(("staged_obj", row.id, row))
+        for row in db.scalars(
+            select(InstanceLinkRecord)
+            .where(*link_page_conds)
+            .order_by(InstanceLinkRecord.id.asc())
+            .limit(fetch_n)
+        ):
+            candidates.append(("staged_link", row.id, row))
+        for row in db.scalars(
+            select(InstanceDraftRecord)
+            .where(*draft_page_conds)
+            .order_by(InstanceDraftRecord.target_id.asc())
+            .limit(fetch_n)
+        ):
+            candidates.append(("inst_draft", row.target_id, row))
+
+        candidates.sort(key=lambda item: item[1])
+        page_stubs = candidates[:limit]
+        if len(candidates) > limit and page_stubs:
+            next_cursor = page_stubs[-1][1]
+    else:
+        # Push actor_id / actor_kind filtering into SQL over latest non-undone draft events.
+        actor_events = _latest_draft_events_for_targets(
+            db,
+            workspace_id,
+            session_id,
+            published_seq,
+            [target_id] if target_id is not None else None,
+            actor_id=actor_id,
+            actor_kind=actor_kind,
         )
-    ]
-    rows = eligible[: limit + 1]
-    page = rows[:limit]
-    actor_ids = sorted({row.actor_id for row in page})
+        actor_target_ids = sorted(actor_events)
+        matching_source: dict[str, str] = {}
+        if actor_target_ids:
+            for tid in actor_target_ids:
+                if tid in def_diffs_by_id:
+                    matching_source[tid] = "def"
+            remaining_ids = [tid for tid in actor_target_ids if tid not in matching_source]
+            if remaining_ids:
+                for tid in db.scalars(
+                    select(DocumentInstanceRecord.id).where(
+                        DocumentInstanceRecord.workspace_id == workspace_id,
+                        DocumentInstanceRecord.session_id == session_id,
+                        DocumentInstanceRecord.state == "staged",
+                        DocumentInstanceRecord.id.in_(remaining_ids),
+                    )
+                ):
+                    matching_source[tid] = "staged_obj"
+                for tid in db.scalars(
+                    select(InstanceLinkRecord.id).where(
+                        InstanceLinkRecord.workspace_id == workspace_id,
+                        InstanceLinkRecord.session_id == session_id,
+                        InstanceLinkRecord.state == "staged",
+                        InstanceLinkRecord.id.in_(remaining_ids),
+                    )
+                ):
+                    matching_source[tid] = "staged_link"
+                for tid in db.scalars(
+                    select(InstanceDraftRecord.target_id).where(
+                        InstanceDraftRecord.workspace_id == workspace_id,
+                        InstanceDraftRecord.session_id == session_id,
+                        InstanceDraftRecord.target_id.in_(remaining_ids),
+                    )
+                ):
+                    matching_source[tid] = "inst_draft"
+
+        ordered_ids = sorted(matching_source)
+        if cursor is not None:
+            if cursor not in matching_source:
+                raise ServiceError("游标无效", code="INVALID_CURSOR", status_code=422)
+            idx = ordered_ids.index(cursor)
+            after_cursor = ordered_ids[idx + 1 :]
+        else:
+            after_cursor = ordered_ids
+        total = len(ordered_ids)
+        page_ids = after_cursor[:limit]
+        if len(after_cursor) > limit and page_ids:
+            next_cursor = page_ids[-1]
+
+        staged_obj_page_ids = [tid for tid in page_ids if matching_source[tid] == "staged_obj"]
+        staged_link_page_ids = [tid for tid in page_ids if matching_source[tid] == "staged_link"]
+        inst_draft_page_ids = [tid for tid in page_ids if matching_source[tid] == "inst_draft"]
+        staged_objs_map = (
+            {
+                r.id: r
+                for r in db.scalars(
+                    select(DocumentInstanceRecord).where(
+                        DocumentInstanceRecord.workspace_id == workspace_id,
+                        DocumentInstanceRecord.id.in_(staged_obj_page_ids),
+                    )
+                )
+            }
+            if staged_obj_page_ids
+            else {}
+        )
+        staged_links_map = (
+            {
+                r.id: r
+                for r in db.scalars(
+                    select(InstanceLinkRecord).where(
+                        InstanceLinkRecord.workspace_id == workspace_id,
+                        InstanceLinkRecord.id.in_(staged_link_page_ids),
+                    )
+                )
+            }
+            if staged_link_page_ids
+            else {}
+        )
+        inst_drafts_map = (
+            {
+                r.target_id: r
+                for r in db.scalars(
+                    select(InstanceDraftRecord).where(
+                        InstanceDraftRecord.workspace_id == workspace_id,
+                        InstanceDraftRecord.session_id == session_id,
+                        InstanceDraftRecord.target_id.in_(inst_draft_page_ids),
+                    )
+                )
+            }
+            if inst_draft_page_ids
+            else {}
+        )
+        for tid in page_ids:
+            src = matching_source[tid]
+            if src == "def":
+                page_stubs.append(("def", tid, def_diffs_by_id[tid]))
+            elif src == "staged_obj" and tid in staged_objs_map:
+                page_stubs.append(("staged_obj", tid, staged_objs_map[tid]))
+            elif src == "staged_link" and tid in staged_links_map:
+                page_stubs.append(("staged_link", tid, staged_links_map[tid]))
+            elif src == "inst_draft" and tid in inst_drafts_map:
+                page_stubs.append(("inst_draft", tid, inst_drafts_map[tid]))
+
+    if not page_stubs:
+        return UnpublishedChangesPageRead(
+            items=[], next_cursor=None, total=total
+        ).model_dump(mode="json")
+
+    page_diffs = _materialize_page_diffs(
+        db, workspace_id, session_id, page_stubs, draft_defs, base_defs
+    )
+    page_target_ids = [d["target_id"] for d in page_diffs]
+
+    latest_events = _latest_draft_events_for_targets(
+        db, workspace_id, session_id, published_seq, page_target_ids
+    )
+    undoable_by_target = _undoable_events_for_targets(
+        db,
+        workspace_id,
+        session_id,
+        page_target_ids,
+        published_seq=published_seq,
+        upgrade_cutoff_at=upgrade_cutoff_at,
+        session_cutoff_seq=session_cutoff_seq,
+        session_cutoff_at=session_cutoff_at,
+    )
+
+    actor_ids = sorted({ev.actor_id for ev in latest_events.values() if ev.actor_id})
     names: dict[str, str] = {}
     if actor_ids:
         for user in db.scalars(select(UserRecord).where(UserRecord.id.in_(actor_ids))):
             names[user.id] = user.display_name or user.username
 
-    # Build element context for labels (live snapshot + event before/after fallbacks).
-    label_elements = dict(current_elements)
-    for row in page:
-        snap = row.after or row.before
-        if snap and row.target_id and row.target_kind and row.target_id not in label_elements:
-            label_elements[row.target_id] = (row.target_kind, snap)
-
+    has_undoable_on_page = any(undoable_by_target.get(tid) for tid in page_target_ids)
+    active_events: list[ChangeEventRecord] = []
+    current_elements: dict[str, tuple[str, dict[str, Any]]] = {}
+    reverse_refs: dict[str, list[tuple[str, str, str | None]]] = {}
+    if has_undoable_on_page:
+        active_events = _active_draft_events(
+            db,
+            workspace_id,
+            session_id,
+            published_seq=published_seq,
+            upgrade_cutoff_at=upgrade_cutoff_at,
+            session_cutoff_seq=session_cutoff_seq,
+            session_cutoff_at=session_cutoff_at,
+        )
+        baseline = instance_store.baseline(db, workspace_id, session_id)
+        current_combined = combined_snapshot(draft_defs, baseline)
+        current_elements = _snapshot_elements(current_combined)
+        reverse_refs = _live_reverse_refs(current_combined)
     active_ids = {ev.id for ev in active_events}
+
     items: list[UnpublishedChangeRead] = []
-    for row in page:
-        snap = row.after or row.before or {}
-        kind = row.target_kind or ""
-        tid = row.target_id or ""
+    for entry in page_diffs:
+        tid = entry["target_id"]
+        latest_ev = latest_events.get(tid)
+        target_undoable = undoable_by_target.get(tid, [])
+        undo_event = target_undoable[0] if target_undoable else None
+        undo_event_id = undo_event.id if undo_event is not None else None
         dependents: list[str] = []
-        if row.id in active_ids:
+        if undo_event_id is not None and undo_event_id in active_ids:
             closure = _compute_undo_closure(
-                row.id, active_events, current_elements, reverse_refs
+                undo_event_id, active_events, current_elements, reverse_refs
             )
-            dependents = sorted(closure - {row.id})
+            dependents = sorted(closure - {undo_event_id})
         items.append(
             UnpublishedChangeRead(
-                id=row.id,
-                workspace_id=row.workspace_id,
-                session_id=row.session_id,
-                at=row.at,
-                seq=row.seq,
-                actor_id=row.actor_id,
-                actor_display_name=names.get(row.actor_id),
-                actor_kind=row.actor_kind,
-                action=row.action,
-                target_kind=kind,
+                target_kind=entry["target_kind"],
                 target_id=tid,
-                display_name=element_label(kind, snap, label_elements),
-                owner_label=owner_label(kind, snap, label_elements),
-                before=row.before,
-                after=row.after,
-                field_changes=(
-                    field_changes(row.before, row.after)
-                    if row.before and row.after
-                    else []
-                ),
-                atomic_group_id=row.atomic_group_id,
-                undone=row.undone_at is not None,
-                undone_at=row.undone_at,
-                cause_id=row.cause_id,
+                action=entry["action"],
+                display_name=entry["display_name"],
+                owner_label=entry["owner_label"],
+                before=entry["before"],
+                after=entry["after"],
+                field_changes=entry["field_changes"],
+                undo_event_id=undo_event_id,
+                undoable_event_ids=[ev.id for ev in target_undoable],
+                atomic_group_id=undo_event.atomic_group_id if undo_event is not None else None,
                 dependent_event_ids=dependents,
+                actor_id=latest_ev.actor_id if latest_ev is not None else None,
+                actor_display_name=(
+                    names.get(latest_ev.actor_id) if latest_ev is not None else None
+                ),
+                actor_kind=latest_ev.actor_kind if latest_ev is not None else None,
+                at=latest_ev.at if latest_ev is not None else None,
             )
         )
 
     return UnpublishedChangesPageRead(
         items=items,
-        next_cursor=page[-1].id if len(rows) > limit else None,
-        total_active=total_active,
+        next_cursor=next_cursor,
+        total=total,
     ).model_dump(mode="json")
 
 

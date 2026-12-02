@@ -124,33 +124,28 @@ class ChangeEventPageRead(Strict):
 
 
 class UnpublishedChangeRead(Strict):
-    id: str
-    workspace_id: str
-    session_id: str
-    at: datetime
-    seq: int
-    actor_id: str
-    actor_display_name: str | None = None
-    actor_kind: ActorKind
-    action: Literal["added", "updated", "removed"]
     target_kind: str
     target_id: str
+    action: Literal["added", "updated", "removed"]
     display_name: str
     owner_label: str | None = None
     before: JsonValue = None
     after: JsonValue = None
     field_changes: list[dict[str, JsonValue]] = Field(default_factory=list)
+    undo_event_id: str | None = None
+    undoable_event_ids: list[str] = Field(default_factory=list)
     atomic_group_id: str | None = None
-    undone: bool = False
-    undone_at: datetime | None = None
-    cause_id: str | None = None
     dependent_event_ids: list[str] = Field(default_factory=list)
+    actor_id: str | None = None
+    actor_display_name: str | None = None
+    actor_kind: ActorKind | None = None
+    at: datetime | None = None
 
 
 class UnpublishedChangesPageRead(Strict):
     items: list[UnpublishedChangeRead]
     next_cursor: str | None = None
-    total_active: int = Field(ge=0)
+    total: int = Field(ge=0)
 
 
 class UndoChangeRequest(Strict):
