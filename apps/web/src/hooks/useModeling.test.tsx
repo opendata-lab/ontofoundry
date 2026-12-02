@@ -4,10 +4,11 @@ import { afterEach, expect, it, vi } from "vitest";
 import { modelingApi } from "../api/client";
 import type { ModelingSession } from "../api/types";
 import { modelingSession, sessionSummary } from "../test/apiRecords";
+import { PageTabContext } from "./usePageTab";
 import { useModeling } from "./useModeling";
 
 vi.mock("../api/client", () => ({
-  modelingApi: { get: vi.fn(), sessions: vi.fn() },
+  modelingApi: { get: vi.fn(), sessions: vi.fn(), create: vi.fn() },
 }));
 afterEach(() => {
   cleanup();
@@ -37,13 +38,13 @@ it.each(["resolve", "reject"])(
         </MemoryRouter>
       ),
     });
-    act(() => result.current.select("new"));
-    await waitFor(() => expect(result.current.session?.id).toBe("new"));
+    act(() => result.current.select("next"));
+    await waitFor(() => expect(result.current.session?.id).toBe("next"));
     await act(async () => {
       if (outcome === "resolve") resolveOld(session("old"));
       else rejectOld(new Error("old request failed"));
     });
-    expect(result.current.session?.id).toBe("new");
+    expect(result.current.session?.id).toBe("next");
     expect(result.current.error).toBe("");
   },
 );
@@ -80,7 +81,7 @@ it("automatically resumes the latest active session when the URL has none", asyn
   expect(modelingApi.get).toHaveBeenCalledWith("w", "active");
 });
 
-it("clears the current session without immediately re-entering an active session", async () => {
+it("clears the current session to ?session=new without affecting delivery auto-resume", async () => {
   vi.mocked(modelingApi.sessions).mockResolvedValue({
     items: [
       sessionSummary({
@@ -95,16 +96,51 @@ it("clears the current session without immediately re-entering an active session
     Promise.resolve(session(id)),
   );
 
-  const { result } = renderHook(() => useModeling("w-clear"), {
+  const builder = renderHook(() => useModeling("w-shared"), {
     wrapper: ({ children }) => (
-      <MemoryRouter initialEntries={["/?session=active&panel=proposals"]}>
+      <MemoryRouter initialEntries={["/workspaces/w-shared/builder?session=active&panel=proposals"]}>
         {children}
       </MemoryRouter>
     ),
   });
 
-  await waitFor(() => expect(result.current.session?.id).toBe("active"));
-  act(() => result.current.clear());
-  await waitFor(() => expect(result.current.sessionId).toBeNull());
-  expect(result.current.session).toBeNull();
+  await waitFor(() => expect(builder.result.current.session?.id).toBe("active"));
+  act(() => builder.result.current.clear());
+  await waitFor(() => expect(builder.result.current.sessionId).toBeNull());
+  expect(builder.result.current.session).toBeNull();
+
+  // DeliveryPage in the same workspace still auto-resumes the running session.
+  const delivery = renderHook(() => useModeling("w-shared"), {
+    wrapper: ({ children }) => (
+      <MemoryRouter initialEntries={["/workspaces/w-shared/delivery"]}>
+        {children}
+      </MemoryRouter>
+    ),
+  });
+  await waitFor(() => expect(delivery.result.current.sessionId).toBe("active"));
+  // Selecting on DeliveryPage does not yank the blank builder tab back to active.
+  act(() => delivery.result.current.select("active"));
+  expect(builder.result.current.sessionId).toBeNull();
+});
+
+it("promotes only the originating tab via replaceHref and records createdSessionId", async () => {
+  vi.mocked(modelingApi.sessions).mockResolvedValue({ items: [] });
+  vi.mocked(modelingApi.create).mockResolvedValue(session("s-created"));
+  const replaceHref = vi.fn();
+
+  const { result } = renderHook(() => useModeling("w-create"), {
+    wrapper: ({ children }) => (
+      <MemoryRouter initialEntries={["/workspaces/w-create/builder?session=new"]}>
+        <PageTabContext.Provider value={{ active: false, update: vi.fn(), replaceHref }}>
+          {children}
+        </PageTabContext.Provider>
+      </MemoryRouter>
+    ),
+  });
+
+  await act(async () => {
+    await result.current.ensure("model");
+  });
+  expect(replaceHref).toHaveBeenCalledWith("/workspaces/w-create/builder?session=s-created");
+  expect(result.current.createdSessionId).toBe("s-created");
 });

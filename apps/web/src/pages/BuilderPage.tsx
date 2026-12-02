@@ -355,26 +355,27 @@ export function BuilderPage() {
   // Modeling offers two permission modes (plan / acceptEdits), defaulting to
   // plan. Daily mode only asks questions, so it has no picker.
   // The SDK resets the picker whenever the config is reassigned, so it is
-  // assigned only when the mode or the shown session changes. The id a new
-  // session gains on its first send is the same session: the user's pick stays.
+  // assigned only when the mode or the shown session changes. Only a session
+  // just created by this tab on its first send keeps the user's pick; opening
+  // any historical session resets to default plan.
   const composer = useRef<{ mode?: SessionMode; id: string | null }>({ id: null });
-  const sessionKey = session?.id ?? null;
-  const executed = !!session?.dataagent_topic_id;
+  const sessionKey = sessionId;
   useLayoutEffect(() => {
     const el = conversation.current;
     if (!el) return;
     const shown = composer.current;
-    const created = shown.mode !== undefined && shown.id === null && sessionKey !== null && !executed;
-    const changed = shown.mode !== mode || (shown.id !== sessionKey && !created);
+    const createdHere =
+      shown.mode !== undefined &&
+      shown.id === null &&
+      sessionKey !== null &&
+      sessionKey === model.createdSessionId;
+    const changed = shown.mode !== mode || (shown.id !== sessionKey && !createdHere);
     composer.current = { mode, id: sessionKey };
     if (!changed) return;
     el.composerConfig = mode === "model"
       ? { permissionModes: PERMISSION_MODES, permissionMode: "plan" }
       : {};
-    // `executed` is read only when the session changes; a later change must not
-    // reassign the config.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, sessionKey]);
+  }, [mode, sessionKey, model.createdSessionId]);
   useLayoutEffect(() => {
     const el = conversation.current;
     if (!el) return;

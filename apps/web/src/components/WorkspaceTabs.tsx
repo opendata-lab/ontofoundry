@@ -52,11 +52,13 @@ const TabPanel = memo(function TabPanel({
   tab,
   active,
   update,
+  replaceHref,
   close,
 }: {
   tab: PageTab;
   active: boolean;
   update: (id: string, meta: PageTabMeta) => void;
+  replaceHref: (id: string, href: string) => void;
   close: (id: string) => void;
 }) {
   const pageMeta = useRef<PageTabMeta>({});
@@ -75,8 +77,14 @@ const TabPanel = memo(function TabPanel({
     [report],
   );
   const context = useMemo(
-    () => ({ active, update: setMeta, updateElement: setElementMeta, close: () => close(tab.id) }),
-    [active, setMeta, setElementMeta, close, tab.id],
+    () => ({
+      active,
+      update: setMeta,
+      updateElement: setElementMeta,
+      replaceHref: (href: string) => replaceHref(tab.id, href),
+      close: () => close(tab.id),
+    }),
+    [active, setMeta, setElementMeta, replaceHref, close, tab.id],
   );
   const location = useMemo(
     () => ({
@@ -133,28 +141,23 @@ export function WorkspaceTabs({
   // that render could be dropped when a page's synchronous title update
   // landed alongside it, leaving the previous tab on screen.
   const resyncTo = useRef<string | null>(null);
+  const syncUrlTo = useRef<string | null>(null);
   useLayoutEffect(() => {
-    const reuseSamePage =
-      (location.state as { tabOperation?: string } | null)?.tabOperation !==
-      "session-cleared";
+    syncUrlTo.current = null;
     setState((current) => {
-      const next = openTab(
-        current,
-        href,
-        navigationType === "REPLACE",
-        reuseSamePage,
-      );
+      const next = openTab(current, href, navigationType === "REPLACE");
       const target = next.tabs.find((t) => t.id === next.active);
       // A bare menu link that brought an open tab forward leaves the URL short
       // of that tab's address (its session); put the address back.
       resyncTo.current = target && tabKey(target.href) !== tabKey(href) ? target.href : null;
       return next;
     });
-  }, [location.key, location.state, href, navigationType]);
+  }, [location.key, href, navigationType]);
   useEffect(() => {
-    const to = resyncTo.current;
+    const to = resyncTo.current ?? syncUrlTo.current;
     if (!to) return;
     resyncTo.current = null;
+    syncUrlTo.current = null;
     void navigate(to, { replace: true });
   });
   useEffect(() => preloadWorkspacePages(), []);
@@ -201,6 +204,19 @@ export function WorkspaceTabs({
       ?.querySelector('[aria-selected="true"]')
       ?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
   }, [state.tabs, state.active]);
+  const replaceHref = useCallback((id: string, nextHref: string) => {
+    setState((current) => {
+      const tab = current.tabs.find((t) => t.id === id);
+      if (!tab || tab.href === nextHref) return current;
+      if (current.active === id) syncUrlTo.current = nextHref;
+      return {
+        ...current,
+        tabs: current.tabs.map((t) =>
+          t.id === id ? { ...t, href: nextHref } : t,
+        ),
+      };
+    });
+  }, []);
   const update = useCallback((id: string, meta: PageTabMeta) => {
     setState((current) => {
       const tab = current.tabs.find((t) => t.id === id);
@@ -313,7 +329,7 @@ export function WorkspaceTabs({
             return {
               key: tab.id,
               children: tab.visited ? (
-                <TabPanel tab={tab} active={state.active === tab.id} update={update} close={closeFromPage} />
+                <TabPanel tab={tab} active={state.active === tab.id} update={update} replaceHref={replaceHref} close={closeFromPage} />
               ) : null,
               label: (
                 <span

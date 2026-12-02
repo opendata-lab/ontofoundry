@@ -55,6 +55,7 @@ beforeEach(() => {
   context.model = {
     session: session(),
     sessionId: "s1",
+    createdSessionId: null,
     setSession: vi.fn(),
     sessions: [],
     error: "",
@@ -206,6 +207,7 @@ it("keeps the user's pick when the first send creates the session and its topic"
 it("keeps the picker when a new session is created by its first send", async () => {
   context.model.session = null;
   context.model.sessionId = null;
+  context.model.createdSessionId = null;
   const { container, rerender } = renderWithProviders(<MemoryRouter><BuilderPage /></MemoryRouter>);
   await ready();
   const el = container.querySelector("dataagent-conversation") as AgentConversationElement;
@@ -214,9 +216,29 @@ it("keeps the picker when a new session is created by its first send", async () 
 
   context.model.session = { ...session(), mode: "model" };
   context.model.sessionId = "s1";
+  context.model.createdSessionId = "s1";
   rerender(<MemoryRouter><BuilderPage /></MemoryRouter>);
   await ready();
   expect(el.composerConfig).toBe(before);
+});
+
+it("resets the picker to plan when opening an unexecuted historical session from a blank view", async () => {
+  context.model.session = null;
+  context.model.sessionId = null;
+  context.model.createdSessionId = null;
+  const { container, rerender } = renderWithProviders(<MemoryRouter><BuilderPage /></MemoryRouter>);
+  await ready();
+  const el = container.querySelector("dataagent-conversation") as AgentConversationElement;
+  const before = el.composerConfig;
+
+  // Historical session with no DataAgent topic yet must not inherit the blank view's pick.
+  context.model.session = { ...session(), id: "s-hist", mode: "model", dataagent_topic_id: null };
+  context.model.sessionId = "s-hist";
+  context.model.createdSessionId = null;
+  rerender(<MemoryRouter><BuilderPage /></MemoryRouter>);
+  await ready();
+  expect(el.composerConfig).not.toBe(before);
+  expect(el.composerConfig).toEqual({ permissionModes: expect.any(Array), permissionMode: "plan" });
 });
 
 it("resets the picker to plan when another session is opened", async () => {

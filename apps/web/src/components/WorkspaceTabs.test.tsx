@@ -14,17 +14,21 @@ import {
   useRoutes,
   useSearchParams,
 } from "react-router-dom";
-import { useState } from "react";
+import { useContext, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { usePageTab } from "../hooks/usePageTab";
+import { PageTabContext, usePageTab } from "../hooks/usePageTab";
 import { renderWithProviders } from "../test/renderWithProviders";
 import { WorkspaceTabs } from "./WorkspaceTabs";
+
+let latestReplaceHref: ((href: string) => void) | undefined;
 
 function TestPage() {
   const { typeId } = useParams();
   const [params] = useSearchParams();
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
+  const tab = useContext(PageTabContext);
+  if (params.get("session") === "new") latestReplaceHref = tab?.replaceHref;
   usePageTab({
     title: typeId ? `对象 ${typeId}` : undefined,
     dirty: !!typeId && !!text,
@@ -212,5 +216,27 @@ describe("页签交互", () => {
     expect(screen.queryByRole("button", { name: "放弃并离开" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "返回页面" }));
     expect(router.state.location.pathname).toBe("/workspaces/w/view");
+  });
+  it("后台页签通过 replaceHref 升级地址时不抢占当前活动页签也不多开页签", async () => {
+    latestReplaceHref = undefined;
+    const router = show("/workspaces/w/builder?session=new");
+    expect(tabItems()).toHaveLength(1);
+    expect(latestReplaceHref).toBeTypeOf("function");
+    await act(() => router.navigate("/workspaces/w/mappings"));
+    expect(tabItems()).toHaveLength(2);
+    expect(router.state.location.pathname).toBe("/workspaces/w/mappings");
+
+    act(() => latestReplaceHref!("/workspaces/w/builder?session=s-created"));
+    expect(tabItems()).toHaveLength(2);
+    expect(router.state.location.pathname).toBe("/workspaces/w/mappings");
+
+    fireEvent.click(tabs().getByRole("tab", { name: "本体构建" }));
+    await waitFor(() =>
+      expect(router.state.location.pathname + router.state.location.search).toBe(
+        "/workspaces/w/builder?session=s-created",
+      ),
+    );
+    expect(tabItems()).toHaveLength(2);
+    expect(screen.getByRole("tabpanel")).toHaveTextContent("列表 / s-created");
   });
 });

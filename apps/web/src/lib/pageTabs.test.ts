@@ -54,10 +54,28 @@ describe("路由页签身份", () => {
     expect(s.active).toBe(release);
     s = openTab(s, base + "/builder");
     expect(s.active).toBe(first);
-    // Explicit blank new session opens a fresh builder tab instead of reusing an existing session tab.
-    s = openTab(s, base + "/builder", true, false);
+    // Explicit blank new session (?session=new) opens a distinct tab, promotes on session creation, and survives restore.
+    s = openTab(s, base + "/builder?session=new", true);
     expect(s.tabs).toHaveLength(5);
-    expect(s.tabs.find((t) => t.id === s.active)?.href).toBe(base + "/builder");
+    const blankId = s.active;
+    expect(s.tabs.find((t) => t.id === blankId)?.href).toBe(base + "/builder?session=new");
+    const restored = restoreTabs(
+      JSON.stringify([
+        { href: base + "/builder?session=s1", title: "构建 · 会话一" },
+        { href: base + "/builder?session=new", title: "本体构建" },
+        { href: base + "/mappings", title: "数据管理" },
+      ]),
+      base,
+    );
+    expect(restored.tabs.map((t) => [t.href, t.title])).toEqual([
+      [base + "/builder?session=s1", "构建 · 会话一"],
+      [base + "/builder?session=new", "本体构建"],
+      [base + "/mappings", "数据管理"],
+    ]);
+    s = openTab(s, base + "/builder?session=s3", true);
+    expect(s.tabs).toHaveLength(5);
+    expect(s.active).toBe(blankId);
+    expect(s.tabs.find((t) => t.id === blankId)?.href).toBe(base + "/builder?session=s3");
   });
   it("关闭当前页返回最近访问页，关闭其他页不改变当前页", () => {
     let s = openTab(empty(), base + "/view");

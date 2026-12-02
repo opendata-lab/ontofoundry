@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { modelingSession } from "../../src/test/apiRecords";
 import { ELEMENTS, INSTANCE_FACT, INSTANCE_LABEL, INSTANCE_TYPE, mockCanvasApi, REVIEW_SESSION_ID, WORKSPACE_ID } from "./fixtures";
 
 /** Panel sizes come from ratios and sub-pixel layout; a couple of pixels is the same position. */
@@ -261,4 +262,227 @@ test("builder shows a rejected result without creating a batch", async ({ page }
   await expect(page.getByRole("tab", { name: /不可接受|冲突/ })).toHaveCount(0);
   await page.evaluate(() => document.fonts.ready);
   await expect(page).toHaveScreenshot("builder-result-failed.png", { fullPage: true });
+});
+
+test("builder keeps blank session across reload and promotes only the originating tab when switching mid-create", async ({ page }) => {
+  await mockCanvasApi(page);
+  const createdId = "session-created-e2e";
+  const createdSession = modelingSession({
+    id: createdId,
+    workspace_id: WORKSPACE_ID,
+    created_by: "user-visual-demo",
+    base_version_id: "ver-visual-demo-2",
+    title: "虚构新建会话",
+    mode: "model",
+    revision: 0,
+    task_status: "idle",
+    updated_at: "2026-10-18T02:00:00Z",
+  });
+  let createCalls = 0;
+  let releaseCreate!: () => void;
+  const createStarted = new Promise<void>((resolve) => {
+    void page.route(
+      (url) => url.pathname === `/api/v1/workspaces/${WORKSPACE_ID}/sessions`,
+      async (route) => {
+        if (route.request().method() === "POST") {
+          createCalls += 1;
+          resolve();
+          await new Promise<void>((done) => { releaseCreate = done; });
+          await route.fulfill({ status: 201, json: createdSession });
+          return;
+        }
+        await route.fallback();
+      },
+    );
+  });
+  const sentMessages: { path: string; content: string }[] = [];
+  await page.route(
+    (url) => url.pathname.startsWith(`/api/v1/workspaces/${WORKSPACE_ID}/sessions/${createdId}`),
+    async (route) => {
+      const { pathname } = new URL(route.request().url());
+      if (pathname.endsWith("/proposal-batches")) {
+        await route.fulfill({ json: { items: [], next_cursor: null } });
+      } else if (pathname.endsWith("/agent-conversation/messages")) {
+        const body = route.request().postDataJSON() as { content: string };
+        sentMessages.push({ path: pathname, content: body.content });
+        await route.fulfill({ status: 202, json: { task_id: `task-${sentMessages.length}`, status: "running" } });
+      } else if (pathname.endsWith("/agent-conversation/events")) {
+        const taskId = `task-${Math.max(1, sentMessages.length)}`;
+        await route.fulfill({
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+          body: `event: done\ndata: ${JSON.stringify({ task_id: taskId, status: "finished" })}\n\n`,
+        });
+      } else if (pathname.endsWith("/agent-conversation")) {
+        await route.fulfill({ json: { messages: [], run: null } });
+      } else {
+        await route.fulfill({
+          json: sentMessages.length
+            ? { ...createdSession, task_status: "finished", result_state: "done" }
+            : createdSession,
+        });
+      }
+    },
+  );
+
+  const tabStrip = page.getByRole("tablist", { name: "已打开的页面" });
+  const tabs = tabStrip.locator("[role=tab][aria-selected]");
+
+  await page.goto(`${base}/builder?session=${REVIEW_SESSION_ID}&panel=proposals`);
+  await expect(page.getByRole("heading", { name: "供应商范围修订", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "新建会话", exact: true }).click();
+  await expect(page).toHaveURL(new RegExp(`/builder\\?session=new$`));
+  await expect(tabs).toHaveCount(2);
+
+  // Switch away and reload: both the existing session tab and the explicit blank tab survive.
+  await page.getByRole("navigation", { name: "工作空间导航" }).getByRole("link", { name: "数据管理", exact: true }).click();
+  await expect(page).toHaveURL(new RegExp(`/mappings$`));
+  await expect(tabs).toHaveCount(3);
+  await page.reload();
+  await expect(tabs).toHaveCount(3);
+  await expect(tabStrip.getByRole("tab", { name: "构建 · 供应商范围修订", exact: true })).toBeVisible();
+  await expect(tabStrip.getByRole("tab", { name: "本体构建", exact: true })).toBeVisible();
+
+  // Switch back to the blank tab and send message 1 while create is deferred, then switch to 数据管理 mid-flight.
+  await tabStrip.getByRole("tab", { name: "本体构建", exact: true }).click();
+  await expect(page).toHaveURL(new RegExp(`/builder\\?session=new$`));
+  const activePanel = page.locator('[role="tabpanel"]:not([aria-hidden="true"])');
+  const conversation = activePanel.locator("dataagent-conversation");
+  await conversation.locator("textarea").fill("第一条虚构建模消息");
+  await conversation.getByRole("button", { name: "发送", exact: true }).click();
+  await createStarted;
+
+  await tabStrip.getByRole("tab", { name: "数据管理", exact: true }).click();
+  await expect(page).toHaveURL(new RegExp(`/mappings$`));
+  releaseCreate();
+
+  // Creation promotes only the originating blank tab without pulling the user away or opening a 4th tab.
+  await expect.poll(() => sentMessages.length).toBe(1);
+  expect(sentMessages[0]).toEqual({
+    path: `/api/v1/workspaces/${WORKSPACE_ID}/sessions/${createdId}/agent-conversation/messages`,
+    content: "第一条虚构建模消息",
+  });
+  await expect(page).toHaveURL(new RegExp(`/mappings$`));
+  await expect(tabs).toHaveCount(3);
+  await expect(tabStrip.getByRole("tab", { name: /^构建 · 虚构新建会话/ })).toBeVisible();
+
+  // Returning to the promoted tab and sending message 2 targets the exact same session with no extra tab.
+  await tabStrip.getByRole("tab", { name: /^构建 · 虚构新建会话/ }).click();
+  await expect(page).toHaveURL(new RegExp(`/builder\\?session=${createdId}$`));
+  await expect(tabs).toHaveCount(3);
+  const promotedConversation = page.locator('[role="tabpanel"]:not([aria-hidden="true"]) dataagent-conversation');
+  await expect(promotedConversation.getByText("上一轮结果还在处理，请稍候")).toHaveCount(0);
+  await expect(promotedConversation.locator("textarea")).toBeEnabled();
+  await promotedConversation.locator("textarea").fill("第二条虚构建模消息");
+  await promotedConversation.getByRole("button", { name: "发送", exact: true }).click();
+
+  await expect.poll(() => sentMessages.length).toBe(2);
+  expect(sentMessages[1]).toEqual({
+    path: `/api/v1/workspaces/${WORKSPACE_ID}/sessions/${createdId}/agent-conversation/messages`,
+    content: "第二条虚构建模消息",
+  });
+  expect(createCalls).toBe(1);
+  await expect(tabs).toHaveCount(3);
+});
+
+test("builder resets permission mode to plan when opening an unexecuted historical session from a blank tab", async ({ page }) => {
+  await mockCanvasApi(page);
+  await page.goto(`${base}/builder?session=new`);
+  const conversation = page.locator("dataagent-conversation");
+  const permissionSelect = conversation.getByRole("combobox", { name: "权限模式", exact: true });
+  await expect(permissionSelect).toHaveValue("plan");
+  await permissionSelect.selectOption("acceptEdits");
+  await expect(permissionSelect).toHaveValue("acceptEdits");
+
+  await page.getByRole("button", { name: "建模历史", exact: true }).click();
+  const history = page.getByRole("dialog", { name: "建模历史", exact: true });
+  await history.getByRole("row").filter({ hasText: "供应商范围修订" }).click();
+  await expect(history).not.toBeVisible();
+  await expect(page).toHaveURL(new RegExp(`/builder\\?session=${REVIEW_SESSION_ID}$`));
+  await expect(permissionSelect).toHaveValue("plan");
+});
+
+test("builder expands and approves a waiting_permission plan card inside the conversation", async ({ page }) => {
+  await mockCanvasApi(page);
+  const taskId = "task-plan-pending-1";
+  const requestId = "plan-req-pending-1";
+  const interactions: { path: string; body: Record<string, unknown> }[] = [];
+  await page.route(
+    (url) => url.pathname === `/api/v1/workspaces/${WORKSPACE_ID}/sessions/${REVIEW_SESSION_ID}/agent-conversation`,
+    (route) =>
+      route.fulfill({
+        json: {
+          messages: [
+            {
+              id: "msg-plan-pending",
+              role: "assistant",
+              task_id: taskId,
+              content: "",
+              status: "waiting_permission",
+              blocks: [
+                {
+                  type: "permission_request",
+                  request_id: requestId,
+                  tool_name: "ExitPlanMode",
+                  risk_level: "plan",
+                  summary: [
+                    "# 星河待确认建模计划",
+                    "",
+                    "## 步骤",
+                    ...Array.from({ length: 30 }, (_, i) => `${i + 1}. 新建对象 **虚构实体_${i + 1}**`),
+                  ].join("\n"),
+                  decision: "pending",
+                },
+              ],
+            },
+          ],
+          run: { task_id: taskId, status: "waiting_permission" },
+        },
+      }),
+  );
+  await page.route(
+    (url) => url.pathname === `/api/v1/workspaces/${WORKSPACE_ID}/sessions/${REVIEW_SESSION_ID}/agent-conversation/events`,
+    async (route) => {
+      // Keep the SSE response minimal so the SDK stays parked on the loaded waiting_permission state.
+      await route.fulfill({
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+        body: ": keepalive\n\n",
+      });
+    },
+  );
+  await page.route(
+    (url) => url.pathname === `/api/v1/workspaces/${WORKSPACE_ID}/sessions/${REVIEW_SESSION_ID}/agent-conversation/interactions`,
+    async (route) => {
+      interactions.push({
+        path: new URL(route.request().url()).pathname,
+        body: route.request().postDataJSON() as Record<string, unknown>,
+      });
+      await route.fulfill({ status: 200, json: { ok: true } });
+    },
+  );
+
+  await page.goto(`${base}/builder?session=${REVIEW_SESSION_ID}&panel=proposals`);
+  const conversation = page.locator("dataagent-conversation");
+  const planCard = conversation.locator(".dac-plan-doc");
+  const planBody = conversation.locator(".dac-plan-body");
+  await expect(planBody).toBeVisible();
+
+  await planCard.hover();
+  await conversation.getByRole("button", { name: "查看完整计划", exact: true }).click();
+  await expect(planBody).toHaveClass(/is-full/);
+  await expect(page.getByRole("toolbar", { name: "计划", exact: true })).toHaveCount(0);
+  await expect(page.getByLabel("提案审核面板", { exact: true })).toBeVisible();
+
+  await conversation.getByRole("button", { name: /是，开始执行/ }).click();
+  await expect.poll(() => interactions.length).toBe(1);
+  expect(interactions[0]).toEqual({
+    path: `/api/v1/workspaces/${WORKSPACE_ID}/sessions/${REVIEW_SESSION_ID}/agent-conversation/interactions`,
+    body: {
+      task_id: taskId,
+      kind: "permission",
+      request_id: requestId,
+      payload: { decision: "allow" },
+    },
+  });
 });
