@@ -2,16 +2,14 @@
 
 import argparse
 import json
-from pathlib import Path
 import shutil
 import tempfile
+from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
 BASE = Path(__file__).resolve().parent
-SKILLS = ("ontology-discovery", "entity-extraction", "semantic-grounding")
-# Only the modeling skills run the shared scripts and read the shared references;
-# question answering gets the licence files alone.
-MODELING = ("ontology-discovery", "entity-extraction")
+SKILLS = ("ontology-modeling", "semantic-grounding")
+RETIRED_ZIPS = ("ontology-discovery.zip", "entity-extraction.zip")
 EXCLUDED = shutil.ignore_patterns("__pycache__", "*.pyc", ".pytest_cache", ".DS_Store", "tests", "offline_budget.py")
 
 
@@ -19,12 +17,9 @@ def assemble_skill(name, destination):
     if name not in SKILLS:
         raise ValueError(f"Unknown skill: {name}")
     shutil.copytree(BASE / "skills" / name, destination, ignore=EXCLUDED)
-    if name in MODELING:
-        shutil.copytree(BASE / "shared", destination, dirs_exist_ok=True, ignore=EXCLUDED)
-    else:
-        for path in (BASE / "shared").iterdir():
-            if path.is_file() and path.name != ".DS_Store":
-                shutil.copy2(path, destination / path.name)
+    for path in (BASE / "shared").iterdir():
+        if path.is_file() and path.name != ".DS_Store":
+            shutil.copy2(path, destination / path.name)
 
 
 def archive(directory, output):
@@ -52,11 +47,15 @@ def build(output):
         for filename in ("plugin.json", "install.sh", "迁移说明.md"):
             shutil.copy2(BASE / filename, plugin / filename)
         archive(plugin, output / "ontofoundry-dataagent-plugin.zip")
+    for retired in RETIRED_ZIPS:
+        retired_path = output / retired
+        if retired_path.exists():
+            retired_path.unlink()
     return [output / f"{name}.zip" for name in SKILLS] + [output / "ontofoundry-dataagent-plugin.zip"]
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="组装三个独立技能包和管理员插件包")
+    parser = argparse.ArgumentParser(description="组装两个独立技能包和管理员插件包")
     parser.add_argument("--output-dir", type=Path, default=BASE / "dist")
     args = parser.parse_args()
     for path in build(args.output_dir):

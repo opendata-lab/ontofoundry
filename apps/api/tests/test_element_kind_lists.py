@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import ast
 import inspect
-import json
 import re
 from pathlib import Path
 from typing import get_args
@@ -48,9 +47,6 @@ from ontofoundry_api.services import (
     public_projection,
     version_diff,
 )
-
-REPO_ROOT = Path(__file__).resolve().parents[3]
-EXTRACT_KIT_DIR = REPO_ROOT / "integrations/dataagent/shared/references/extract-kit"
 
 ALL_KINDS = frozenset(kind.value for kind in ElementKind)
 CORE_KINDS = frozenset(kind.value for kind in COLLECTIONS)
@@ -284,17 +280,13 @@ def test_import_matching_rename_group_kinds():
 
 
 def test_proposals_and_diagnostics_lists():
-    # Proposal diagnostics map every registered ElementKind to a fixed extract-kit part
-    # whose example JSON actually contains a `create` item for that kind.
+    # Proposal diagnostics cover every registered ElementKind until proposal_diagnostics
+    # is removed in Phase 3 cleanup (extract-kit files were removed in Phase 1.E).
     _assert_coverage(
         set(KIT_PARTS),
         ALL_KINDS,
         frozenset(),
     )
-    for kind, part in KIT_PARTS.items():
-        items = json.loads((EXTRACT_KIT_DIR / f"{part}.json").read_text(encoding="utf-8"))
-        create_kinds = {item["target_kind"] for item in items if item.get("operation") == "create"}
-        assert kind in create_kinds, f"KIT_PARTS[{kind!r}] -> {part}.json has no create example for {kind!r}"
 
     # Proposal name-exchange grouping covers all named core kinds; mappings and
     # document instances have no unique `name` field.
