@@ -761,3 +761,12 @@ class ChangeEventRecord(Base):
     cause_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     atomic_group_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     undone_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ChangeLogCutoffRecord(Base):
+    """Persisted upgrade timestamp boundary for change-event undo eligibility (MM-15)."""
+
+    __tablename__ = "change_log_cutoffs"
+
+    name: Mapped[str] = mapped_column(String(64), primary_key=True)
+    cutoff_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

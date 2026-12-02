@@ -99,11 +99,17 @@ def test_migration_adds_and_drops_change_event_undo_columns():
         assert db.execute(
             sa.text("SELECT atomic_group_id, undone_at FROM change_events WHERE id = 'e1'")
         ).one() == (None, None)
+        assert "change_log_cutoffs" in sa.inspect(db).get_table_names()
+        cutoff_rows = db.execute(
+            sa.text("SELECT name, cutoff_at FROM change_log_cutoffs")
+        ).all()
+        assert len(cutoff_rows) == 1 and cutoff_rows[0][0] == "draft_undo" and cutoff_rows[0][1] is not None
 
         migration.downgrade()
         cols_after = {c["name"] for c in sa.inspect(db).get_columns("change_events")}
         assert "atomic_group_id" not in cols_after
         assert "undone_at" not in cols_after
+        assert "change_log_cutoffs" not in sa.inspect(db).get_table_names()
     engine.dispose()
 
 
@@ -302,7 +308,7 @@ def test_structural_errors_reject_atomically_without_partial_writes(client):
         )
     assert exc.value.code == "JOIN_COLUMN_NOT_FOUND"
 
-    # 4. Unsafe SQL on a connection-bound dataset -> rejected.
+    # 4. Unsafe SQL on a connection-bound dataset -> rejected with SQL_NOT_READ_ONLY.
     conn_id = str(uuid4())
     with client.app.state.session_factory() as db:
         db.add(
@@ -329,13 +335,13 @@ def test_structural_errors_reject_atomically_without_partial_writes(client):
                         "name": "fiction_bad_sql",
                         "source_kind": "query",
                         "connection_id": conn_id,
-                        "schema_name": "fiction_db",
                         "query_sql": "DELETE FROM fiction_db.orders",
                     },
                 }
             ],
         )
     assert exc.value.status_code == 422
+    assert exc.value.code == "SQL_NOT_READ_ONLY"
 
     # 5. Unauthorized schema (system schema) -> rejected.
     with pytest.raises(ServiceError) as exc:
@@ -899,3 +905,533 @@ def test_publish_blocks_on_strict_instance_values_multiplicity_and_rules(client)
     assert _publish_issues(client, session["id"])["publishable"] is True
     pub_ok = publish(client, _current(client, session["id"]))
     assert pub_ok.status_code == 200, pub_ok.text
+
+
+# --- 8. Review fix round 1 regressions (#1-#4, #6-#8) -------------------------
+
+
+def test_resolve_merge_synced_published_changes_are_not_undoable(client):
+    """Fix #1: synced published changes from another session cannot be undone."""
+    from test_modeling import published_snapshot
+
+    session_a = create_session(client)
+    session_b = create_session(client)
+    obj_a, obj_b = session_a["draft"]["object_types"][:2]
+
+    # Session A edits BOTH obj_a and obj_b and publishes v2.
+    _apply(
+        client,
+        session_a["id"],
+        [
+            {
+                "operation": "patch",
+                "target_kind": "object_type",
+                "target_id": obj_a["id"],
+                "fields": {"description": "甲发布A"},
+            },
+            {
+                "operation": "patch",
+                "target_kind": "object_type",
+                "target_id": obj_b["id"],
+                "fields": {"description": "甲发布B"},
+            },
+        ],
+    )
+    pub_a = publish(client, _current(client, session_a["id"]))
+    assert pub_a.status_code == 200, pub_a.text
+    v2_id = pub_a.json()["version"]["version_id"]
+
+    # Session B edits ONLY obj_a -> conflict on obj_a, while obj_b auto-syncs from v2.
+    _apply(
+        client,
+        session_b["id"],
+        [
+            {
+                "operation": "patch",
+                "target_kind": "object_type",
+                "target_id": obj_a["id"],
+                "fields": {"description": "乙冲突A"},
+            }
+        ],
+    )
+    sb = _current(client, session_b["id"])
+    preview_err = client.post(
+        ROOT + f"/sessions/{sb['id']}/publish-preview",
+        json={"expected_session_revision": sb["revision"]},
+    )
+    assert preview_err.status_code == 409
+    conflicts = preview_err.json()["error"]["conflicts"]
+    resolved = client.post(
+        ROOT + f"/sessions/{sb['id']}/resolve-merge",
+        json={
+            "expected_session_revision": sb["revision"],
+            "expected_current_version_id": v2_id,
+            "resolutions": {c["key"]: {"choice": "custom", "value": "乙合并A"} for c in conflicts},
+        },
+    )
+    assert resolved.status_code == 200, resolved.text
+
+    # obj_b's synced draft event exists in audit log, but NOT in unpublished-changes!
+    audit_b = client.get(
+        ROOT + f"/sessions/{sb['id']}/change-events",
+        params={"target_id": obj_b["id"]},
+    ).json()["items"]
+    assert len(audit_b) == 1 and audit_b[0]["version_id"] == v2_id
+
+    unpub = _unpublished(client, sb["id"], include_undone=True)["items"]
+    assert all(item["target_id"] != obj_b["id"] for item in unpub)
+    assert any(item["target_id"] == obj_a["id"] and item["after"]["description"] == "乙合并A" for item in unpub)
+
+    # Direct undo against obj_b's synced event is rejected with 409 CHANGE_NOT_UNDOABLE.
+    undo_synced = _undo(client, sb["id"], audit_b[0]["id"])
+    assert undo_synced.status_code == 409
+    assert undo_synced.json()["error"]["code"] == "CHANGE_NOT_UNDOABLE"
+
+    # Publishing session B preserves A's published description on obj_b.
+    pub_b = publish(client, _current(client, sb["id"]))
+    assert pub_b.status_code == 200, pub_b.text
+    snap = published_snapshot(client)
+    by_id = {o["id"]: o["description"] for o in snap["object_types"]}
+    assert by_id[obj_b["id"]] == "甲发布B"
+    assert by_id[obj_a["id"]] == "乙合并A"
+
+
+def test_definition_change_breaking_staged_instance_rejected_atomically(client):
+    """Fix #2: deleting a definition referenced by a staged instance fails atomically."""
+    session = create_session(client)
+    draft = session["draft"]
+    customer = next(o for o in draft["object_types"] if o["name"] == "customer")
+    order = next(o for o in draft["object_types"] if o["name"] == "order")
+    link_type = draft["link_types"][0]
+    src_type, tgt_type = (
+        (order, customer) if link_type["source_type_id"] == order["id"] else (customer, order)
+    )
+    src_vals = {"order_no": "O-BRK-1"} if src_type["name"] == "order" else {"label": "源"}
+    tgt_vals = {"label": "客"} if tgt_type["name"] == "customer" else {"order_no": "O-BRK-2"}
+
+    staged = _apply(
+        client,
+        session["id"],
+        [
+            {"operation": "create", "target_kind": "material_object", "client_ref": "s", "fields": {"type_id": src_type["id"], "values": src_vals}},
+            {"operation": "create", "target_kind": "material_object", "client_ref": "t", "fields": {"type_id": tgt_type["id"], "values": tgt_vals}},
+            {"operation": "create", "target_kind": "material_link", "client_ref": "l", "fields": {"type_id": link_type["id"], "source_id": {"client_ref": "s"}, "target_id": {"client_ref": "t"}}},
+        ],
+    )
+    link_id = next(w["target_id"] for w in staged["written"] if w["client_ref"] == "l")
+    before_session = _current(client, session["id"])
+    before_events = _unpublished(client, session["id"])["items"]
+
+    # Deleting link_type while staged material_link references it must be rejected!
+    with pytest.raises(ServiceError) as exc:
+        _apply(
+            client,
+            session["id"],
+            [{"operation": "delete", "target_kind": "link_type", "target_id": link_type["id"]}],
+        )
+    assert exc.value.status_code == 422
+    assert exc.value.code == "VALIDATION_FAILED"
+
+    # Draft, staged instances, and change events are all completely untouched.
+    after_session = _current(client, session["id"])
+    assert after_session["revision"] == before_session["revision"]
+    assert after_session["draft"] == before_session["draft"]
+    assert _unpublished(client, session["id"])["items"] == before_events
+    with client.app.state.session_factory() as db:
+        assert db.get(InstanceLinkRecord, link_id).state == "staged"
+
+
+def test_pre_upgrade_change_events_excluded_from_list_and_undo(client):
+    """Fix #3: change events recorded at/before upgrade cutoff are hidden and not undoable."""
+    from datetime import UTC, datetime, timedelta
+
+    from ontofoundry_api.db_models import ChangeLogCutoffRecord
+    from ontofoundry_api.services import change_log
+
+    session = create_session(client)
+    customer = session["draft"]["object_types"][0]
+    cutoff_time = datetime.now(UTC) - timedelta(seconds=5)
+    pre_time = cutoff_time - timedelta(minutes=10)
+
+    # Seed cutoff and one pre-upgrade draft event directly in DB.
+    with client.app.state.session_factory() as db:
+        db.add(ChangeLogCutoffRecord(name="draft_undo", cutoff_at=cutoff_time))
+        pre_event = change_log.record_draft_event(
+            db,
+            workspace_id=session["workspace_id"],
+            session_id=session["id"],
+            actor_id=DEV_USER_ID,
+            actor_kind="human",
+            action="updated",
+            target_kind="object_type",
+            target_id=customer["id"],
+            before=customer,
+            after={**customer, "description": "升级前已接受"},
+            at=pre_time,
+        )
+        pre_event_id = pre_event.id
+        db.commit()
+
+    # Apply one post-upgrade change on the second object.
+    other = session["draft"]["object_types"][1]
+    post = _apply(
+        client,
+        session["id"],
+        [
+            {
+                "operation": "patch",
+                "target_kind": "object_type",
+                "target_id": other["id"],
+                "fields": {"description": "升级后修改"},
+            }
+        ],
+    )
+    post_event_id = post["written"][0]["event_id"]
+
+    # Listing (both default and include_undone) excludes pre-upgrade event.
+    listed = _unpublished(client, session["id"], include_undone=True)
+    assert [i["id"] for i in listed["items"]] == [post_event_id]
+    assert listed["total_active"] == 1
+
+    # Direct undo of pre-upgrade event returns 409 CHANGE_PRE_UPGRADE.
+    rejected = _undo(client, session["id"], pre_event_id)
+    assert rejected.status_code == 409
+    assert rejected.json()["error"]["code"] == "CHANGE_PRE_UPGRADE"
+
+
+def test_undo_blocked_by_incompatible_link_names_blocking_element_and_event(client):
+    """Fix #4: undo blocked by endpoint type mismatch names the blocking link & event id."""
+    session = create_session(client)
+    draft = session["draft"]
+    customer = next(o for o in draft["object_types"] if o["name"] == "customer")
+    order = next(o for o in draft["object_types"] if o["name"] == "order")
+    link_type = draft["link_types"][0]
+    src_type, tgt_type = (
+        (order, customer) if link_type["source_type_id"] == order["id"] else (customer, order)
+    )
+    src_vals = {"order_no": "O-BLK"} if src_type["name"] == "order" else {"label": "源端"}
+    tgt_vals = {"label": "目标端"} if tgt_type["name"] == "customer" else {"order_no": "O-TGT"}
+
+    # 1. Stage obj1 as tgt_type, and partner as tgt_type.
+    r1 = _apply(
+        client,
+        session["id"],
+        [
+            {"operation": "create", "target_kind": "material_object", "client_ref": "o1", "fields": {"type_id": tgt_type["id"], "values": tgt_vals}},
+            {"operation": "create", "target_kind": "material_object", "client_ref": "partner", "fields": {"type_id": tgt_type["id"], "values": {**tgt_vals}}},
+        ],
+    )
+    o1_id = next(w["target_id"] for w in r1["written"] if w["client_ref"] == "o1")
+    partner_id = next(w["target_id"] for w in r1["written"] if w["client_ref"] == "partner")
+
+    # 2. Change o1 from tgt_type to src_type.
+    r2 = _apply(
+        client,
+        session["id"],
+        [
+            {
+                "operation": "patch",
+                "target_kind": "material_object",
+                "target_id": o1_id,
+                "fields": {"type_id": src_type["id"], "values": src_vals},
+            }
+        ],
+    )
+    type_change_event_id = r2["written"][0]["event_id"]
+
+    # 3. Create link requiring src_type -> tgt_type using o1 -> partner.
+    r3 = _apply(
+        client,
+        session["id"],
+        [
+            {
+                "operation": "create",
+                "target_kind": "material_link",
+                "client_ref": "blk_link",
+                "fields": {"type_id": link_type["id"], "source_id": o1_id, "target_id": partner_id},
+            }
+        ],
+    )
+    link_event_id = r3["written"][0]["event_id"]
+    link_id = r3["written"][0]["target_id"]
+
+    # 4. Undoing type_change_event_id fails cleanly, naming the blocking link & its event_id.
+    blocked = _undo(client, session["id"], type_change_event_id)
+    assert blocked.status_code == 409, blocked.text
+    err = blocked.json()["error"]
+    assert err["code"] == "UNDO_BLOCKED"
+    assert link_event_id in err["message"]
+    assert any(
+        b["target_id"] == link_id and b["event_id"] == link_event_id and b["display_name"] in err["message"]
+        for b in err["blockers"]
+    )
+
+    # 5. Undoing the blocking link first unblocks undoing the type change.
+    assert _undo(client, session["id"], link_event_id).status_code == 200
+    ok = _undo(client, session["id"], type_change_event_id)
+    assert ok.status_code == 200, ok.text
+    with client.app.state.session_factory() as db:
+        assert db.get(DocumentInstanceRecord, o1_id).type_id == tgt_type["id"]
+
+
+def test_publish_issues_matches_publish_preview_across_sessions(client):
+    """Fix #6: /publish-issues evaluates the 3-way merged result just like publish-preview."""
+    from ontofoundry_api.db_models import MetadataSnapshotRecord
+
+    # 1. Publish v1 with a document-only (unbound) object_type `fiction_contract`.
+    seed = create_session(client)
+    created = _apply(
+        client,
+        seed["id"],
+        [
+            {
+                "operation": "create",
+                "target_kind": "object_type",
+                "client_ref": "c_obj",
+                "fields": {"name": "fiction_contract", "display_name": "合同"},
+            },
+            {
+                "operation": "create",
+                "target_kind": "property",
+                "client_ref": "c_no",
+                "fields": {
+                    "owner_type_id": {"client_ref": "c_obj"},
+                    "name": "contract_no",
+                    "value_kind": "string",
+                    "identifier": True,
+                    "unique": True,
+                },
+            },
+        ],
+    )
+    contract_id = next(w["target_id"] for w in created["written"] if w["client_ref"] == "c_obj")
+    assert publish(client, _current(client, seed["id"])).status_code == 200
+
+    # 2. Both Session A and Session B branch from v1.
+    session_a = create_session(client)
+    session_b = create_session(client)
+
+    # 3. Session B binds a synced table & mapping to fiction_contract and publishes v2.
+    conn_id = str(uuid4())
+    with client.app.state.session_factory() as db:
+        db.add(
+            ConnectionRecord(
+                id=conn_id,
+                workspace_id=session_b["workspace_id"],
+                name="虚构合同库",
+                kind="mysql",
+                config_json={"database": "fiction_crm", "schemas": ["fiction_crm"]},
+                secret_encrypted="",
+            )
+        )
+        db.add(
+            MetadataSnapshotRecord(
+                connection_id=conn_id,
+                schema_name="fiction_crm",
+                snapshot_json={
+                    "tables": [
+                        {
+                            "name": "t_contract",
+                            "columns": [{"name": "contract_no", "type": "varchar(64)"}],
+                        }
+                    ]
+                },
+            )
+        )
+        db.commit()
+    _apply(
+        client,
+        session_b["id"],
+        [
+            {
+                "operation": "create",
+                "target_kind": "dataset",
+                "client_ref": "ds_c",
+                "fields": {
+                    "name": "fiction_contract_tbl",
+                    "source_kind": "table",
+                    "connection_id": conn_id,
+                    "schema_name": "fiction_crm",
+                    "table_name": "t_contract",
+                },
+            },
+            {
+                "operation": "create",
+                "target_kind": "mapping",
+                "client_ref": "map_c",
+                "fields": {
+                    "type_id": contract_id,
+                    "binding_mode": "independent",
+                    "sources": [
+                        {
+                            "id": "main",
+                            "dataset_id": {"client_ref": "ds_c"},
+                            "key_columns": ["contract_no"],
+                        }
+                    ],
+                    "fields": {
+                        "contract_no": {"kind": "column", "source_id": "main", "column": "contract_no"}
+                    },
+                },
+            },
+        ],
+    )
+    assert publish(client, _current(client, session_b["id"])).status_code == 200
+
+    # 4. Session A (still on v1 without mapping) adds a new property `sign_region`.
+    _apply(
+        client,
+        session_a["id"],
+        [
+            {
+                "operation": "create",
+                "target_kind": "property",
+                "client_ref": "p_reg",
+                "fields": {
+                    "owner_type_id": contract_id,
+                    "name": "sign_region",
+                    "value_kind": "string",
+                },
+            }
+        ],
+    )
+    sa_cur = _current(client, session_a["id"])
+    preview = client.post(
+        ROOT + f"/sessions/{sa_cur['id']}/publish-preview",
+        json={"expected_session_revision": sa_cur["revision"]},
+    )
+    assert preview.status_code == 200, preview.text
+    issues = _publish_issues(client, sa_cur["id"])
+    assert preview.json()["validation"]["publishable"] is False
+    assert issues["publishable"] is False
+    assert any(
+        i["code"] == "PROPERTY_UNBOUND" and "sign_region" in i["message"]
+        for i in issues["issues"]
+    )
+
+
+def test_query_dataset_readonly_sql_enforced_with_and_without_connection(client):
+    """Fix #7: read-only SQL check runs on both bound and unbound query datasets."""
+    session = create_session(client)
+    conn_id = str(uuid4())
+    with client.app.state.session_factory() as db:
+        db.add(
+            ConnectionRecord(
+                id=conn_id,
+                workspace_id=session["workspace_id"],
+                name="虚构查询库",
+                kind="mysql",
+                config_json={"database": "fiction_q", "schemas": ["fiction_q"]},
+                secret_encrypted="",
+            )
+        )
+        db.commit()
+
+    # 1. Unbound query dataset with non-SELECT SQL -> rejected with SQL_NOT_READ_ONLY.
+    with pytest.raises(ServiceError) as exc:
+        _apply(
+            client,
+            session["id"],
+            [
+                {
+                    "operation": "create",
+                    "target_kind": "dataset",
+                    "client_ref": "unbound_dml",
+                    "fields": {
+                        "name": "fiction_unbound_dml",
+                        "source_kind": "query",
+                        "query_sql": "DELETE FROM fiction_q.orders",
+                    },
+                }
+            ],
+        )
+    assert exc.value.status_code == 422
+    assert exc.value.code == "SQL_NOT_READ_ONLY"
+
+    # 2. Bound query dataset with multi-statement SQL -> rejected with SQL_MULTIPLE_STATEMENTS.
+    with pytest.raises(ServiceError) as exc:
+        _apply(
+            client,
+            session["id"],
+            [
+                {
+                    "operation": "create",
+                    "target_kind": "dataset",
+                    "client_ref": "bound_multi",
+                    "fields": {
+                        "name": "fiction_bound_multi",
+                        "source_kind": "query",
+                        "connection_id": conn_id,
+                        "query_sql": "SELECT 1; SELECT 2",
+                    },
+                }
+            ],
+        )
+    assert exc.value.status_code == 422
+    assert exc.value.code == "SQL_MULTIPLE_STATEMENTS"
+
+    # 3. Unbound query dataset with valid SELECT -> succeeds with CONNECTION_UNBOUND issue.
+    ok = _apply(
+        client,
+        session["id"],
+        [
+            {
+                "operation": "create",
+                "target_kind": "dataset",
+                "client_ref": "unbound_select",
+                "fields": {
+                    "name": "fiction_unbound_select",
+                    "source_kind": "query",
+                    "query_sql": "SELECT id FROM fiction_q.orders",
+                },
+            }
+        ],
+    )
+    assert any(i["code"] == "CONNECTION_UNBOUND" for i in ok["issues"])
+
+
+@pytest.mark.parametrize(
+    ("target_kind", "fields", "expected_path"),
+    [
+        ("mapping", {"type_id": "{customer_id}", "sources": None}, "sources"),
+        ("mapping", {"type_id": "{customer_id}", "sources": ["bad"]}, "sources[0]"),
+        ("mapping", {"type_id": "{customer_id}", "inherited_link_bindings": "bad"}, "inherited_link_bindings"),
+        ("object_type", {"name": "fiction_bad_derived", "derived_by": "bad"}, "derived_by"),
+        (
+            "link_type",
+            {
+                "name": "fiction_bad_join",
+                "source_type_id": "{customer_id}",
+                "target_type_id": "{order_id}",
+                "data_join": {"kind": "direct", "source_property_ids": None, "target_property_ids": []},
+            },
+            "data_join.source_property_ids",
+        ),
+        ("object_type", {"name": "fiction_bad_ev", "evidence": "not-a-list"}, "evidence"),
+    ],
+)
+def test_invalid_container_field_types_return_422_with_field_path(
+    client, target_kind, fields, expected_path
+):
+    """Fix #8: malformed containers return 422 VALIDATION_FAILED with field path, never 500."""
+    session = create_session(client)
+    customer_id = next(o["id"] for o in session["draft"]["object_types"] if o["name"] == "customer")
+    order_id = next(o["id"] for o in session["draft"]["object_types"] if o["name"] == "order")
+    resolved = {
+        k: (
+            v.format(customer_id=customer_id, order_id=order_id)
+            if isinstance(v, str)
+            else v
+        )
+        for k, v in fields.items()
+    }
+    with pytest.raises(ServiceError) as exc:
+        _apply(
+            client,
+            session["id"],
+            [{"operation": "create", "target_kind": target_kind, "client_ref": "bad", "fields": resolved}],
+        )
+    assert exc.value.status_code == 422
+    assert exc.value.code == "VALIDATION_FAILED"
+    assert any(err["path"] == expected_path for err in (exc.value.details or {}).get("errors", []))
+
