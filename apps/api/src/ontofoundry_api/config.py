@@ -1,3 +1,4 @@
+import hmac
 import os
 from collections.abc import Mapping
 from functools import lru_cache
@@ -49,6 +50,9 @@ class Settings(BaseSettings):
     # MCP header. The public default works out of the box; deployments should set
     # their own value. An explicit empty value disables external MCP access.
     mcp_token: str = "ontofoundry-mcp-default-token"
+    # Dedicated bearer token for the session-scoped modeling MCP endpoint
+    # (POST /api/v1/mcp/modeling). Empty disables the endpoint (HTTP 503).
+    modeling_mcp_token: str = ""
     metric_query_timeout_seconds: int = Field(default=15, ge=1, le=300)
     max_file_mb: int = 256
 
@@ -94,6 +98,16 @@ class Settings(BaseSettings):
     def reject_insecure_production_settings(self) -> "Settings":
         if self.mcp_token and len(self.mcp_token) < 24:
             raise ValueError("ONTOFOUNDRY_MCP_TOKEN must be at least 24 characters")
+        if self.modeling_mcp_token and len(self.modeling_mcp_token) < 24:
+            raise ValueError("ONTOFOUNDRY_MODELING_MCP_TOKEN must be at least 24 characters")
+        if (
+            self.modeling_mcp_token
+            and self.mcp_token
+            and hmac.compare_digest(self.modeling_mcp_token.encode(), self.mcp_token.encode())
+        ):
+            raise ValueError(
+                "ONTOFOUNDRY_MODELING_MCP_TOKEN must differ from ONTOFOUNDRY_MCP_TOKEN"
+            )
         if self.environment == "production":
             if self.auth_mode != "login":
                 raise ValueError("production requires ONTOFOUNDRY_AUTH_MODE=login")

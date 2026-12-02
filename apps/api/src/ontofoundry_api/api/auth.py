@@ -80,6 +80,40 @@ def _principal(user: UserRecord, request: Request) -> Principal:
     )
 
 
+def principal_for_user(
+    user: UserRecord,
+    request: Request,
+    *,
+    service_token_id: str | None = None,
+    service_workspace_id: str | None = None,
+    scopes: frozenset[str] = frozenset(),
+) -> Principal:
+    """Build a Principal for a known user under the current request's auth config."""
+    return replace(
+        _principal(user, request),
+        service_token_id=service_token_id,
+        service_workspace_id=service_workspace_id,
+        scopes=scopes,
+    )
+
+
+def require_modeling_mcp_token(request: Request) -> None:
+    """Authenticate requests to the dedicated modeling MCP endpoint (MM-05)."""
+    expected = _settings(request).modeling_mcp_token
+    if not expected:
+        raise HTTPException(
+            status_code=503,
+            detail="未配置建模 MCP 令牌（ONTOFOUNDRY_MODELING_MCP_TOKEN）",
+        )
+    scheme, _, token = request.headers.get("authorization", "").partition(" ")
+    if (
+        scheme.lower() != "bearer"
+        or not token
+        or not hmac.compare_digest(token.encode(), expected.encode())
+    ):
+        raise HTTPException(status_code=401, detail="建模 MCP 令牌无效")
+
+
 def current_principal(
     request: Request,
     session: Session = Depends(get_db),
@@ -232,6 +266,9 @@ def _ontology_principal(
             if not allow_run or scheme.lower() != "bearer":
                 raise HTTPException(401, "建模运行凭据只能用于本体 MCP")
             return _run_principal(request, session, token, workspace_id)
+        modeling = _settings(request).modeling_mcp_token
+        if modeling and hmac.compare_digest(token.encode(), modeling.encode()):
+            raise HTTPException(401, "建模 MCP 令牌不能用于只读本体接口")
         static = _settings(request).mcp_token
         if static and scheme.lower() == "bearer" and hmac.compare_digest(token.encode(), static.encode()):
             return _static_principal(session, workspace_id, request)
