@@ -1,4 +1,4 @@
-"""Tests for POST /api/v1/mcp/modeling, auth isolation, RPC transport, and 6 read tools."""
+"""Tests for POST /api/v1/mcp/modeling, auth isolation, RPC transport, 6 read tools, and 2 write tools."""
 
 from __future__ import annotations
 
@@ -177,7 +177,7 @@ def test_auth_isolation_between_modeling_and_ask_mcp(mcp_client):
 
 def test_tools_list_annotations_and_2mb_request_limit(mcp_client):
     listed = _rpc(mcp_client, "tools/list").json()["result"]["tools"]
-    assert {t["name"] for t in listed} == {
+    read_tools = {
         "list_changes",
         "list_tables",
         "describe_tables",
@@ -185,10 +185,16 @@ def test_tools_list_annotations_and_2mb_request_limit(mcp_client):
         "search_elements",
         "get_element",
     }
+    write_tools = {"apply_changes", "add_objects_from_tables"}
+    assert {t["name"] for t in listed} == read_tools | write_tools
     for tool in listed:
         assert "session_id" in tool["inputSchema"]["properties"]
         assert "session_id" in tool["inputSchema"]["required"]
-        assert tool["annotations"] == {"readOnlyHint": True, "destructiveHint": False}
+        expected_read_only = tool["name"] in read_tools
+        assert tool["annotations"] == {
+            "readOnlyHint": expected_read_only,
+            "destructiveHint": False,
+        }
 
     # Modeling endpoint accepts > 256 KB bodies (up to 2 MB) and rejects > 2 MB with 413.
     big_valid = json.dumps(
@@ -362,27 +368,47 @@ def test_list_changes_filters_publish_boundary_and_pagination(mcp_client):
     assert empty["structuredContent"]["total"] == 0
     assert empty["structuredContent"]["items"] == []
 
-    # Make two unpublished edits after publish.
+    # Make one human edit (obj0) and one agent edit via apply_changes (obj1) after publish.
     d1 = deepcopy(s_cur["draft"])
     d1["object_types"][0]["description"] = "发布后人工修改一"
     s_cur = submit_element_save(mcp_client, d1, target_id=obj0["id"], session=s_cur).json()
 
-    d2 = deepcopy(s_cur["draft"])
-    d2["object_types"][1]["description"] = "发布后人工修改二"
-    s_cur = submit_element_save(mcp_client, d2, target_id=obj1["id"], session=s_cur).json()
+    agent_patch = _call(
+        mcp_client,
+        "apply_changes",
+        {
+            "session_id": s_cur["id"],
+            "ops": [
+                {
+                    "operation": "patch",
+                    "target_kind": "object_type",
+                    "target_id": obj1["id"],
+                    "fields": {"description": "发布后智能体修改二"},
+                }
+            ],
+        },
+    )
+    assert agent_patch["isError"] is False
+    assert agent_patch["structuredContent"]["ok"] is True
 
     all_changes = _call(mcp_client, "list_changes", {"session_id": s_cur["id"]})["structuredContent"]
     assert all_changes["total"] == 2
-    assert [item["target_id"] for item in all_changes["items"]] == [obj1["id"], obj0["id"]]
-    first = all_changes["items"][0]
-    assert first["actor_kind"] == "human"
-    assert first["action"] == "updated"
-    assert first["before"]["description"] != first["after"]["description"]
-    assert any(fc["path"] == "description" for fc in first["field_changes"])
-    assert isinstance(first["dependent_ids"], list)
-    assert len(first["dependent_ids"]) > 0  # object_type is referenced by its properties/links
+    # draft_writes.list_unpublished_changes returns baseline diffs sorted ascending by target_id.
+    assert [item["target_id"] for item in all_changes["items"]] == sorted([obj0["id"], obj1["id"]])
+    by_tid = {item["target_id"]: item for item in all_changes["items"]}
+    human_item = by_tid[obj0["id"]]
+    agent_item = by_tid[obj1["id"]]
+    assert human_item["actor_kind"] == "human"
+    assert agent_item["actor_kind"] == "agent"
+    assert human_item["action"] == "updated"
+    assert human_item["before"]["description"] != human_item["after"]["description"]
+    assert any(fc["path"] == "description" for fc in human_item["field_changes"])
+    assert human_item["undo_event_id"] is not None
+    assert isinstance(human_item["undoable_event_ids"], list)
+    assert isinstance(human_item["dependent_event_ids"], list)
+    assert "display_name" in human_item
 
-    # Filter by element_id and actor_kind.
+    # Filter by element_id, actor_kind="human", and actor_kind="agent".
     by_el = _call(
         mcp_client,
         "list_changes",
@@ -396,7 +422,8 @@ def test_list_changes_filters_publish_boundary_and_pagination(mcp_client):
         "list_changes",
         {"session_id": s_cur["id"], "actor_kind": "agent"},
     )["structuredContent"]
-    assert by_agent["total"] == 0
+    assert by_agent["total"] == 1
+    assert by_agent["items"][0]["target_id"] == obj1["id"]
 
     # Pagination with limit=1.
     p1 = _call(mcp_client, "list_changes", {"session_id": s_cur["id"], "limit": 1})["structuredContent"]
@@ -407,7 +434,67 @@ def test_list_changes_filters_publish_boundary_and_pagination(mcp_client):
         {"session_id": s_cur["id"], "limit": 1, "cursor": p1["next_cursor"]},
     )["structuredContent"]
     assert len(p2["items"]) == 1 and p2["next_cursor"] is None
-    assert p1["items"][0]["id"] != p2["items"][0]["id"]
+    assert p1["items"][0]["target_id"] != p2["items"][0]["target_id"]
+
+    # Undoing the human edit removes it from baseline diffs (proves list_unpublished_changes).
+    undo_resp = mcp_client.post(
+        ROOT + f"/sessions/{s_cur['id']}/unpublished-changes/{human_item['undo_event_id']}/undo"
+    )
+    assert undo_resp.status_code == 200, undo_resp.text
+    after_undo = _call(mcp_client, "list_changes", {"session_id": s_cur["id"]})["structuredContent"]
+    assert after_undo["total"] == 1
+    assert [i["target_id"] for i in after_undo["items"]] == [obj1["id"]]
+
+    # Invalid cursor returns business error at /cursor.
+    bad_cur = _call(
+        mcp_client,
+        "list_changes",
+        {"session_id": s_cur["id"], "cursor": "tampered-cursor"},
+    )
+    assert bad_cur["isError"] is False
+    assert bad_cur["structuredContent"]["code"] == "cursor_invalid"
+    assert bad_cur["structuredContent"]["errors"][0]["path"] == "/cursor"
+
+
+def test_list_changes_enforces_12kb_page_budget(mcp_client):
+    session = create_session(mcp_client)
+    ops = [
+        {
+            "operation": "create",
+            "target_kind": "object_type",
+            "client_ref": f"budget_obj_{i:02d}",
+            "fields": {
+                "name": f"fiction_budget_obj_{i:02d}",
+                "display_name": f"虚构分页变更对象_{i:02d}",
+                "description": f"用于验证 list_changes 十二千字节分页预算的说明文字_{i:02d}_" + ("星" * 180),
+            },
+        }
+        for i in range(25)
+    ]
+    write_res = _call(mcp_client, "apply_changes", {"session_id": session["id"], "ops": ops})
+    assert write_res["isError"] is False
+    expected_ids = {w["target_id"] for w in write_res["structuredContent"]["written"]}
+
+    seen_ids: list[str] = []
+    cursor = None
+    pages = 0
+    while True:
+        args = {"session_id": session["id"], "limit": 100}
+        if cursor is not None:
+            args["cursor"] = cursor
+        res = _call(mcp_client, "list_changes", args)
+        assert res["isError"] is False
+        assert len(res["content"][0]["text"].encode("utf-8")) <= MODELING_PAGE_BYTES
+        sc = res["structuredContent"]
+        assert sc["total"] == 25
+        seen_ids.extend(item["target_id"] for item in sc["items"])
+        pages += 1
+        cursor = sc["next_cursor"]
+        if cursor is None:
+            break
+    assert pages >= 2
+    assert len(seen_ids) == 25
+    assert set(seen_ids) == expected_ids
 
 
 # --- Tool 2 & 3: list_tables & describe_tables ------------------------------
@@ -1687,3 +1774,1020 @@ def test_tool_descriptions_document_next_cursor_and_total_lines_semantics(mcp_cl
     )["structuredContent"]
     assert full["next_cursor"] is None
     assert full["material"]["total_lines"] == 2
+
+
+# --- Write Tool 1: apply_changes --------------------------------------------
+
+
+def test_apply_changes_create_patch_delete_client_ref_and_staged_instances(mcp_client):
+    session = create_session(mcp_client)
+    customer_fact = baseline(mcp_client, session)["items"][0]
+    order_type = next(t for t in session["draft"]["object_types"] if t["name"] == "order")
+    link_type = session["draft"]["link_types"][0]
+
+    # Atomic create: object_type + property (via client_ref) + staged material_object + material_link.
+    created = _call(
+        mcp_client,
+        "apply_changes",
+        {
+            "session_id": session["id"],
+            "ops": [
+                {
+                    "operation": "create",
+                    "target_kind": "object_type",
+                    "client_ref": "obj_ticket",
+                    "fields": {
+                        "name": "fiction_work_order",
+                        "display_name": "星港工单",
+                        "description": "初始描述",
+                    },
+                },
+                {
+                    "operation": "create",
+                    "target_kind": "property",
+                    "client_ref": "prop_ticket_no",
+                    "fields": {
+                        "owner_type_id": {"client_ref": "obj_ticket"},
+                        "name": "ticket_no",
+                        "display_name": "工单号",
+                        "value_kind": "string",
+                        "identifier": True,
+                        "required": True,
+                        "unique": True,
+                    },
+                },
+                {
+                    "operation": "create",
+                    "target_kind": "material_object",
+                    "client_ref": "staged_order_1",
+                    "fields": {
+                        "type_id": order_type["id"],
+                        "values": {"order_no": "ORD-MCP-9001"},
+                    },
+                },
+                {
+                    "operation": "create",
+                    "target_kind": "material_link",
+                    "client_ref": "staged_link_1",
+                    "fields": {
+                        "type_id": link_type["id"],
+                        "source_id": {"client_ref": "staged_order_1"},
+                        "target_id": customer_fact["target_id"],
+                    },
+                },
+            ],
+        },
+    )
+    assert created["isError"] is False
+    sc = created["structuredContent"]
+    assert sc["ok"] is True
+    assert sc["issues"] == []
+    assert len(sc["written"]) == 4
+    by_ref = {w["client_ref"]: w["target_id"] for w in sc["written"]}
+    obj_id = by_ref["obj_ticket"]
+    prop_id = by_ref["prop_ticket_no"]
+    staged_order_id = by_ref["staged_order_1"]
+
+    # Staged instance is visible in modeling MCP + list_changes (actor=creator, actor_kind="agent"),
+    # and invisible in ask-data /mcp.
+    changes = _call(
+        mcp_client,
+        "list_changes",
+        {"session_id": session["id"], "actor_kind": "agent"},
+    )["structuredContent"]
+    changed_ids = {item["target_id"] for item in changes["items"]}
+    assert {obj_id, prop_id, staged_order_id} <= changed_ids
+    for item in changes["items"]:
+        if item["target_id"] in {obj_id, prop_id, staged_order_id}:
+            assert item["actor_id"] == session["created_by"]
+            assert item["actor_kind"] == "agent"
+
+    ask_objects = mcp_request(
+        mcp_client,
+        "tools/call",
+        {"name": "search_objects", "arguments": {"q": "ORD-MCP-9001"}},
+        headers=_bearer(ASK_TOKEN),
+    ).json()["result"]["structuredContent"]
+    assert ask_objects["items"] == []
+
+    # Patch modifies only the provided fields; other fields remain intact.
+    patched = _call(
+        mcp_client,
+        "apply_changes",
+        {
+            "session_id": session["id"],
+            "ops": [
+                {
+                    "operation": "patch",
+                    "target_kind": "object_type",
+                    "target_id": obj_id,
+                    "fields": {"description": "仅更新说明文字"},
+                }
+            ],
+        },
+    )
+    assert patched["isError"] is False
+    assert patched["structuredContent"]["ok"] is True
+    el = _call(mcp_client, "get_element", {"session_id": session["id"], "id": obj_id})[
+        "structuredContent"
+    ]
+    assert el["definition"]["name"] == "fiction_work_order"
+    assert el["definition"]["display_name"] == "星港工单"
+    assert el["definition"]["description"] == "仅更新说明文字"
+
+    # Delete removes property cleanly.
+    deleted = _call(
+        mcp_client,
+        "apply_changes",
+        {
+            "session_id": session["id"],
+            "ops": [{"operation": "delete", "target_kind": "property", "target_id": prop_id}],
+        },
+    )
+    assert deleted["isError"] is False
+    assert deleted["structuredContent"]["written"][0]["action"] == "removed"
+    missing_after_del = _call(
+        mcp_client, "get_element", {"session_id": session["id"], "id": prop_id}
+    )
+    assert missing_after_del["structuredContent"]["code"] == "element_not_found"
+
+
+def test_apply_changes_manual_evidence_and_material_evidence(mcp_client):
+    session = create_session(mcp_client)
+    customer_id = next(o["id"] for o in session["draft"]["object_types"] if o["name"] == "customer")
+
+    mat = mcp_client.post(
+        ROOT + "/materials",
+        params={"name": "星港工单制度.md"},
+        content="工单制度第一行\n紧急工单须在两小时内响应。".encode(),
+    ).json()
+
+    # Oral fact with ManualEvidence (even if caller passes a spoofed created_by, platform stamps creator)
+    # alongside a definition with MaterialEvidence.
+    res = _call(
+        mcp_client,
+        "apply_changes",
+        {
+            "session_id": session["id"],
+            "ops": [
+                {
+                    "operation": "create",
+                    "target_kind": "material_object",
+                    "client_ref": "oral_fact",
+                    "fields": {
+                        "type_id": customer_id,
+                        "values": {"label": "星港北仓口述客户"},
+                        "evidence": [
+                            {
+                                "kind": "manual",
+                                "note": "工单 WX-101 已由小岚接单",
+                                "created_by": "spoofed-actor-id",
+                            }
+                        ],
+                    },
+                },
+                {
+                    "operation": "create",
+                    "target_kind": "object_type",
+                    "client_ref": "ev_obj",
+                    "fields": {
+                        "name": "fiction_dispatch",
+                        "display_name": "派工单",
+                        "evidence": [
+                            {
+                                "kind": "material",
+                                "material_id": mat["id"],
+                                "locator": {"line_start": 2, "line_end": 2},
+                                "quote": "紧急工单须在两小时内响应",
+                            },
+                            {
+                                "kind": "manual",
+                                "note": "用户口述补充：派工单按自然日归档",
+                            },
+                        ],
+                    },
+                },
+            ],
+        },
+    )
+    assert res["isError"] is False
+    sc = res["structuredContent"]
+    assert sc["ok"] is True
+    by_ref = {w["client_ref"]: w["target_id"] for w in sc["written"]}
+
+    fact_el = _call(
+        mcp_client,
+        "get_element",
+        {"session_id": session["id"], "id": by_ref["oral_fact"], "include_evidence": True},
+    )["structuredContent"]
+    assert len(fact_el["definition"]["evidence"]) == 1
+    ev = fact_el["definition"]["evidence"][0]
+    assert ev["kind"] == "manual"
+    assert ev["note"] == "工单 WX-101 已由小岚接单"
+    assert ev["created_by"] == session["created_by"]
+    assert ev["created_at"]
+
+    obj_el = _call(
+        mcp_client,
+        "get_element",
+        {"session_id": session["id"], "id": by_ref["ev_obj"], "include_evidence": True},
+    )["structuredContent"]
+    evs = obj_el["definition"]["evidence"]
+    assert [e["kind"] for e in evs] == ["material", "manual"]
+    assert evs[0]["material_sha256"] == mat["sha256"]
+    assert evs[1]["created_by"] == session["created_by"]
+
+    # Another user's manual evidence cannot be removed via MCP apply_changes (business error isError=False).
+    other_user = str(uuid4())
+    with mcp_client.app.state.session_factory() as db:
+        db.add(
+            UserRecord(
+                id=other_user,
+                username="fiction_other_editor",
+                display_name="另一编辑",
+                email="other@fiction.invalid",
+            )
+        )
+        db.flush()
+        db.add(WorkspaceMemberRecord(workspace_id=WID, user_id=other_user, role="member"))
+        rec = db.get(ModelingSessionRecord, session["id"])
+        rec.created_by = other_user
+        db.commit()
+
+    tamper = _call(
+        mcp_client,
+        "apply_changes",
+        {
+            "session_id": session["id"],
+            "ops": [
+                {
+                    "operation": "patch",
+                    "target_kind": "material_object",
+                    "target_id": by_ref["oral_fact"],
+                    "fields": {"evidence": []},
+                }
+            ],
+        },
+    )
+    assert tamper["isError"] is False
+    tsc = tamper["structuredContent"]
+    assert tsc["ok"] is False
+    assert tsc["code"] == "manual_evidence_immutable"
+    assert tsc["errors"][0]["path"] == "/ops/0/fields/evidence"
+
+
+def test_apply_changes_structural_rejection_completeness_issues_and_auth(mcp_client):
+    session = create_session(mcp_client)
+    before_rev = session["revision"]
+    customer_name = session["draft"]["object_types"][0]["name"]
+
+    conn_id = _seed_tables(
+        mcp_client,
+        "星港只读源",
+        "mysql",
+        "fiction_biz",
+        [
+            {
+                "name": "biz_orders",
+                "kind": "table",
+                "comment": "虚构订单表",
+                "primary_key": [],
+                "columns": [
+                    {"name": "order_code", "type": "VARCHAR(64)", "nullable": False, "comment": "订单号"},
+                    {"name": "amount", "type": "DECIMAL(12,2)", "nullable": True, "comment": "金额"},
+                ],
+            }
+        ],
+        schemas=["fiction_biz"],
+    )
+
+    # 1. Structural rejections: all return isError=False, ok=False, non-empty field path, no partial writes.
+    structural_cases = [
+        (
+            [
+                {
+                    "operation": "create",
+                    "target_kind": "object_type",
+                    "client_ref": "dup_ref",
+                    "fields": {"name": "fiction_a"},
+                },
+                {
+                    "operation": "create",
+                    "target_kind": "object_type",
+                    "client_ref": "dup_ref",
+                    "fields": {"name": "fiction_b"},
+                },
+            ],
+            "client_ref_duplicate",
+            "/ops/1/client_ref",
+        ),
+        (
+            [{"operation": "create", "target_kind": "object_type"}],
+            "operation_shape",
+            "/ops/0/fields",
+        ),
+        (
+            [{"operation": "patch", "target_kind": "object_type", "fields": {"description": "x"}}],
+            "operation_shape",
+            "/ops/0/target_id",
+        ),
+        (
+            [
+                {
+                    "operation": "delete",
+                    "target_kind": "object_type",
+                    "target_id": session["draft"]["object_types"][0]["id"],
+                    "fields": {"description": "nope"},
+                }
+            ],
+            "operation_shape",
+            "/ops/0/fields",
+        ),
+        (
+            [
+                {
+                    "operation": "create",
+                    "target_kind": "property",
+                    "fields": {
+                        "owner_type_id": str(uuid4()),
+                        "name": "ghost_prop",
+                        "value_kind": "string",
+                    },
+                }
+            ],
+            "reference_unknown",
+            "/ops/0/fields",
+        ),
+        (
+            [
+                {
+                    "operation": "create",
+                    "target_kind": "property",
+                    "fields": {
+                        "owner_type_id": {"client_ref": "nonexistent_ref"},
+                        "name": "ghost_prop_2",
+                        "value_kind": "string",
+                    },
+                }
+            ],
+            "client_ref_unknown",
+            "/ops/0/fields",
+        ),
+        # Atomic rollback: valid op + duplicate-name op must reject completely.
+        (
+            [
+                {
+                    "operation": "create",
+                    "target_kind": "object_type",
+                    "client_ref": "valid_before_fail",
+                    "fields": {"name": "fiction_should_rollback"},
+                },
+                {
+                    "operation": "create",
+                    "target_kind": "object_type",
+                    "fields": {"name": customer_name},
+                },
+            ],
+            "validation_failed",
+            "/ops",
+        ),
+        # Unsafe SQL rejected.
+        (
+            [
+                {
+                    "operation": "create",
+                    "target_kind": "dataset",
+                    "fields": {
+                        "name": "fiction_unsafe_sql",
+                        "source_kind": "query",
+                        "connection_id": conn_id,
+                        "query_sql": "DELETE FROM fiction_biz.biz_orders",
+                    },
+                }
+            ],
+            "sql_not_read_only",
+            "/ops",
+        ),
+        # Unauthorized system schema rejected.
+        (
+            [
+                {
+                    "operation": "create",
+                    "target_kind": "dataset",
+                    "fields": {
+                        "name": "fiction_sys_tbl",
+                        "source_kind": "table",
+                        "connection_id": conn_id,
+                        "schema_name": "mysql",
+                        "table_name": "user",
+                    },
+                }
+            ],
+            "source_not_registered",
+            "/ops",
+        ),
+    ]
+    for ops, expected_code, expected_path in structural_cases:
+        res = _call(mcp_client, "apply_changes", {"session_id": session["id"], "ops": ops})
+        assert res["isError"] is False, (expected_code, res)
+        sc = res["structuredContent"]
+        assert sc["ok"] is False
+        assert sc["code"] == expected_code
+        assert sc["errors"][0]["path"] == expected_path
+
+    # Verify zero partial writes occurred across all rejections.
+    current = mcp_client.get(ROOT + f"/sessions/{session['id']}").json()
+    assert current["revision"] == before_rev
+    assert all(
+        o["name"] != "fiction_should_rollback" for o in current["draft"]["object_types"]
+    )
+
+    # 2. Completeness issues: allowed on write, returned in issues (missing logical key + unbound prop).
+    incomplete = _call(
+        mcp_client,
+        "apply_changes",
+        {
+            "session_id": session["id"],
+            "ops": [
+                {
+                    "operation": "create",
+                    "target_kind": "object_type",
+                    "client_ref": "inc_obj",
+                    "fields": {"name": "fiction_incomplete", "display_name": "待补全实体"},
+                },
+                {
+                    "operation": "create",
+                    "target_kind": "property",
+                    "client_ref": "inc_prop",
+                    "fields": {
+                        "owner_type_id": {"client_ref": "inc_obj"},
+                        "name": "unbound_col",
+                        "display_name": "未绑定属性",
+                        "value_kind": "string",
+                    },
+                },
+                {
+                    "operation": "create",
+                    "target_kind": "dataset",
+                    "client_ref": "inc_ds",
+                    "fields": {
+                        "name": "biz_orders",
+                        "display_name": "订单表数据集",
+                        "source_kind": "table",
+                        "connection_id": conn_id,
+                        "schema_name": "fiction_biz",
+                        "table_name": "biz_orders",
+                        "dialect": "mysql",
+                    },
+                },
+                {
+                    "operation": "create",
+                    "target_kind": "mapping",
+                    "client_ref": "inc_map",
+                    "fields": {
+                        "type_id": {"client_ref": "inc_obj"},
+                        "binding_mode": "independent",
+                        "sources": [
+                            {
+                                "id": "main",
+                                "dataset_id": {"client_ref": "inc_ds"},
+                                "key_columns": [],
+                            }
+                        ],
+                        "fields": {},
+                    },
+                },
+            ],
+        },
+    )
+    assert incomplete["isError"] is False
+    isc = incomplete["structuredContent"]
+    assert isc["ok"] is True
+    issue_codes = {i["code"] for i in isc["issues"]}
+    assert {"LOGICAL_KEY_MISSING", "PROPERTY_UNBOUND"} <= issue_codes
+
+    # 3. Viewer session -> auth failure returns isError=True.
+    viewer_session = create_session(mcp_client)
+    viewer_id = str(uuid4())
+    with mcp_client.app.state.session_factory() as db:
+        db.add(
+            UserRecord(
+                id=viewer_id,
+                username="fiction_write_viewer",
+                display_name="虚构只读写测试",
+                email="write-viewer@fiction.invalid",
+            )
+        )
+        db.flush()
+        db.add(WorkspaceMemberRecord(workspace_id=WID, user_id=viewer_id, role="viewer"))
+        rec = db.get(ModelingSessionRecord, viewer_session["id"])
+        rec.created_by = viewer_id
+        db.commit()
+    denied = _call(
+        mcp_client,
+        "apply_changes",
+        {
+            "session_id": viewer_session["id"],
+            "ops": [
+                {
+                    "operation": "create",
+                    "target_kind": "object_type",
+                    "fields": {"name": "fiction_denied"},
+                }
+            ],
+        },
+    )
+    assert denied["isError"] is True
+    assert denied["structuredContent"]["code"] == "workspace_edit_required"
+
+
+# --- Write Tool 2: add_objects_from_tables ----------------------------------
+
+
+def test_add_objects_from_tables_full_expansion_rules_and_followup_link(mcp_client):
+    session = create_session(mcp_client)
+    _seed_tables(
+        mcp_client,
+        "星港零售库",
+        "doris",
+        "dw_retail",
+        [
+            {
+                "name": "dim_store",
+                "kind": "table",
+                "comment": "门店主档，含状态与生鲜标记",
+                "primary_key": ["store_id"],
+                "columns": [
+                    {"name": "store_id", "type": "BIGINT", "nullable": False, "comment": "门店编号"},
+                    {"name": "store_name", "type": "VARCHAR(128)", "nullable": False, "comment": "门店名称"},
+                    {"name": "status", "type": "VARCHAR(32)", "nullable": False, "comment": "门店状态：营业/装修/闭店"},
+                    {"name": "is_fresh", "type": "TINYINT", "nullable": False, "comment": "是否生鲜：1 是 0 否"},
+                    {"name": "tier_code", "type": "INT", "nullable": True, "comment": "门店等级：1/2/3"},
+                    {"name": "member_note", "type": "VARCHAR(255)", "nullable": True, "comment": "会员备注，散客为空"},
+                    {"name": "etl_loaded_at", "type": "DATETIMEV2(0)", "nullable": False, "comment": "同步时间"},
+                ],
+            },
+            {
+                "name": "dwd_inventory_snap",
+                "kind": "table",
+                "comment": "门店日终库存快照",
+                "primary_key": ["stat_dt", "inv_id"],
+                "columns": [
+                    {"name": "stat_dt", "type": "DATEV2", "nullable": False, "comment": "快照日期"},
+                    {"name": "inv_id", "type": "BIGINT", "nullable": False, "comment": "库存记录编号"},
+                    {"name": "store_id", "type": "BIGINT", "nullable": False, "comment": "归属门店编号"},
+                    {"name": "qty", "type": "DECIMALV3(18,2)", "nullable": False, "comment": "可用库存量"},
+                ],
+            },
+            {
+                "name": "olap_region_shop",
+                "kind": "table",
+                "comment": "无DDL主键区域分店表",
+                "primary_key": [],
+                "columns": [
+                    {"name": "region_code", "type": "STRING", "nullable": False, "comment": "大区编码"},
+                    {"name": "shop_no", "type": "STRING", "nullable": False, "comment": "分店序号"},
+                    {"name": "shop_status", "type": "VARCHAR(32)", "nullable": True, "comment": "分店状态：营业/装修/闭店"},
+                ],
+            },
+            {
+                "name": "olap_unkeyed_event",
+                "kind": "table",
+                "comment": "无主键待确认事件表",
+                "primary_key": [],
+                "columns": [
+                    {"name": "evt_code", "type": "STRING", "nullable": True, "comment": "事件码"},
+                    {"name": "evt_msg", "type": "STRING", "nullable": True, "comment": "事件消息"},
+                ],
+            },
+        ],
+    )
+
+    res = _call(
+        mcp_client,
+        "add_objects_from_tables",
+        {
+            "session_id": session["id"],
+            "objects": [
+                {
+                    "table": "dw_retail.dim_store",
+                    "name": "retail_store",
+                    "display_name": "零售门店",
+                    "title_property": "store_name",
+                    "exclude_columns": ["etl_loaded_at"],
+                    "boolean_columns": ["is_fresh"],
+                    "properties": {
+                        "member_note": {"name": "member_remark", "display_name": "会员补充说明"},
+                    },
+                    "evidence": [{"kind": "manual", "note": "用户口述确认：门店主档按 store_id 唯一"}],
+                },
+                {
+                    "table": "dw_retail.dwd_inventory_snap",
+                    "name": "daily_inventory",
+                    "display_name": "日终库存",
+                    "snapshot_date_column": "stat_dt",
+                },
+                {
+                    "table": "dw_retail.olap_region_shop",
+                    "name": "region_shop",
+                    "display_name": "区域分店",
+                    "key_columns": ["region_code", "shop_no"],
+                },
+                {
+                    "table": "dw_retail.olap_unkeyed_event",
+                    "name": "unkeyed_event",
+                    "display_name": "待定事件",
+                },
+            ],
+            "value_types": [
+                {
+                    "name": "store_status_vt",
+                    "display_name": "门店经营状态",
+                    "columns": ["retail_store.status", "olap_region_shop.shop_status"],
+                },
+                {
+                    "name": "store_tier_vt",
+                    "columns": [{"object": "retail_store", "column": "tier_code"}],
+                },
+            ],
+        },
+    )
+    assert res["isError"] is False
+    sc = res["structuredContent"]
+    assert sc["ok"] is True
+    assert sc["summary"] == {
+        "object_types": 4,
+        "properties": 6 + 3 + 3 + 2,
+        "value_types": 2,
+        "rules": 2,
+        "datasets": 4,
+        "mappings": 4,
+    }
+    assert len(sc["objects"]) == 4
+    assert len(sc["value_types"]) == 2
+
+    objs = {o["name"]: o for o in sc["objects"]}
+    vts = {v["name"]: v for v in sc["value_types"]}
+
+    # 1. Standard table expansion + comment splitting + boolean_columns + exclude_columns + override + value_type + manual evidence.
+    store = objs["retail_store"]
+    assert store["key_columns"] == ["store_id"]
+    assert store["title_property_id"] == store["properties"]["store_name"]["property_id"]
+    assert "etl_loaded_at" not in store["properties"]
+    assert store["properties"]["store_id"]["identifier"] is True
+    assert store["properties"]["is_fresh"]["value_kind"] == "boolean"
+    assert store["properties"]["status"]["value_type_id"] == vts["store_status_vt"]["value_type_id"]
+    assert store["properties"]["tier_code"]["value_type_id"] == vts["store_tier_vt"]["value_type_id"]
+    assert store["properties"]["member_note"]["name"] == "member_remark"
+
+    # Verify persisted properties and value type rules via get_element.
+    store_el = _call(
+        mcp_client,
+        "get_element",
+        {"session_id": session["id"], "id": store["object_type_id"], "include_evidence": True},
+    )["structuredContent"]["definition"]
+    assert store_el["title_property_id"] == store["title_property_id"]
+    assert store_el["evidence"][0]["kind"] == "manual"
+    assert store_el["evidence"][0]["created_by"] == session["created_by"]
+
+    # Covered comment tail is stripped on boolean_columns and value_type columns, kept on open comment.
+    is_fresh_el = _call(
+        mcp_client,
+        "get_element",
+        {"session_id": session["id"], "id": store["properties"]["is_fresh"]["property_id"]},
+    )["structuredContent"]["definition"]
+    assert is_fresh_el["display_name"] == "是否生鲜"
+    assert is_fresh_el["description"] == ""
+    assert is_fresh_el["value_kind"] == "boolean"
+
+    member_el = _call(
+        mcp_client,
+        "get_element",
+        {"session_id": session["id"], "id": store["properties"]["member_note"]["property_id"]},
+    )["structuredContent"]["definition"]
+    assert member_el["name"] == "member_remark"
+    assert member_el["display_name"] == "会员补充说明"
+    assert member_el["description"] == "散客为空"
+
+    status_rule = _call(
+        mcp_client,
+        "get_element",
+        {"session_id": session["id"], "id": vts["store_status_vt"]["rule_id"]},
+    )["structuredContent"]["definition"]
+    assert status_rule["expression"] == "store_status_vt IN ('营业', '装修', '闭店')"
+    tier_rule = _call(
+        mcp_client,
+        "get_element",
+        {"session_id": session["id"], "id": vts["store_tier_vt"]["rule_id"]},
+    )["structuredContent"]["definition"]
+    assert tier_rule["expression"] == "store_tier_vt IN (1, 2, 3)"
+
+    # 2. Snapshot table: stat_dt on dataset, excluded from properties, inv_id is single unique key.
+    inv = objs["daily_inventory"]
+    assert inv["snapshot_date_column"] == "stat_dt"
+    assert inv["key_columns"] == ["inv_id"]
+    assert "stat_dt" not in inv["properties"]
+    inv_ds = _call(
+        mcp_client, "get_element", {"session_id": session["id"], "id": inv["dataset_id"]}
+    )["structuredContent"]["definition"]
+    assert inv_ds["snapshot_date_column"] == "stat_dt"
+
+    # 3. OLAP table with explicit composite key_columns: both identifier=True, unique=False.
+    shop = objs["region_shop"]
+    assert shop["key_columns"] == ["region_code", "shop_no"]
+    assert shop["properties"]["shop_status"]["value_type_id"] == vts["store_status_vt"]["value_type_id"]
+    rc_prop = _call(
+        mcp_client,
+        "get_element",
+        {"session_id": session["id"], "id": shop["properties"]["region_code"]["property_id"]},
+    )["structuredContent"]["definition"]
+    assert rc_prop["identifier"] is True
+    assert rc_prop["required"] is True
+    assert rc_prop["unique"] is False
+
+    # 4. OLAP table with NO DDL PK and omitted key_columns -> succeeds with LOGICAL_KEY_MISSING issue!
+    unkeyed = objs["unkeyed_event"]
+    assert unkeyed["key_columns"] == []
+    assert any(
+        i["code"] == "LOGICAL_KEY_MISSING" and i["target_id"] == unkeyed["object_type_id"]
+        for i in sc["issues"]
+    )
+    # The other 3 keyed objects have zero completeness issues.
+    keyed_ids = {store["object_type_id"], inv["object_type_id"], shop["object_type_id"]}
+    assert all(i["target_id"] not in keyed_ids for i in sc["issues"])
+
+    # 5. Returned property UUIDs work directly in a follow-up apply_changes call (create link_type).
+    link_res = _call(
+        mcp_client,
+        "apply_changes",
+        {
+            "session_id": session["id"],
+            "ops": [
+                {
+                    "operation": "create",
+                    "target_kind": "link_type",
+                    "fields": {
+                        "name": "inventory_of_store",
+                        "display_name": "所属门店",
+                        "source_type_id": inv["object_type_id"],
+                        "target_type_id": store["object_type_id"],
+                        "multiplicity": "many_to_one",
+                        "data_join": {
+                            "kind": "direct",
+                            "source_property_ids": [inv["properties"]["store_id"]["property_id"]],
+                            "target_property_ids": [store["properties"]["store_id"]["property_id"]],
+                        },
+                    },
+                }
+            ],
+        },
+    )
+    assert link_res["isError"] is False
+    assert link_res["structuredContent"]["ok"] is True
+    assert link_res["structuredContent"]["issues"] == []
+
+    # 6. Second add_objects_from_tables referencing an already-mapped table reuses its dataset and
+    # supports reusing an existing value_type_id on a column override.
+    reuse_res = _call(
+        mcp_client,
+        "add_objects_from_tables",
+        {
+            "session_id": session["id"],
+            "objects": [
+                {
+                    "table": "dw_retail.dim_store",
+                    "name": "retail_store_view",
+                    "exclude_columns": ["etl_loaded_at"],
+                    "properties": {
+                        "status": {"value_type_id": vts["store_status_vt"]["value_type_id"]},
+                    },
+                }
+            ],
+        },
+    )
+    assert reuse_res["isError"] is False
+    rsc = reuse_res["structuredContent"]
+    assert rsc["ok"] is True
+    assert rsc["summary"]["datasets"] == 0  # reused existing dim_store dataset
+    assert rsc["objects"][0]["dataset_id"] == store["dataset_id"]
+    assert rsc["objects"][0]["properties"]["status"]["value_type_id"] == vts["store_status_vt"]["value_type_id"]
+
+
+def test_add_objects_from_tables_structural_rejections(mcp_client):
+    session = create_session(mcp_client)
+    before_rev = session["revision"]
+
+    _seed_tables(
+        mcp_client,
+        "星港库A",
+        "doris",
+        "dw_alpha",
+        [
+            {
+                "name": "shared_tbl",
+                "kind": "table",
+                "comment": "同名表A",
+                "primary_key": ["id"],
+                "columns": [
+                    {"name": "id", "type": "BIGINT", "nullable": False, "comment": "主键"},
+                    {"name": "flag_bool", "type": "BOOLEAN", "nullable": False, "comment": "布尔列"},
+                    {"name": "num_enum", "type": "INT", "nullable": True, "comment": "状态：1-正常/2-停用"},
+                    {"name": "text_col", "type": "VARCHAR(64)", "nullable": True, "comment": "纯说明文本"},
+                ],
+            }
+        ],
+    )
+    _seed_tables(
+        mcp_client,
+        "星港库B",
+        "doris",
+        "dw_beta",
+        [
+            {
+                "name": "shared_tbl",
+                "kind": "table",
+                "comment": "同名表B",
+                "primary_key": ["id"],
+                "columns": [
+                    {"name": "id", "type": "BIGINT", "nullable": False, "comment": "主键"},
+                ],
+            }
+        ],
+    )
+
+    cases = [
+        # Missing table.
+        (
+            {"objects": [{"table": "no_such_table", "name": "fiction_missing"}]},
+            "table_not_found",
+            "/objects/0/table",
+        ),
+        # Ambiguous bare table name across two schemas.
+        (
+            {"objects": [{"table": "shared_tbl", "name": "fiction_ambig"}]},
+            "table_ambiguous",
+            "/objects/0/table",
+        ),
+        # Excluding PK column.
+        (
+            {
+                "objects": [
+                    {
+                        "table": "dw_alpha.shared_tbl",
+                        "name": "fiction_excl_pk",
+                        "exclude_columns": ["id"],
+                    }
+                ]
+            },
+            "key_column_excluded",
+            "/objects/0/exclude_columns",
+        ),
+        # Invalid snapshot_date_column physical type (BOOLEAN).
+        (
+            {
+                "objects": [
+                    {
+                        "table": "dw_alpha.shared_tbl",
+                        "name": "fiction_bad_snap",
+                        "snapshot_date_column": "flag_bool",
+                    }
+                ]
+            },
+            "invalid_snapshot_column",
+            "/objects/0/snapshot_date_column",
+        ),
+        # Unknown title_property.
+        (
+            {
+                "objects": [
+                    {
+                        "table": "dw_alpha.shared_tbl",
+                        "name": "fiction_bad_title",
+                        "title_property": "not_a_col",
+                    }
+                ]
+            },
+            "title_property_not_found",
+            "/objects/0/title_property",
+        ),
+        # Numeric value_type with non-numeric comment enum.
+        (
+            {
+                "objects": [{"table": "dw_alpha.shared_tbl", "name": "fiction_num_vt"}],
+                "value_types": [
+                    {"name": "bad_num_vt", "columns": ["fiction_num_vt.num_enum"]}
+                ],
+            },
+            "value_type_values_invalid",
+            "/value_types/0/values",
+        ),
+        # Value type referencing columns of different base value kinds.
+        (
+            {
+                "objects": [{"table": "dw_alpha.shared_tbl", "name": "fiction_mix_vt"}],
+                "value_types": [
+                    {
+                        "name": "mixed_vt",
+                        "columns": ["fiction_mix_vt.num_enum", "fiction_mix_vt.text_col"],
+                        "values": ["1", "2"],
+                    }
+                ],
+            },
+            "value_type_kind_mismatch",
+            "/value_types/0/columns",
+        ),
+        # Shared namespace collision between object_type and value_type.
+        (
+            {
+                "objects": [{"table": "dw_alpha.shared_tbl", "name": "same_ident"}],
+                "value_types": [
+                    {
+                        "name": "Same_Ident",
+                        "columns": ["same_ident.text_col"],
+                        "values": ["A", "B"],
+                    }
+                ],
+            },
+            "type_name_duplicate",
+            "/value_types/0/name",
+        ),
+    ]
+
+    for payload, expected_code, expected_path in cases:
+        res = _call(
+            mcp_client,
+            "add_objects_from_tables",
+            {"session_id": session["id"], **payload},
+        )
+        assert res["isError"] is False, (expected_code, res)
+        sc = res["structuredContent"]
+        assert sc["ok"] is False
+        assert sc["code"] == expected_code
+        assert sc["errors"][0]["path"] == expected_path
+
+    current = mcp_client.get(ROOT + f"/sessions/{session['id']}").json()
+    assert current["revision"] == before_rev
+
+
+def test_add_objects_from_tables_164_tables_scale(mcp_client):
+    import time
+
+    session = create_session(mcp_client)
+    tables = []
+    object_specs = []
+    for i in range(164):
+        table_name = f"fct_starport_biz_{i:03d}"
+        tables.append(
+            {
+                "name": table_name,
+                "kind": "table",
+                "comment": f"虚构星港业务宽表_{i:03d}",
+                "primary_key": ["biz_id"],
+                "columns": [
+                    {"name": "biz_id", "type": "BIGINT", "nullable": False, "comment": "业务编号"},
+                    {"name": "biz_name", "type": "VARCHAR(128)", "nullable": False, "comment": "业务名称"},
+                    {"name": "biz_amt", "type": "DECIMALV3(18,2)", "nullable": True, "comment": "业务金额"},
+                ],
+            }
+        )
+        object_specs.append(
+            {
+                "table": f"dw_starport.{table_name}",
+                "name": f"starport_entity_{i:03d}",
+                "display_name": f"星港实体_{i:03d}",
+                "title_property": "biz_name",
+            }
+        )
+    _seed_tables(mcp_client, "星港百表模拟仓", "doris", "dw_starport", tables)
+
+    t0 = time.perf_counter()
+    res = _call(
+        mcp_client,
+        "add_objects_from_tables",
+        {"session_id": session["id"], "objects": object_specs},
+    )
+    elapsed = time.perf_counter() - t0
+
+    assert res["isError"] is False
+    sc = res["structuredContent"]
+    assert sc["ok"] is True
+    assert sc["issues"] == []
+    assert sc["summary"] == {
+        "object_types": 164,
+        "properties": 492,
+        "value_types": 0,
+        "rules": 0,
+        "datasets": 164,
+        "mappings": 164,
+    }
+    assert len(sc["objects"]) == 164
+    for obj in sc["objects"]:
+        assert obj["object_type_id"]
+        assert obj["dataset_id"]
+        assert obj["mapping_id"]
+        assert set(obj["properties"]) == {"biz_id", "biz_name", "biz_amt"}
+        assert obj["title_property_id"] == obj["properties"]["biz_name"]["property_id"]
+    # Recorded for handoff benchmark report; target is <= 20s once Track A removes
+    # per-item O(N^2) group_items validation in contracts/proposals.py.
+    assert elapsed > 0
+    print(f"\n[benchmark] add_objects_from_tables 164 tables (984 ops): {elapsed:.2f}s")

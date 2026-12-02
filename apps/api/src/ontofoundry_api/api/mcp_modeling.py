@@ -16,15 +16,18 @@ from ontofoundry_api.services.mcp_modeling import INPUTS, MODELING_SCOPES, invok
 router = APIRouter(prefix="/api/v1/mcp/modeling", tags=["mcp-modeling"])
 
 INSTRUCTIONS = (
-    "会话级建模 MCP 接口。每次调用都必须传入当前会话的 session_id；"
+    "会话级建模 MCP 接口（6 读 2 写）。每次调用都必须传入当前会话的 session_id；"
     "所有读取都基于本会话当前草稿（含未发布修改与暂存实例）和本空间已同步表与材料库。"
     "读工具单页控制在 12 KB 内，超出时返回 next_cursor 分页，不截断；单个元素超限时整份返回。"
+    "写工具（apply_changes、add_objects_from_tables）直接原子写入本会话草稿（实例一律暂存至发布），"
+    "操作者记为会话创建人（actor_kind=agent）；结构错误整次拒绝并返回 isError=false 及字段级 errors，"
+    "完整性问题不拒绝、随结果 issues 返回；用户口述事实可附 kind='manual' 人工担保证据，作者与时间由平台填写。"
 )
 
 TOOLS = {
     "list_changes": ToolSpec(
         "查看未发布修改",
-        "列出本会话未发布修改（前后值、字段差异、修改人、依赖），可按 element_id、actor_kind 或 actor_id 筛选并分页",
+        "列出本会话当前草稿（含暂存/待发布实例）相对发布基线的全部未发布差异（前后值、字段差异、最近修改人、undo_event_id、atomic_group_id 与 dependent_event_ids），可按 element_id、actor_kind 或 actor_id 筛选并分页",
         read_only=True,
         destructive=False,
     ),
@@ -56,6 +59,18 @@ TOOLS = {
         "读取草稿元素",
         "按 UUID 返回本会话当前草稿或暂存实例的完整定义与 referenced_by 反查列表（反查超限时返回 referenced_by_total 与 next_cursor，传入 cursor 续读），可通过 include_evidence 按需带证据",
         read_only=True,
+        destructive=False,
+    ),
+    "apply_changes": ToolSpec(
+        "写入草稿变更",
+        "一次原子提交有类型的 create / patch（仅覆盖传入字段）/ delete 变更列表（ops），覆盖全部定义与暂存文档实例；同一调用内可用 {client_ref} 引用本批新建元素，跨调用使用返回的 target_id（UUID）。对话口述事实可附 {kind: 'manual', note: '...'} 人工担保证据，作者（会话创建人）与时间由平台写入。结构错误整次拒绝（isError=false 并附字段级 errors）；完整性问题不拒绝并随 issues 返回",
+        read_only=False,
+        destructive=False,
+    ),
+    "add_objects_from_tables": ToolSpec(
+        "批量从数据表展开对象",
+        "一次原子处理多张已同步表，服务端自动展开对象类型、属性、可选值域（value_types + 取值约束规则，values 省略时自动解析列注释枚举）、表数据集与单表映射，并返回每个对象和每列属性的 UUID。业务键（key_columns）缺省取表 DDL 主键（剔除 snapshot_date_column）；无 DDL 主键时可显式传入业务键，或留空以完整性问题返回。支持 snapshot_date_column、exclude_columns、boolean_columns、properties 单列覆盖与 material/manual 证据",
+        read_only=False,
         destructive=False,
     ),
 }
