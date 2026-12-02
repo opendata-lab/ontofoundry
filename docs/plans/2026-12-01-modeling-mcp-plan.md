@@ -48,7 +48,7 @@
 
 1. 建模页删除左侧“构建配置”（业务场景标签、业务知识、业务数据、选表弹窗），布局改为左对话、右草稿两栏。
 2. 删除右栏计划面板 `PlanPanel` 及展开事件接管，计划在对话计划卡里看和确认。
-3. 去掉权限模式选择器，始终以 `acceptEdits` 运行：前端 `BuilderPage.tsx:411-415`，后端 `api/agent_conversation.py:662`（只改这一行，固定为 `acceptEdits`）。
+3. 权限模式沿用现有选择器，选项从四档收成“计划 / 自动写入”两档，默认计划：前端 `BuilderPage.tsx:411-415`，后端兜底 `api/agent_conversation.py:662` 改为 `plan`（只改这一行）。
 4. “新建会话”只清空当前选择、显示空对话；首次发送或上传时经 `endpointResolver` 的 `ensure` 创建（`BuilderPage.tsx:394`）。
 5. 文档管理页只列上传的文档，去掉“表结构收据”“对话需求”筛选项（`DocumentMaterials.tsx:98-120`）。
 6. 1440×900 截图对比，`npm run test:visual`；更新受影响的视觉基线并在结果中列出。
