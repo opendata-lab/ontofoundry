@@ -1129,12 +1129,21 @@ def test_read_material_large_file_streams_first_page_and_caps_structured_reads(m
 
 
 def test_list_tables_budgets_missing_names_within_12kb_with_continuation(mcp_client):
+    import hashlib
+
     session = create_session(mcp_client)
-    missing_req = [f"dw_missing.tbl_not_found_{i:03d}_" + ("x" * 160) for i in range(100)]
+    # Use incompressible ~200-char table names so a naive cursor embedding raw `names`
+    # would exceed 12 KiB on its own.
+    missing_req = [
+        f"dw_missing.t_{i:03d}_"
+        + "".join(hashlib.sha256(f"tbl-{i}-{k}".encode()).hexdigest() for k in range(3))[:180]
+        for i in range(100)
+    ]
 
     collected = []
     cursor = None
     pages = 0
+    first_cursor = None
     while True:
         args = {"session_id": session["id"], "names": missing_req}
         if cursor is not None:
@@ -1143,14 +1152,28 @@ def test_list_tables_budgets_missing_names_within_12kb_with_continuation(mcp_cli
         assert res["isError"] is False
         assert len(res["content"][0]["text"].encode()) <= MODELING_PAGE_BYTES
         sc = res["structuredContent"]
+        assert "missing_names_next_cursor" not in sc
         assert sc["missing_names_total"] == 100
         collected.extend(sc["missing_names"])
         pages += 1
-        cursor = sc["missing_names_next_cursor"]
+        cursor = sc["next_cursor"]
+        if first_cursor is None and cursor is not None:
+            first_cursor = cursor
+            assert len(cursor.encode()) < 1024
         if cursor is None:
             break
     assert pages >= 2
     assert collected == missing_req
+
+    # Cursor still binds the exact filter input via its fixed-length digest.
+    tampered = _call(
+        mcp_client,
+        "list_tables",
+        {"session_id": session["id"], "names": [*missing_req[:-1], "dw_missing.other"], "cursor": first_cursor},
+    )
+    assert tampered["isError"] is False
+    assert tampered["structuredContent"]["code"] == "cursor_invalid"
+    assert tampered["structuredContent"]["errors"][0]["path"] == "/cursor"
 
 
 def test_get_element_budgets_referenced_by_within_12kb_with_continuation(mcp_client):
@@ -1186,13 +1209,14 @@ def test_get_element_budgets_referenced_by_within_12kb_with_continuation(mcp_cli
     assert first["isError"] is False
     assert len(first["content"][0]["text"].encode()) <= MODELING_PAGE_BYTES
     sc = first["structuredContent"]
+    assert "referenced_by_next_cursor" not in sc
     assert sc["definition"]["id"] == owner["id"]
     total_refs = sc["referenced_by_total"]
     assert total_refs >= 180
-    assert sc["referenced_by_next_cursor"] is not None
+    assert sc["next_cursor"] is not None
 
     seen_refs = [r["id"] for r in sc["referenced_by"]]
-    cursor = sc["referenced_by_next_cursor"]
+    cursor = sc["next_cursor"]
     pages = 1
     while cursor is not None:
         nxt = _call(
@@ -1203,9 +1227,10 @@ def test_get_element_budgets_referenced_by_within_12kb_with_continuation(mcp_cli
         assert nxt["isError"] is False
         assert len(nxt["content"][0]["text"].encode()) <= MODELING_PAGE_BYTES
         nsc = nxt["structuredContent"]
+        assert "referenced_by_next_cursor" not in nsc
         assert nsc["referenced_by_total"] == total_refs
         seen_refs.extend(r["id"] for r in nsc["referenced_by"])
-        cursor = nsc["referenced_by_next_cursor"]
+        cursor = nsc["next_cursor"]
         pages += 1
 
     assert pages >= 2
@@ -1439,3 +1464,226 @@ def test_two_modeling_sessions_are_isolated_for_staged_and_published_instance_ch
         )["structuredContent"]["items"]
     )
 
+
+# --- Fix round 2 regressions (line cap, cursor digest, unified next_cursor, total_lines doc)
+
+
+def test_iter_material_lines_matches_splitlines_across_small_chunks(tmp_path):
+    from ontofoundry_api.services.material_source import (
+        iter_material_lines,
+        split_material_lines,
+    )
+
+    samples = [
+        "",
+        "single-no-newline",
+        "single-with-newline\n",
+        "\n\n",
+        "a\r\nb\rc\nd\u2028e\u2029f\x85g\x0bh\x0ci\r\n",
+        "\ufeffbom-line1\r\nline2\r\r\nline4",
+    ]
+    for idx, text in enumerate(samples):
+        path = tmp_path / f"sample_{idx}.txt"
+        path.write_text(text, encoding="utf-8")
+        expected = split_material_lines(text.removeprefix("\ufeff"))
+        for chunk_size in (1, 2, 3, 7, 64):
+            stream = iter_material_lines(path, chunk_size=chunk_size)
+            got = list(stream)
+            assert got == list(enumerate(expected, 1)), (idx, chunk_size)
+            assert stream.seen_lines == len(expected)
+            assert stream.reached_eof is True
+
+            if len(expected) >= 2:
+                sliced = iter_material_lines(path, start_line=2, chunk_size=chunk_size)
+                assert list(sliced) == list(enumerate(expected[1:], 2))
+                assert sliced.seen_lines == len(expected)
+                assert sliced.reached_eof is True
+
+
+def test_read_material_caps_oversized_single_line_and_skips_prior_huge_lines(mcp_client):
+    from ontofoundry_api.services.mcp_modeling import MAX_MATERIAL_LINE_BYTES
+
+    session = create_session(mcp_client)
+    # Line 1 is short; line 2 is a 300 KiB minified JSON line (> 64 KiB cap); line 3 is short.
+    huge_json_line = '{"blob":"' + ("a" * 300_000) + '"}'
+    content = f"首行标题\n{huge_json_line}\n第三行尾声\n"
+    resp = mcp_client.post(
+        ROOT + "/materials",
+        params={"name": "含超长行材料.txt"},
+        content=content.encode("utf-8"),
+    )
+    assert resp.status_code in (200, 201), resp.text
+    mat = resp.json()
+
+    # Reading from line 1 succeeds without waiting for line 2 to finish scanning,
+    # returning line 1 and a next_cursor pointing to line 2.
+    p1 = _call(
+        mcp_client,
+        "read_material",
+        {"session_id": session["id"], "material_id": mat["id"], "start_line": 1},
+    )
+    assert p1["isError"] is False
+    sc1 = p1["structuredContent"]
+    assert sc1["line_start"] == 1 and sc1["line_end"] == 1
+    assert sc1["content"] == "1→首行标题"
+    assert sc1["next_cursor"] is not None
+    assert "total_lines" not in sc1["material"]
+
+    # Continuing to line 2 hits the 64 KiB single-line cap and returns a locatable business error.
+    p2 = _call(
+        mcp_client,
+        "read_material",
+        {
+            "session_id": session["id"],
+            "material_id": mat["id"],
+            "start_line": 1,
+            "cursor": sc1["next_cursor"],
+        },
+    )
+    assert p2["isError"] is False
+    sc2 = p2["structuredContent"]
+    assert sc2["ok"] is False
+    assert sc2["code"] == "line_too_long"
+    assert sc2["errors"][0]["path"] == "/start_line"
+    assert sc2["line"] == 2
+    assert sc2["max_line_bytes"] == MAX_MATERIAL_LINE_BYTES
+
+    # Skipping past line 2 with start_line=3 discards line 2 without buffering or failing,
+    # and reaches EOF so material.total_lines is populated.
+    p3 = _call(
+        mcp_client,
+        "read_material",
+        {"session_id": session["id"], "material_id": mat["id"], "start_line": 3},
+    )
+    assert p3["isError"] is False
+    sc3 = p3["structuredContent"]
+    assert sc3["line_start"] == 3 and sc3["line_end"] == 3
+    assert sc3["content"] == "3→第三行尾声"
+    assert sc3["next_cursor"] is None
+    assert sc3["material"]["total_lines"] == 3
+
+
+def test_list_and_describe_tables_mixed_matched_and_missing_paginate_via_next_cursor(mcp_client):
+    import hashlib
+
+    session = create_session(mcp_client)
+    seeded = [
+        {
+            "name": f"fct_mixed_{i:02d}",
+            "kind": "table",
+            "comment": f"混合分页测试表 {i:02d}",
+            "primary_key": ["id"],
+            "columns": [
+                {"name": "id", "type": "BIGINT", "nullable": False, "comment": "主键"},
+                {"name": "amt", "type": "DECIMAL(18,2)", "nullable": True, "comment": "金额"},
+            ],
+        }
+        for i in range(4)
+    ]
+    _seed_tables(mcp_client, "星港混合仓", "doris", "dw_mixed", seeded)
+
+    incompressible_missing = [
+        f"dw_mixed.absent_{i:02d}_"
+        + "".join(hashlib.sha256(f"desc-{i}-{k}".encode()).hexdigest() for k in range(3))[:170]
+        for i in range(45)
+    ]
+    matched_names = [f"dw_mixed.fct_mixed_{i:02d}" for i in range(4)]
+
+    # list_tables with limit=2: matched tables span 2 pages, followed by missing_names pages,
+    # all driven solely by next_cursor.
+    got_tables = []
+    got_missing = []
+    cursor = None
+    pages = 0
+    while True:
+        args = {
+            "session_id": session["id"],
+            "names": matched_names + incompressible_missing,
+            "limit": 2,
+        }
+        if cursor is not None:
+            args["cursor"] = cursor
+        res = _call(mcp_client, "list_tables", args)
+        assert res["isError"] is False
+        assert len(res["content"][0]["text"].encode()) <= MODELING_PAGE_BYTES
+        sc = res["structuredContent"]
+        assert "missing_names_next_cursor" not in sc
+        assert sc["missing_names_total"] == len(incompressible_missing)
+        got_tables.extend(item["table_name"] for item in sc["items"])
+        got_missing.extend(sc["missing_names"])
+        pages += 1
+        cursor = sc["next_cursor"]
+        if cursor is not None:
+            assert len(cursor.encode()) < 1024
+        else:
+            break
+    assert pages >= 4
+    assert got_tables == [f"fct_mixed_{i:02d}" for i in range(4)]
+    assert got_missing == incompressible_missing
+
+    # describe_tables with 4 matched + 45 incompressible missing selectors (total 49 <= 50),
+    # all paginated strictly within 12 KiB via unified next_cursor.
+    desc_tables = []
+    desc_missing = []
+    cursor = None
+    pages = 0
+    while True:
+        args = {
+            "session_id": session["id"],
+            "tables": matched_names + incompressible_missing,
+            "limit": 20,
+        }
+        if cursor is not None:
+            args["cursor"] = cursor
+        res = _call(mcp_client, "describe_tables", args)
+        assert res["isError"] is False
+        assert len(res["content"][0]["text"].encode()) <= MODELING_PAGE_BYTES
+        sc = res["structuredContent"]
+        assert "missing_next_cursor" not in sc
+        assert sc["missing_total"] == len(incompressible_missing)
+        desc_tables.extend(t["table_name"] for t in sc["tables"])
+        desc_missing.extend(sc["missing"])
+        pages += 1
+        cursor = sc["next_cursor"]
+        if cursor is not None:
+            assert len(cursor.encode()) < 1024
+        else:
+            break
+    assert pages >= 2
+    assert desc_tables == [f"fct_mixed_{i:02d}" for i in range(4)]
+    assert desc_missing == incompressible_missing
+
+
+def test_tool_descriptions_document_next_cursor_and_total_lines_semantics(mcp_client):
+    listed = {t["name"]: t["description"] for t in _rpc(mcp_client, "tools/list").json()["result"]["tools"]}
+    assert "next_cursor" in listed["list_tables"]
+    assert "missing_names_next_cursor" not in listed["list_tables"]
+    assert "next_cursor" in listed["describe_tables"]
+    assert "missing_next_cursor" not in listed["describe_tables"]
+    assert "next_cursor" in listed["get_element"]
+    assert "referenced_by_next_cursor" not in listed["get_element"]
+    assert "material.total_lines" in listed["read_material"]
+    assert "end_line" in listed["read_material"]
+
+    # Stopping at explicit end_line omits material.total_lines while reading to EOF includes it.
+    session = create_session(mcp_client)
+    mat = mcp_client.post(
+        ROOT + "/materials",
+        params={"name": "两行材料.txt"},
+        content="第一行\n第二行".encode(),
+    ).json()
+    bounded = _call(
+        mcp_client,
+        "read_material",
+        {"session_id": session["id"], "material_id": mat["id"], "start_line": 1, "end_line": 2},
+    )["structuredContent"]
+    assert bounded["next_cursor"] is None
+    assert "total_lines" not in bounded["material"]
+
+    full = _call(
+        mcp_client,
+        "read_material",
+        {"session_id": session["id"], "material_id": mat["id"], "start_line": 1},
+    )["structuredContent"]
+    assert full["next_cursor"] is None
+    assert full["material"]["total_lines"] == 2

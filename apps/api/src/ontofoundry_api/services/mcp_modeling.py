@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import bisect
 import csv
+import hashlib
 import io
 import json
 import re
@@ -42,6 +43,7 @@ from ontofoundry_api.services.errors import ForbiddenError, NotFoundError, Servi
 from ontofoundry_api.services.instance_store import baseline as instance_baseline
 from ontofoundry_api.services.instance_store import require_open_session
 from ontofoundry_api.services.material_source import (
+    MaterialLineTooLong,
     MaterialSourceMissing,
     iter_material_lines,
     line_start_offsets,
@@ -62,6 +64,9 @@ MODELING_PAGE_BYTES = 12 * 1024
 # Structured material views (outline / json_pointer) load the full file into memory
 # and are capped at 5 MiB; larger files must be read via streaming start_line/end_line.
 MAX_STRUCTURED_MATERIAL_BYTES = 5 * 1024 * 1024
+# Streaming line reads cap a single physical line at 64 KiB so minified huge lines
+# cannot exhaust memory or stall pagination.
+MAX_MATERIAL_LINE_BYTES = 64 * 1024
 MODELING_SCOPES = frozenset({"ontology:read", "mappings:read", "instances:read"})
 
 ModelingElementKind = Literal[
@@ -180,6 +185,17 @@ def _field_error(
     )
 
 
+def _args_digest(args: Strict) -> str:
+    """Fixed-length digest of tool filter arguments so signed cursors stay compact."""
+    payload = json.dumps(
+        args.model_dump(mode="json", exclude={"cursor"}),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
 def _decode_cursor(settings, cursor: str | None, context: list[Any]):
     try:
         return decode_cursor(settings, cursor, context)
@@ -200,15 +216,17 @@ def _pack_tail_list(
     *,
     key: str,
     total_key: str,
-    cursor_key: str,
+    cursor_key: str = "next_cursor",
     settings,
     cursor_context: list[Any],
     section: dict[str, Any],
     budget: int = MODELING_PAGE_BYTES,
     min_items: int = 0,
+    max_items: int | None = None,
 ) -> dict[str, Any]:
     """Fit as many leading entries of `tail` as stay within `budget`, with total + cursor."""
     total = len(tail)
+    cap = total if max_items is None else min(total, max_items)
 
     def make(count: int) -> dict[str, Any]:
         nxt = (
@@ -223,10 +241,10 @@ def _pack_tail_list(
             cursor_key: nxt,
         }
 
-    full = make(total)
+    full = make(cap)
     if _json_bytes(full) <= budget:
         return full
-    lo, hi = min(min_items, total), total - 1
+    lo, hi = min(min_items, cap), cap - 1
     best = make(lo)
     if _json_bytes(best) > budget:
         return best
@@ -404,7 +422,7 @@ def _list_changes(
         ctx.session.id,
         ctx.workspace_id,
         "list_changes",
-        args.model_dump(mode="json", exclude={"cursor"}),
+        _args_digest(args),
         ctx.auth_fingerprint,
         last_publish.id if last_publish is not None else None,
         rows[0].id if rows else None,
@@ -553,7 +571,7 @@ def _list_tables(
         ctx.session.id,
         ctx.workspace_id,
         "list_tables",
-        args.model_dump(mode="json", exclude={"cursor"}),
+        _args_digest(args),
         ctx.auth_fingerprint,
     ]
     missing_section = {"kind": "missing_names"}
@@ -650,15 +668,14 @@ def _list_tables(
             settings=settings,
             cursor_context=cursor_context,
             section=missing_section,
-            build_envelope=lambda page, next_missing_cursor: {
+            build_envelope=lambda page, next_cursor: {
                 "session_id": ctx.session.id,
                 "workspace_id": ctx.workspace_id,
                 "total": len(items),
                 "items": [],
-                "next_cursor": None,
                 "missing_names": page,
                 "missing_names_total": len(missing_names),
-                "missing_names_next_cursor": next_missing_cursor,
+                "next_cursor": next_cursor,
             },
         )
 
@@ -673,12 +690,11 @@ def _list_tables(
             "workspace_id": ctx.workspace_id,
             "total": len(items),
             "items": page,
-            "next_cursor": next_cursor,
+            "next_cursor": next_cursor if next_cursor is not None else reserved_missing_cursor,
         }
         if has_missing:
             result["missing_names"] = []
             result["missing_names_total"] = len(missing_names)
-            result["missing_names_next_cursor"] = reserved_missing_cursor
         return result
 
     page_result = _paginate_items(
@@ -689,18 +705,20 @@ def _list_tables(
         cursor_context=cursor_context,
         build_envelope=envelope,
     )
-    if not has_missing:
+    items_complete = offset + len(page_result["items"]) >= len(items)
+    if not has_missing or not items_complete:
         return page_result
     return _pack_tail_list(
         page_result,
         missing_names,
         key="missing_names",
         total_key="missing_names_total",
-        cursor_key="missing_names_next_cursor",
+        cursor_key="next_cursor",
         settings=settings,
         cursor_context=cursor_context,
         section=missing_section,
         min_items=1 if not page_result["items"] else 0,
+        max_items=args.limit,
     )
 
 
@@ -744,7 +762,7 @@ def _describe_tables(
         ctx.session.id,
         ctx.workspace_id,
         "describe_tables",
-        args.model_dump(mode="json", exclude={"cursor"}),
+        _args_digest(args),
         ctx.auth_fingerprint,
     ]
     missing_section = {"kind": "missing"}
@@ -818,15 +836,14 @@ def _describe_tables(
             settings=settings,
             cursor_context=cursor_context,
             section=missing_section,
-            build_envelope=lambda page, next_missing_cursor: {
+            build_envelope=lambda page, next_cursor: {
                 "session_id": ctx.session.id,
                 "workspace_id": ctx.workspace_id,
                 "total": len(selected),
                 "tables": [],
                 "missing": page,
                 "missing_total": len(missing),
-                "missing_next_cursor": next_missing_cursor,
-                "next_cursor": None,
+                "next_cursor": next_cursor,
             },
         )
 
@@ -841,11 +858,10 @@ def _describe_tables(
             "total": len(selected),
             "tables": page,
             "missing": [],
-            "next_cursor": next_cursor,
+            "next_cursor": next_cursor if next_cursor is not None else reserved_missing_cursor,
         }
         if missing:
             result["missing_total"] = len(missing)
-            result["missing_next_cursor"] = reserved_missing_cursor
         return result
 
     page_result = _paginate_items(
@@ -856,18 +872,20 @@ def _describe_tables(
         cursor_context=cursor_context,
         build_envelope=build_desc_envelope,
     )
-    if not missing:
+    tables_complete = offset + len(page_result["tables"]) >= len(selected)
+    if not missing or not tables_complete:
         return page_result
     return _pack_tail_list(
         page_result,
         missing,
         key="missing",
         total_key="missing_total",
-        cursor_key="missing_next_cursor",
+        cursor_key="next_cursor",
         settings=settings,
         cursor_context=cursor_context,
         section=missing_section,
         min_items=1 if not page_result["tables"] else 0,
+        max_items=args.limit,
     )
 
 
@@ -1074,7 +1092,7 @@ def _read_material(
         ctx.session.id,
         ctx.workspace_id,
         "read_material",
-        args.model_dump(mode="json", exclude={"cursor"}),
+        _args_digest(args),
         ctx.auth_fingerprint,
     ]
     offset, _ = _decode_cursor(settings, args.cursor, cursor_context)
@@ -1310,52 +1328,69 @@ def _read_material(
             "next_cursor": next_cursor,
         }
 
+    stream = iter_material_lines(
+        path,
+        start_line=window_start,
+        max_line_bytes=MAX_MATERIAL_LINE_BYTES,
+    )
     rendered: list[str] = []
     last_lineno = window_start - 1
-    seen_lines = 0
     has_more = False
     oversized_single = False
-    reached_eof = True
 
-    for lineno, line_text in iter_material_lines(path):
-        seen_lines = lineno
-        if lineno < window_start:
-            continue
-        if req_end is not None and lineno > req_end:
-            reached_eof = False
-            break
-        if oversized_single:
-            # Confirmed at least one more line exists after an oversized single line.
+    try:
+        for lineno, line_text in stream:
+            if req_end is not None and lineno > req_end:
+                break
+            if oversized_single:
+                # Confirmed at least one more line exists after an oversized single line.
+                has_more = True
+                break
+            rendered.append(f"{lineno}→{line_text}")
+            next_offset = (lineno + 1) - req_start
+            probe_cursor = (
+                encode_cursor(settings, cursor_context, next_offset)
+                if (req_end is None or lineno < req_end)
+                else None
+            )
+            candidate = build_lines_envelope(rendered, window_start, lineno, probe_cursor)
+            if _json_bytes(candidate) > MODELING_PAGE_BYTES:
+                if len(rendered) == 1:
+                    # Single line between 12 KiB and 64 KiB is returned in full; peek the next
+                    # line with a 0-byte cap so a huge following line stops on its first chunk.
+                    last_lineno = lineno
+                    oversized_single = True
+                    if req_end is not None and lineno >= req_end:
+                        break
+                    stream.max_line_bytes = 0
+                    continue
+                rendered.pop()
+                has_more = True
+                break
+            last_lineno = lineno
+            if req_end is not None and lineno >= req_end:
+                break
+            # Already have >= 1 line on this page: any subsequent line larger than the page
+            # budget cannot fit alongside it, so stop scanning it early.
+            stream.max_line_bytes = MODELING_PAGE_BYTES
+    except MaterialLineTooLong as exc:
+        if rendered:
             has_more = True
-            reached_eof = False
-            break
-        rendered.append(f"{lineno}→{line_text}")
-        next_offset = (lineno + 1) - req_start
-        probe_cursor = (
-            encode_cursor(settings, cursor_context, next_offset)
-            if (req_end is None or lineno < req_end)
-            else None
-        )
-        candidate = build_lines_envelope(rendered, window_start, lineno, probe_cursor)
-        if _json_bytes(candidate) > MODELING_PAGE_BYTES:
-            if len(rendered) == 1:
-                # Single oversized line is returned in full; peek one line to set next_cursor.
-                last_lineno = lineno
-                oversized_single = True
-                if req_end is not None and lineno >= req_end:
-                    reached_eof = False
-                    break
-                continue
-            rendered.pop()
-            has_more = True
-            reached_eof = False
-            break
-        last_lineno = lineno
-        if req_end is not None and lineno >= req_end:
-            reached_eof = False
-            break
+        else:
+            limit_kb = MAX_MATERIAL_LINE_BYTES // 1024
+            raise _field_error(
+                f"第 {exc.lineno} 行超过单行读取上限（{limit_kb} KB），"
+                "如为 5 MB 以内的 JSON/结构化材料请改用 outline 或 json_pointer 读取，"
+                f"或传入 start_line={exc.lineno + 1} 跳过该行",
+                code="LINE_TOO_LONG",
+                path="/start_line",
+                status_code=422,
+                line=exc.lineno,
+                max_line_bytes=MAX_MATERIAL_LINE_BYTES,
+            ) from exc
 
-    if reached_eof:
+    seen_lines = stream.seen_lines
+    if stream.reached_eof:
         material_meta["total_lines"] = seen_lines
 
     if not rendered:
@@ -1395,7 +1430,7 @@ def _search_elements(
         ctx.session.draft_sha256,
         change_seq,
         "search_elements",
-        args.model_dump(mode="json", exclude={"cursor"}),
+        _args_digest(args),
         ctx.auth_fingerprint,
     ]
     offset, _ = _decode_cursor(settings, args.cursor, cursor_context)
@@ -1483,7 +1518,7 @@ def _get_element(
                 "kind": found["kind"],
                 "referenced_by": page,
                 "referenced_by_total": len(all_refs),
-                "referenced_by_next_cursor": next_cursor,
+                "next_cursor": next_cursor,
             },
         )
     base = {
@@ -1496,7 +1531,7 @@ def _get_element(
         all_refs,
         key="referenced_by",
         total_key="referenced_by_total",
-        cursor_key="referenced_by_next_cursor",
+        cursor_key="next_cursor",
         settings=settings,
         cursor_context=cursor_context,
         section=ref_section,

@@ -30,19 +30,19 @@ TOOLS = {
     ),
     "list_tables": ToolSpec(
         "检索数据表",
-        "在本空间全部已同步表中搜索紧凑表清单，支持按表名、表注释、列名、列注释关键词或 names[] 列表筛选并分页",
+        "在本空间全部已同步表中搜索紧凑表清单，支持按表名、表注释、列名、列注释关键词或 names[] 列表筛选；命中表与未命中 names（missing_names / missing_names_total）均统一通过 next_cursor 分页续读",
         read_only=True,
         destructive=False,
     ),
     "describe_tables": ToolSpec(
         "查看表结构",
-        "读取指定已同步表的列定义、物理类型、推导 value_kind、主键、外键与注释，支持按列关键词过滤并分页",
+        "读取指定已同步表的列定义、物理类型、推导 value_kind、主键、外键与注释，支持按列关键词过滤；已匹配表与未匹配选择器（missing / missing_total）均统一通过 next_cursor 分页续读",
         read_only=True,
         destructive=False,
     ),
     "read_material": ToolSpec(
         "读取材料",
-        "不带 material_id 时按名称搜索本空间材料列表；带 material_id 时按真实 1 起始行号流式分页读取内容；5 MB 以内支持 outline 大纲与 json_pointer 精确读取",
+        "不带 material_id 时按名称搜索本空间材料列表；带 material_id 时按真实 1 起始行号流式分页读取（单行上限 64 KB）；5 MB 以内支持 outline 大纲与 json_pointer 精确读取。material.total_lines 仅在 outline / json_pointer 模式，或按行读取到达文件末尾（未因 end_line 或 12 KB 分页提前停止）时返回",
         read_only=True,
         destructive=False,
     ),
@@ -54,7 +54,7 @@ TOOLS = {
     ),
     "get_element": ToolSpec(
         "读取草稿元素",
-        "按 UUID 返回本会话当前草稿或暂存实例的完整定义与 referenced_by 反查列表（反查超限时返回 referenced_by_total 与 referenced_by_next_cursor，传入 cursor 续读），可通过 include_evidence 按需带证据",
+        "按 UUID 返回本会话当前草稿或暂存实例的完整定义与 referenced_by 反查列表（反查超限时返回 referenced_by_total 与 next_cursor，传入 cursor 续读），可通过 include_evidence 按需带证据",
         read_only=True,
         destructive=False,
     ),
