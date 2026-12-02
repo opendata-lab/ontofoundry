@@ -1,14 +1,27 @@
 from typing import Any
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from ontofoundry_api.api.auth import Principal, current_principal
 from ontofoundry_api.contracts.instances import AbandonSessionRead
-from ontofoundry_api.contracts.session_writes import SessionMode, SessionPatch, SessionRead
+from ontofoundry_api.contracts.read_models import ElementSaveImpact
+from ontofoundry_api.contracts.session_writes import (
+    ActorKind,
+    ElementSave,
+    ElementSavePreview,
+    PublishIssuesRead,
+    SessionMode,
+    SessionPatch,
+    SessionRead,
+    UndoChangeRead,
+    UndoChangeRequest,
+    UnpublishedChangesPageRead,
+)
 from ontofoundry_api.database import get_db
 from ontofoundry_api.domain.models import Strict
+from ontofoundry_api.services import changes, draft_writes
 from ontofoundry_api.services import sessions as session_service
 from ontofoundry_api.services.access import require_edit, require_read
 
@@ -214,3 +227,109 @@ def abandon_session(
     result = abandon(db, workspace_id, session_id, user.id)
     db.commit()
     return result
+
+
+@router.post("/sessions/{session_id}/element-saves/preview", response_model=ElementSaveImpact)
+def preview_element(
+    workspace_id: str,
+    session_id: str,
+    body: ElementSavePreview,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: Principal = Depends(current_principal),
+):
+    require_edit(db, str(workspace_id), user)
+    return changes.preview_element_save(
+        db, workspace_id, session_id, body, request.app.state.settings, user.id
+    )
+
+
+@router.post("/sessions/{session_id}/element-saves", response_model=SessionRead)
+def save_element(
+    workspace_id: str,
+    session_id: str,
+    body: ElementSave,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: Principal = Depends(current_principal),
+):
+    require_edit(db, str(workspace_id), user)
+    return changes.save_element(
+        db, workspace_id, session_id, body, request.app.state.settings, user.id
+    )
+
+
+@router.get(
+    "/sessions/{session_id}/unpublished-changes", response_model=UnpublishedChangesPageRead
+)
+def list_unpublished_changes(
+    workspace_id: str,
+    session_id: str,
+    target_id: str | None = None,
+    actor_id: str | None = None,
+    actor_kind: ActorKind | None = None,
+    include_undone: bool = False,
+    limit: int = Query(default=50, ge=1, le=200),
+    cursor: str | None = None,
+    db: Session = Depends(get_db),
+    user: Principal = Depends(current_principal),
+):
+    require_read(db, str(workspace_id), user)
+    session_service.get_modeling_session(db, workspace_id, session_id)
+    return draft_writes.list_unpublished_changes(
+        db,
+        workspace_id,
+        session_id,
+        target_id=target_id,
+        actor_id=actor_id,
+        actor_kind=actor_kind,
+        include_undone=include_undone,
+        limit=limit,
+        cursor=cursor,
+    )
+
+
+@router.post(
+    "/sessions/{session_id}/unpublished-changes/{event_id}/undo",
+    response_model=UndoChangeRead,
+)
+def undo_unpublished_change(
+    workspace_id: str,
+    session_id: str,
+    event_id: str,
+    request: Request,
+    body: UndoChangeRequest | None = None,
+    db: Session = Depends(get_db),
+    user: Principal = Depends(current_principal),
+):
+    require_edit(db, str(workspace_id), user)
+    session = session_service.get_modeling_session(db, workspace_id, session_id)
+    result = draft_writes.undo_change(
+        db,
+        session,
+        event_id,
+        user.id,
+        settings=request.app.state.settings,
+        expected_session_revision=body.expected_session_revision if body else None,
+        commit=True,
+    )
+    return {
+        "session": session_service.session_response(db, session),
+        "undone_event_ids": result["undone_event_ids"],
+        "undone_targets": result["undone_targets"],
+    }
+
+
+@router.get("/sessions/{session_id}/publish-issues", response_model=PublishIssuesRead)
+def read_publish_issues(
+    workspace_id: str,
+    session_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: Principal = Depends(current_principal),
+):
+    require_read(db, str(workspace_id), user)
+    session = session_service.get_modeling_session(db, workspace_id, session_id)
+    return draft_writes.collect_publish_issues(
+        db, session, settings=request.app.state.settings
+    )

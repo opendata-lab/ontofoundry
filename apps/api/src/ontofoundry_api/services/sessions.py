@@ -358,13 +358,10 @@ def resolve_merge(
     # Values typed while resolving are the user's own edits (§4.3); everything
     # else the merge brings in comes from the latest version, not from them.
     custom = _custom_elements(conflicts, body.resolutions)
-    custom_items = _check_custom_resolutions(draft, merge.merged, custom)
+    _check_custom_resolutions(draft, merge.merged, custom)
     # The draft now starts from the current version: resolved conflicts are
     # its content, and the base moves so they are never asked again.
-    draft_diffs = [
-        d for d in element_changes(draft, merge.merged)
-        if (d["element_kind"], d["element_id"]) not in custom
-    ]
+    draft_diffs = element_changes(draft, merge.merged)
     revise(
         db,
         item,
@@ -382,14 +379,6 @@ def resolve_merge(
         diffs=draft_diffs,
         at=utc_now(),
     )
-    if custom_items:
-        from types import SimpleNamespace
-
-        from ontofoundry_api.services.changes import _record_human_changes
-
-        # Accepted human proposals in the session's batch of unpublished edits,
-        # with proposal and draft rows in the change log, like any save.
-        _record_human_changes(db, item, SimpleNamespace(items=custom_items), actor, item.revision)
     db.commit()
     db.refresh(item)
     return session_response(db, item)
@@ -624,10 +613,8 @@ def validate_session(
     return validate_draft(item.draft_json, get_workspace(db, workspace_id))
 
 
-def _check_merged_definitions(db, workspace_id, current_version_id, model):
-    """Each side passed the accept checks, but their merge can still leave a bound
-    object incomplete (another session bound a table while this one added a
-    property). Re-check the definitions this publish changes, on the merged result."""
+def _merged_definition_issues(db, workspace_id, current_version_id, model) -> list[str]:
+    """Check definitions changed since the current published version on the merged result."""
     from ontofoundry_api.domain.accept_checks import Change, definition_issues
     from ontofoundry_api.domain.instances import INSTANCE_KINDS
 
@@ -638,7 +625,13 @@ def _check_merged_definitions(db, workspace_id, current_version_id, model):
         for change in _definition_changes(latest, merged)
         if change["kind"] not in INSTANCE_KINDS
     ]
-    issues = definition_issues(model, changes)
+    return definition_issues(model, changes)
+
+
+def _check_merged_definitions(db, workspace_id, current_version_id, model):
+    """Each side passed structural checks, but their merge or draft can still leave
+    a bound object incomplete. Re-check the definitions this publish changes."""
+    issues = _merged_definition_issues(db, workspace_id, current_version_id, model)
     if issues:
         raise ServiceError(
             "发布后的模型不完整：" + "；".join(issues),
@@ -872,16 +865,49 @@ def preview_definition(
             },
         )
     report = validate_draft(merge.merged, space)
-    from ontofoundry_api.services.instance_store import publish_impact
+    checks = dataset_checks(db, workspace_id, merge.latest, merge.merged, settings)
+    from ontofoundry_api.services.instance_store import (
+        change_sequence,
+        publish_impact_with_notices,
+    )
 
     instance_impact = {"instance_change_sequence": 0, "affected_instances": []}
     if report["publishable"]:
-        instance_impact = publish_impact(db, workspace_id, merge.merged, session_id)
+        merged_model = OntologyDraft.model_validate(merge.merged)
+        def_issues = _merged_definition_issues(
+            db, workspace_id, space.current_version_id, merged_model
+        )
+        if def_issues:
+            report = {
+                **report,
+                "errors": [
+                    *(report.get("errors") or []),
+                    *[
+                        {"severity": "error", "code": "ACCEPT_CHECK_FAILED", "message": msg}
+                        for msg in def_issues
+                    ],
+                ],
+                "publishable": False,
+            }
+        instance_impact, notices = publish_impact_with_notices(
+            db, workspace_id, merge.merged, session_id
+        )
+        if notices:
+            report = {
+                **report,
+                "warnings": [
+                    *(report.get("warnings") or []),
+                    *[
+                        {"severity": "warning", "code": "RULE_NOT_CHECKED", "message": msg}
+                        for msg in notices
+                    ],
+                ],
+            }
         if instance_impact["affected_instances"]:
             report = {**report, "publishable": False}
+        if any(not c["valid"] for c in checks):
+            report = {**report, "publishable": False}
     else:
-        from ontofoundry_api.services.instance_store import change_sequence
-
         instance_impact["instance_change_sequence"] = change_sequence(db, workspace_id)
     current = current_version(db, workspace_id) if space.current_version_id else None
     changes = element_changes(merge.latest, merge.merged)
@@ -915,9 +941,7 @@ def preview_definition(
         "labels": element_labels(merge.latest, merge.merged),
         "impacts": impacts(changes, merge.merged),
         "auto_merged": auto_merged(merge),
-        "dataset_checks": dataset_checks(
-            db, workspace_id, merge.latest, merge.merged, settings
-        ),
+        "dataset_checks": checks,
     }
 
 

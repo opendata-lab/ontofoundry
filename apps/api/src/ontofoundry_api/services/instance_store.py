@@ -607,7 +607,10 @@ def visible(db, workspace_id, model):
     }
 
 
-def publish_impact(db, workspace_id, draft, session_id=None):
+def publish_impact_with_notices(db, workspace_id, draft, session_id=None):
+    from ontofoundry_api.domain.accept_checks import instance_accept_checks
+    from ontofoundry_api.domain.core import Multiplicity
+
     current = baseline(db, workspace_id, session_id)
     published = published_model(db, workspace_id)
     model = OntologyDraft.model_validate(draft)
@@ -616,7 +619,9 @@ def publish_impact(db, workspace_id, draft, session_id=None):
         for i in current["items"]
         if i["target_kind"] == "material_object"
     }
+    revisions = {i["target_id"]: i["revision"] for i in current["items"]}
     affected = []
+    failed_ids = set()
     for item in current["items"]:
         kind, element = item["target_kind"], item["element"]
         try:
@@ -651,6 +656,7 @@ def publish_impact(db, workspace_id, draft, session_id=None):
                 if changed:
                     raise ValueError("发布修改了实例引用的定义")
         except (ValueError, KeyError) as exc:
+            failed_ids.add(item["target_id"])
             affected.append(
                 {
                     "target_kind": kind,
@@ -659,10 +665,68 @@ def publish_impact(db, workspace_id, draft, session_id=None):
                     "reason": str(exc),
                 }
             )
-    return {
-        "instance_change_sequence": current["change_sequence"],
-        "affected_instances": affected,
-    }
+
+    notices: list[str] = []
+    if session_id is not None:
+        # Former accept-time checks (strict values, multiplicity, executable rules)
+        # run at publish on all staged/modified instances of this session (MM-02).
+        staged_objects = {
+            i["target_id"]
+            for i in current["items"]
+            if i["target_kind"] == "material_object"
+            and i["state"] == "staged"
+            and i["target_id"] not in failed_ids
+        }
+        old_mult = {str(lt.id): lt.multiplicity for lt in published.link_types}
+        tightened_link_types = {
+            str(lt.id)
+            for lt in model.link_types
+            if lt.multiplicity != Multiplicity.MANY_TO_MANY
+            and old_mult.get(str(lt.id)) != lt.multiplicity
+        }
+        check_links = {
+            i["target_id"]
+            for i in current["items"]
+            if i["target_kind"] == "material_link"
+            and i["target_id"] not in failed_ids
+            and (
+                i["state"] == "staged"
+                or str(i["element"]["type_id"]) in tightened_link_types
+            )
+        }
+        surviving_links = [
+            i["element"]
+            for i in current["items"]
+            if i["target_kind"] == "material_link"
+            and i["element"]["source_id"] in objects
+            and i["element"]["target_id"] in objects
+        ]
+        if staged_objects or check_links:
+            inst_issues, notices = instance_accept_checks(
+                model, objects, surviving_links, staged_objects, check_links
+            )
+            for issue in inst_issues:
+                affected.append(
+                    {
+                        "target_kind": issue["target_kind"],
+                        "target_id": issue["target_id"],
+                        "revision": revisions[issue["target_id"]],
+                        "reason": issue["message"],
+                    }
+                )
+
+    return (
+        {
+            "instance_change_sequence": current["change_sequence"],
+            "affected_instances": affected,
+        },
+        notices,
+    )
+
+
+def publish_impact(db, workspace_id, draft, session_id=None):
+    impact, _notices = publish_impact_with_notices(db, workspace_id, draft, session_id)
+    return impact
 
 
 def check_publish(db, workspace_id, draft, session_id=None):

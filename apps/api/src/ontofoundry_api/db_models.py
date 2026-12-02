@@ -759,3 +759,5 @@ class ChangeEventRecord(Base):
     before: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     after: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     cause_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    atomic_group_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    undone_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
