@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.orm import Session
 
 from ontofoundry_api.api.auth import Principal, current_principal, gateway_principal
-from ontofoundry_api.api.mcp_rpc import META, execute_tool, handle_rpc, tool_error
+from ontofoundry_api.api.mcp_rpc import META, ToolSpec, execute_tool, handle_rpc, tool_error
 from ontofoundry_api.api.service_validation import ServiceValidationRoute
 from ontofoundry_api.contracts.gateway import (
     GatewayCallDetail,
@@ -30,10 +30,15 @@ INSTRUCTIONS = (
     "元素 name 是英文标识，display_name 是可选显示名称，空时显示 name。"
 )
 TOOLS = {
-    "list_spaces": ("列出空间", "列出当前可阅读空间、角色、发布版本和令牌权限"),
-    "search_ontology": ("搜索本体", "按原问题检索已发布语义，默认搜索成员空间。可用 workspace_ids 显式选择空间。每组单独分页，续页时只指定该组空间"),
-    "get_ontology": ("查询本体", "读取指定空间的已发布定义、继承和授权物理投影（含业务动作定义，仅声明不执行），支持分页和字段分段"),
-    "submit_feedback": ("提交反馈", "记录用户对口径的纠正或建议，保留用户原话与智能体说明"),
+    "list_spaces": ToolSpec("列出空间", "列出当前可阅读空间、角色、发布版本和令牌权限"),
+    "search_ontology": ToolSpec("搜索本体", "按原问题检索已发布语义，默认搜索成员空间。可用 workspace_ids 显式选择空间。每组单独分页，续页时只指定该组空间"),
+    "get_ontology": ToolSpec("查询本体", "读取指定空间的已发布定义、继承和授权物理投影（含业务动作定义，仅声明不执行），支持分页和字段分段"),
+    "submit_feedback": ToolSpec(
+        "提交反馈",
+        "记录用户对口径的纠正或建议，保留用户原话与智能体说明",
+        read_only=False,
+        destructive=False,
+    ),
 }
 
 

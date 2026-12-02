@@ -1,8 +1,9 @@
-"""Shared request-level HTTP JSON-RPC transport for both MCP entry points."""
+"""Shared request-level HTTP JSON-RPC transport for MCP entry points."""
 
 import base64
 import binascii
 import json
+from typing import NamedTuple
 
 from fastapi import HTTPException, Response
 from fastapi.encoders import jsonable_encoder
@@ -19,6 +20,61 @@ LEGACY_PROTOCOL_VERSIONS = (
     "2025-03-26",
 )
 META = "io.modelcontextprotocol/"
+DEFAULT_MAX_REQUEST_BYTES = 262_144
+MODELING_MAX_REQUEST_BYTES = 2 * 1024 * 1024
+
+
+class ToolSpec(NamedTuple):
+    """Declared MCP tool metadata and read/write annotations."""
+
+    title: str
+    description: str
+    read_only: bool = True
+    destructive: bool = False
+
+    @property
+    def annotations(self) -> dict[str, bool]:
+        return {
+            "readOnlyHint": self.read_only,
+            "destructiveHint": self.destructive,
+        }
+
+
+def _tool_metadata(spec) -> tuple[str, str, dict[str, bool]]:
+    if isinstance(spec, ToolSpec):
+        return spec.title, spec.description, spec.annotations
+    if len(spec) == 3:
+        title, description, annotations = spec
+        return title, description, dict(annotations)
+    title, description = spec
+    return title, description, {"readOnlyHint": True, "destructiveHint": False}
+
+
+def _is_fatal_tool_error(exc) -> bool:
+    if isinstance(exc, ServiceError):
+        return exc.status_code in (401, 403) or exc.status_code >= 500
+    if isinstance(exc, HTTPException):
+        return exc.status_code in (401, 403) or exc.status_code >= 500
+    return False
+
+
+def _field_errors(exc, *, code: str, message: str) -> list[dict[str, str]]:
+    if isinstance(exc, ModelValidationError):
+        items = []
+        for err in exc.errors():
+            loc = err.get("loc") or ()
+            path = "/" + "/".join(str(part) for part in loc) if loc else ""
+            items.append(
+                {
+                    "path": path,
+                    "code": str(err.get("type") or "invalid_value"),
+                    "message": str(err.get("msg") or "参数无效"),
+                }
+            )
+        return items
+    if isinstance(exc, ServiceError) and isinstance(exc.details.get("errors"), list):
+        return exc.details["errors"]
+    return [{"path": "", "code": code, "message": message}]
 
 
 def tool_result(value, *, is_error=False):
@@ -30,28 +86,58 @@ def tool_result(value, *, is_error=False):
     }
 
 
-def tool_error(exc, *, all_details=False, validation_message=None):
+def tool_error(
+    exc,
+    *,
+    all_details=False,
+    validation_message=None,
+    business_errors_as_result=False,
+):
     if isinstance(exc, ServiceError):
         code = "cursor_invalid" if exc.code == "INVALID_CURSOR" else exc.code.lower()
-        structured = {"code": code, "message": str(exc)}
+        message = str(exc)
+        structured = {"code": code, "message": message}
         structured.update({
             key: value for key, value in exc.details.items()
             if key not in {"code", "message"}
             and (all_details or key in {"filtered_count", "warnings", "instance_change_sequence"})
         })
+    elif isinstance(exc, HTTPException):
+        code = "forbidden" if exc.status_code == 403 else "unauthorized" if exc.status_code == 401 else "http_error"
+        message = str(exc.detail) if exc.detail else str(exc)
+        structured = {"code": code, "message": message}
     else:
+        code = "invalid_arguments"
+        message = str(exc) if validation_message is None else validation_message
+        structured = {"code": code, "message": message}
+    if not business_errors_as_result:
+        return tool_result(structured, is_error=True)
+    fatal = _is_fatal_tool_error(exc)
+    if not fatal:
         structured = {
-            "code": "invalid_arguments",
-            "message": str(exc) if validation_message is None else validation_message,
+            "ok": False,
+            **structured,
+            "errors": _field_errors(exc, code=code, message=message),
         }
-    return tool_result(structured, is_error=True)
+    return tool_result(structured, is_error=fatal)
 
 
-def execute_tool(invoke, *, all_details=False, validation_message=None):
+def execute_tool(
+    invoke,
+    *,
+    all_details=False,
+    validation_message=None,
+    business_errors_as_result=False,
+):
     try:
         return tool_result(invoke())
     except (ServiceError, ValueError, HTTPException, ModelValidationError) as exc:
-        return tool_error(exc, all_details=all_details, validation_message=validation_message)
+        return tool_error(
+            exc,
+            all_details=all_details,
+            validation_message=validation_message,
+            business_errors_as_result=business_errors_as_result,
+        )
 
 
 def rpc_error(rid, code, message, status=400, data=None):
@@ -87,12 +173,26 @@ def legacy_initialize(rid, params, instructions):
     }
 
 
-async def handle_rpc(request, *, tools, inputs, instructions, call_tool):
+def _limit_label(max_request_bytes: int) -> str:
+    if max_request_bytes % (1024 * 1024) == 0:
+        return f"{max_request_bytes // (1024 * 1024)} MB"
+    return f"{max_request_bytes // 1024} KB"
+
+
+async def handle_rpc(
+    request,
+    *,
+    tools,
+    inputs,
+    instructions,
+    call_tool,
+    max_request_bytes: int = DEFAULT_MAX_REQUEST_BYTES,
+):
     raw = bytearray()
     async for chunk in request.stream():
         raw.extend(chunk)
-        if len(raw) > 262144:
-            return rpc_error(None, -32600, "Request exceeds 256 KB", 413)
+        if len(raw) > max_request_bytes:
+            return rpc_error(None, -32600, f"Request exceeds {_limit_label(max_request_bytes)}", 413)
     try:
         body = json.loads(raw)
     except (ValueError, UnicodeError):
@@ -174,18 +274,19 @@ async def handle_rpc(request, *, tools, inputs, instructions, call_tool):
     elif method == "ping":
         result = {}
     elif method == "tools/list":
-        result = {
-            "tools": [
+        listed = []
+        for name, spec in tools.items():
+            title, description, annotations = _tool_metadata(spec)
+            listed.append(
                 {
                     "name": name,
                     "title": title,
                     "description": description,
                     "inputSchema": inputs[name].model_json_schema(),
-                    "annotations": {"readOnlyHint": name != "submit_feedback", "destructiveHint": False},
+                    "annotations": annotations,
                 }
-                for name, (title, description) in tools.items()
-            ]
-        }
+            )
+        result = {"tools": listed}
     elif method == "tools/call":
         name, args = params.get("name"), params.get("arguments", {})
         if not isinstance(name, str) or name not in tools:

@@ -7,6 +7,7 @@ from ontofoundry_api.domain.evidence import MaterialLookup
 from ontofoundry_api.services.material_source import (
     MaterialSourceMissing,
     material_source_path,
+    split_material_lines,
 )
 
 
@@ -24,7 +25,7 @@ def material_lookup(db, settings, workspace_id: str) -> MaterialLookup:
                 except MaterialSourceMissing:
                     lines = []
                 else:
-                    lines = path.read_text(encoding="utf-8-sig").splitlines()
+                    lines = split_material_lines(path.read_text(encoding="utf-8-sig"))
                 cache[material_id] = (record.sha256, lines)
         return cache[material_id]
 
