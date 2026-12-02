@@ -19,6 +19,7 @@ ALL_CASES: tuple[str, ...] = (
 )
 
 FORBIDDEN_PORT = 8900
+DEFAULT_ARCH164_CHECKLIST_PATH = Path(__file__).resolve().parent / "expected_arch164_checklist.json"
 
 
 def parse_env_file(path: Path) -> dict[str, str]:
@@ -160,6 +161,8 @@ class RegressionConfig:
             chk_raw = os.environ.get("REGRESSION_EXPECTED_CHECKLIST_PATH")
             if chk_raw:
                 self.expected_checklist_path = Path(chk_raw).expanduser()
+            else:
+                self.expected_checklist_path = DEFAULT_ARCH164_CHECKLIST_PATH
 
         if self.python_bin is None:
             venv_py = self.repo_path / "apps" / "api" / ".venv" / "bin" / "python"

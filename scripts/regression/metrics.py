@@ -15,6 +15,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from .config import DEFAULT_ARCH164_CHECKLIST_PATH
+
 LEGACY_WRITE_TOOL_KINDS = frozenset({"bash:prepare_result.py"})
 MCP_WRITE_TOOL_NAMES = ("apply_changes", "add_objects_from_tables")
 
@@ -468,26 +470,29 @@ def select_max_write_duration(
     *,
     event_timing: dict[str, Any],
     api_log_timing: dict[str, Any],
-    live_max_seconds: float | None,
+    live_max_seconds: float | None = None,  # kept for signature compatibility; never used as fallback
+    write_tool_calls: int = 0,
 ) -> tuple[float | None, str]:
-    """Select the most accurate write latency source for legacy vs simplified mode."""
+    """Select accurate write latency for legacy vs simplified mode.
+
+    Never falls back to coarse live-polling spans (which can collapse a write into 0.0 s).
+    When write calls occurred without event timestamps or tagged server logs, returns
+    `(None, "unavailable")`.
+    """
+    _ = live_max_seconds
     event_max = event_timing.get("max_write_call_seconds")
     api_max = api_log_timing.get("max_write_call_seconds")
     if mode == "simplified":
         if event_max is not None:
             return event_max, "event_timestamps"
-        if live_max_seconds is not None:
-            return live_max_seconds, "live_poll"
         if api_max is not None:
             return api_max, "api_log"
-        return None, "none"
+        return (None, "unavailable") if write_tool_calls > 0 else (None, "none")
     if api_max is not None:
         return api_max, "api_log"
     if event_max is not None:
         return event_max, "event_timestamps"
-    if live_max_seconds is not None:
-        return live_max_seconds, "live_poll"
-    return None, "none"
+    return (None, "unavailable") if write_tool_calls > 0 else (None, "none")
 
 
 def extract_ontology_metrics(
@@ -708,6 +713,12 @@ def _score_against_fixed_checklist(
     return snap_ratio, join_ratio
 
 
+def load_fixed_checklist(path: Path | None = None) -> dict[str, Any]:
+    """Load the fixed expected snapshot-table and physical-join checklist JSON."""
+    target = path or DEFAULT_ARCH164_CHECKLIST_PATH
+    return json.loads(target.read_text(encoding="utf-8"))
+
+
 def compute_import_and_agent_metrics(
     *,
     mode: str,
@@ -724,7 +735,11 @@ def compute_import_and_agent_metrics(
 
     Works uniformly for legacy (import proposal batch vs agent proposal batch) and
     simplified (pre-conversation imported draft vs post-conversation draft).
+    Always scores snapshot columns and physical joins against a fixed expected checklist
+    (defaulting to the committed fictional checklist file) rather than deriving denominators
+    from the import result.
     """
+    _ = (post_changes_count, post_changes_available)
     if mode == "legacy":
         pre_elements = _elements_from_batch(import_batch)
         post_elements = _elements_from_batch(agent_batch) if agent_batch is not None else dict(pre_elements)
@@ -734,27 +749,12 @@ def compute_import_and_agent_metrics(
         pre_elements = _elements_from_draft(pre_draft)
         post_elements = _elements_from_draft(post_draft)
         import_changes = pre_changes_count if pre_changes_count is not None else len(pre_elements)
-        agent_submitted = False  # determined below from diff / changes delta
+        agent_submitted = False  # determined below from per-element diff
 
-    import_datasets = [el for (k, _), el in pre_elements.items() if k == "dataset"]
-    import_links = [el for (k, _), el in pre_elements.items() if k == "link_type"]
-
-    if expected_checklist is not None:
-        expected_snaps = [str(x) for x in (expected_checklist.get("snapshot_tables") or []) if str(x).strip()]
-        expected_joins = [str(x) for x in (expected_checklist.get("physical_join_links") or []) if str(x).strip()]
-        checklist_source = "external_file"
-    else:
-        expected_snaps = [
-            str(d.get("table_name") or d.get("name") or d.get("id"))
-            for d in import_datasets
-            if d.get("table_name") or d.get("name") or d.get("id")
-        ]
-        expected_joins = [
-            str(lk.get("name") or lk.get("id"))
-            for lk in import_links
-            if lk.get("name") or lk.get("id")
-        ]
-        checklist_source = "import_baseline"
+    checklist_data = expected_checklist if expected_checklist is not None else load_fixed_checklist()
+    expected_snaps = [str(x) for x in (checklist_data.get("snapshot_tables") or []) if str(x).strip()]
+    expected_joins = [str(x) for x in (checklist_data.get("physical_join_links") or []) if str(x).strip()]
+    checklist_source = "external_file" if expected_checklist is not None else "committed_default"
 
     import_snap, import_joins = _score_against_fixed_checklist(
         pre_elements,
@@ -788,16 +788,13 @@ def compute_import_and_agent_metrics(
             agent_changes_count = delta_elements if pre_elements else len((agent_batch or {}).get("items") or [])
             agent_changes_available = True
     else:
-        if not post_changes_available:
+        # Count per-element delta directly between pre_draft and post_draft; never subtract
+        # unpublished totals (in-place updates leave the total unchanged).
+        agent_changes_count = delta_elements
+        agent_changes_available = isinstance(pre_draft, dict) and isinstance(post_draft, dict)
+        if not agent_changes_available:
             agent_changes_count = None
-            agent_changes_available = False
-        elif post_changes_count is not None and pre_changes_count is not None:
-            agent_changes_count = max(0, post_changes_count - pre_changes_count)
-            agent_changes_available = True
-        else:
-            agent_changes_count = delta_elements
-            agent_changes_available = True
-        agent_submitted = delta_elements > 0 or (agent_changes_count is not None and agent_changes_count > 0)
+        agent_submitted = delta_elements > 0
 
     def _counts_by_kind(elements: dict[tuple[str, str], dict[str, Any]]) -> dict[str, int]:
         return dict(collections.Counter(k for (k, _) in elements))
@@ -977,7 +974,7 @@ def _collect_modeled_elements(
 
 def _extract_issue_messages(review: dict[str, Any]) -> list[str]:
     messages: list[str] = []
-    for key in ("pre_acceptance_issues", "pre_acceptance_issue_samples"):
+    for key in ("_pre_acceptance_issues", "pre_acceptance_issues", "pre_acceptance_issue_samples"):
         for item in review.get(key) or []:
             messages.append(str(item))
     pre_pub = review.get("pre_publish_issues")
@@ -1125,27 +1122,47 @@ def evaluate_doris_v2_v3_types(
     target_mappings = [
         m
         for m in elems["mappings"]
-        if not target_ds_ids
-        or any(str(s.get("dataset_id")) in target_ds_ids for s in (m.get("sources") or []) if isinstance(s, dict))
-    ]
-    props_by_name = {str(p.get("name")): p for p in elems["properties"] if p.get("name")}
+        if any(
+            isinstance(s, dict) and str(s.get("dataset_id") or "") in target_ds_ids
+            for s in (m.get("sources") or [])
+        )
+    ] if target_ds_ids else []
 
-    col_to_prop_name: dict[str, str] = {}
+    props_by_owner_and_name: dict[tuple[str, str], dict[str, Any]] = {}
+    for p in elems["properties"]:
+        pname = str(p.get("name") or "")
+        if pname:
+            owner_id = str(p.get("owner_type_id") or "")
+            props_by_owner_and_name[(owner_id, pname)] = p
+
+    col_to_prop_key: dict[str, tuple[str, str]] = {}
     for m in target_mappings:
+        mapping_owner_id = str(m.get("type_id") or "")
+        valid_source_ids = {
+            str(s.get("id"))
+            for s in (m.get("sources") or [])
+            if isinstance(s, dict) and s.get("id") and str(s.get("dataset_id") or "") in target_ds_ids
+        }
         for prop_name, binding in (m.get("fields") or {}).items():
-            if isinstance(binding, dict) and binding.get("column"):
-                col_to_prop_name[str(binding["column"])] = str(prop_name)
+            if not isinstance(binding, dict):
+                continue
+            if binding.get("kind", "column") != "column":
+                continue
+            col_name = binding.get("column")
+            src_id = str(binding.get("source_id") or "")
+            if col_name and src_id in valid_source_ids:
+                col_to_prop_key[str(col_name)] = (mapping_owner_id, str(prop_name))
 
     unbound_columns: list[str] = []
     mismatched_value_kinds: dict[str, dict[str, str | None]] = {}
     inferred_value_kinds: dict[str, str | None] = {}
     for col_name, spec in DORIS_V2_V3_EXPECTED_COLUMNS.items():
-        prop_name = col_to_prop_name.get(col_name)
-        if not prop_name:
+        prop_key = col_to_prop_key.get(col_name)
+        if not prop_key:
             unbound_columns.append(col_name)
             inferred_value_kinds[col_name] = None
             continue
-        prop = props_by_name.get(prop_name)
+        prop = props_by_owner_and_name.get(prop_key)
         actual_vk = str(prop.get("value_kind") or "").lower() if prop else None
         inferred_value_kinds[col_name] = actual_vk
         if actual_vk != spec["value_kind"]:
@@ -1198,7 +1215,7 @@ def sanitize_data(value: Any, sensitive_tokens: tuple[str, ...]) -> Any:
         if isinstance(obj, list):
             return [_scrub(v) for v in obj]
         if isinstance(obj, dict):
-            return {_scrub(k) if isinstance(k, str) else k: _scrub(v) for k, v in obj.items()}
+            return {k: _scrub(v) for k, v in obj.items()}
         return obj
 
     return _scrub(value)
@@ -1292,7 +1309,13 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             continue
         conv = res.get("conversation") or {}
         max_w = res.get("max_write_call_seconds")
-        max_w_str = f"{max_w:.3f}" if isinstance(max_w, (int, float)) else "-"
+        timing_src = (res.get("write_timing_detail") or {}).get("selected_source")
+        if isinstance(max_w, (int, float)):
+            max_w_str = f"{max_w:.3f}"
+        elif timing_src == "unavailable" or int(conv.get("write_tool_calls") or 0) > 0:
+            max_w_str = "不可用"
+        else:
+            max_w_str = "-"
         notes = "; ".join(res.get("notes") or []) or "-"
         lines.append(
             f"| `{case_name}` | {res.get('status', '-')} "

@@ -4,10 +4,16 @@ from __future__ import annotations
 
 import datetime
 import json
+import urllib.error
 from pathlib import Path
 
 import pytest
-from regression.config import ALL_CASES, RegressionConfig, parse_env_file
+from regression.config import (
+    ALL_CASES,
+    DEFAULT_ARCH164_CHECKLIST_PATH,
+    RegressionConfig,
+    parse_env_file,
+)
 from regression.doris_fixtures import (
     BEYOND_TRUNCATION_TABLE,
     DELIVERY_TICKET_TABLE,
@@ -687,10 +693,12 @@ def test_import_vs_agent_delta_zero_agent_submission_and_fixed_checklist():
         ]
     }
     # Legacy run where agent hit max_turns and submitted nothing (agent_batch=None).
+    fixed_chk = {"snapshot_tables": ["tbl_a", "tbl_b"], "physical_join_links": ["rel_1", "rel_2"]}
     split_zero = compute_import_and_agent_metrics(
         mode="legacy",
         import_batch=import_batch,
         agent_batch=None,
+        expected_checklist=fixed_chk,
     )
     assert split_zero["import_result"]["changes_count"] == 4
     assert split_zero["import_result"]["snapshot_columns"] == {"identified": 0, "total": 2}
@@ -713,7 +721,7 @@ def test_import_vs_agent_delta_zero_agent_submission_and_fixed_checklist():
         mode="legacy",
         import_batch=import_batch,
         agent_batch=agent_batch,
-        expected_checklist={"snapshot_tables": ["tbl_a", "tbl_b"], "physical_join_links": ["rel_1", "rel_2"]},
+        expected_checklist=fixed_chk,
     )
     assert split_done["agent_delta"]["submitted"] is True
     assert split_done["agent_delta"]["changes_count"] == 2  # only d1 + l2 changed vs import
@@ -721,6 +729,13 @@ def test_import_vs_agent_delta_zero_agent_submission_and_fixed_checklist():
     assert split_done["agent_delta"]["physical_joins_added"] == 1
     assert split_done["final_ontology"]["snapshot_columns"] == {"identified": 1, "total": 2}
     assert split_done["final_ontology"]["physical_joins"] == {"identified": 2, "total": 2}
+
+    # Committed default checklist file exists, is fictional, and is used when no override is passed.
+    assert DEFAULT_ARCH164_CHECKLIST_PATH.is_file()
+    split_default = compute_import_and_agent_metrics(mode="legacy", import_batch=import_batch, agent_batch=None)
+    assert split_default["checklist"]["source"] == "committed_default"
+    assert split_default["checklist"]["expected_snapshot_count"] == 5
+    assert split_default["checklist"]["expected_join_count"] == 5
 
 
 # --- Review #6: edit_single_description uses element_id and enforces description-only exact match ---
@@ -1014,3 +1029,385 @@ def test_report_sanitization_and_private_progress_log(tmp_path: Path):
 
     # Sanity check sanitize_data directly as well.
     assert sanitize_data({"msg": "db secret_sim_alpha"}, ("secret_sim_alpha",)) == {"msg": "db <redacted>"}
+
+
+# --- Fix round 2 tests (review1.md findings) ---
+
+
+def test_simplified_arch164_delta_counts_in_place_updates_not_total_subtraction():
+    # Import 329 elements (41 datasets + 288 object_types), agent updates 37 datasets in place.
+    pre_datasets = [
+        {"id": f"ds-{i}", "table_name": f"tbl_{i:03d}", "snapshot_date_column": None}
+        for i in range(41)
+    ]
+    pre_objects = [{"id": f"ot-{i}", "name": f"Obj{i}"} for i in range(288)]
+    post_datasets = [
+        {**d, "snapshot_date_column": "ds"} if idx < 37 else dict(d)
+        for idx, d in enumerate(pre_datasets)
+    ]
+    pre_draft = {"datasets": pre_datasets, "object_types": pre_objects}
+    post_draft = {"datasets": post_datasets, "object_types": pre_objects}
+    chk = {"snapshot_tables": [f"tbl_{i:03d}" for i in range(41)], "physical_join_links": []}
+
+    # Unpublished total stays 329 before and after; per-element delta MUST still be 37.
+    split = compute_import_and_agent_metrics(
+        mode="simplified",
+        pre_draft=pre_draft,
+        post_draft=post_draft,
+        pre_changes_count=329,
+        post_changes_count=329,
+        post_changes_available=True,
+        expected_checklist=chk,
+    )
+    assert split["import_result"]["changes_count"] == 329
+    assert split["agent_delta"]["submitted"] is True
+    assert split["agent_delta"]["changes_count"] == 37
+    assert split["agent_delta"]["elements_updated"] == 37
+    assert split["agent_delta"]["snapshot_columns_added"] == 37
+    assert split["final_ontology"]["snapshot_columns"] == {"identified": 37, "total": 41}
+
+
+def test_sanitize_preserves_dict_keys_and_run_all_always_stops_runtime(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # Sensitive token equal to "passed" must NOT rewrite dict keys like summary["passed"].
+    report = {
+        "meta": {"label": "key-safety", "mode": "simplified", "cases_requested": ["pure_qa"]},
+        "cases": {
+            "pure_qa": {
+                "status": "finished",
+                "wall_seconds": 1.2,
+                "conversation": {"turns": 1, "tool_calls": 0, "write_tool_calls": 0, "temp_scripts_written": 0},
+                "ontology": {"changes_count": 0, "changes_available": True},
+                "checks": {"passed": True},
+                "notes": ["schema=passed"],
+            }
+        },
+        "summary": {"requested": 1, "passed": 1, "failed": 0, "skipped": 0, "ok": True},
+    }
+    scrubbed = sanitize_data(report, ("passed",))
+    assert "passed" in scrubbed["summary"]
+    assert scrubbed["summary"]["passed"] == 1
+    assert scrubbed["cases"]["pure_qa"]["checks"]["passed"] is True
+    assert scrubbed["cases"]["pure_qa"]["notes"] == ["schema=<redacted>"]
+    md = render_markdown_report(scrubbed)
+    assert "通过 1" in md
+    assert "schema=<redacted>" in md
+
+    # Even when _write_report raises in finally, runtime.stop() MUST still be called.
+    stop_called = {"count": 0}
+
+    class FakeRuntime:
+        def __init__(self, *_args, **_kwargs):
+            self.commit = "abc123"
+            self.ro_user = None
+            self.ro_password = None
+            self.ro_grants = None
+
+        def start(self):
+            return "http://127.0.0.1:18099", {"doris": {"backend_alive": True}}
+
+        def stop(self):
+            stop_called["count"] += 1
+
+    cfg = RegressionConfig(
+        mode="simplified",
+        cases=("pure_qa",),
+        output_dir=tmp_path / "out",
+        private_dir=tmp_path / "raw",
+    )
+    cfg.resolve_paths_and_env()
+    runner = RegressionRunner(cfg)
+
+    monkeypatch.setattr("regression.runner.IsolatedRuntime", FakeRuntime)
+    monkeypatch.setattr(runner, "preflight", lambda _api: {"ok": True})
+    monkeypatch.setattr(
+        runner,
+        "run_case_pure_qa",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("boom on real_intranet_table_xyz")),
+    )
+
+    def _boom_write(*_args, **_kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(runner, "_write_report", _boom_write)
+    with pytest.raises(OSError, match="disk full"):
+        runner.run_all()
+    assert stop_called["count"] == 1
+
+
+def test_arch164_simplified_explicit_import_failure_fails_case(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    mat = tmp_path / "sample.ossie.json"
+    mat.write_text("{}", encoding="utf-8")
+    cfg = RegressionConfig(
+        mode="simplified",
+        doris_schemas=("sim_a",),
+        material_path=mat,
+        cases=("arch164",),
+        output_dir=tmp_path / "out",
+        private_dir=tmp_path / "raw",
+    )
+    cfg.resolve_paths_and_env()
+    runner = RegressionRunner(cfg)
+    runtime = IsolatedRuntime(cfg, runner.doris, runner.log)
+    runtime.ro_user = "ro"
+    runtime.ro_password = "pw"
+
+    monkeypatch.setattr(runner.doris, "list_tables", lambda _sch: ["t1"])
+    monkeypatch.setattr(runner, "_create_workspace_and_connection", lambda *_a, **_k: ("ws1", "conn1"))
+    monkeypatch.setattr(runner, "_sync_tables", lambda *_a, **_k: [{"table_name": "t1"}])
+    monkeypatch.setattr(runner, "_fetch_synced_table_details", lambda *_a, **_k: {("sim_a", "t1"): {"primary_key": ["id"]}})
+
+    class ImportFailApi:
+        def request(self, path, **_kwargs):
+            if "/imports/ossie-0.2?" in path:
+                return {"import_id": "imp1", "content_sha256": "a" * 64, "base_version_id": None}
+            if "/imports/ossie-0.2/imp1/confirm" in path:
+                raise ApiHttpError(422, path, "invalid import")
+            raise AssertionError(f"Should not fall back after explicit import failure: {path}")
+
+    res = runner.run_case_arch164(ImportFailApi(), runtime, mode="simplified")
+    assert res["status"] == "failed"
+    assert res["checks"]["explicit_import_performed"] is False
+    assert res["checks"]["passed"] is False
+    assert res["error_code"] == "HTTP_422"
+    assert (cfg.private_dir / "arch164-import-error.json").is_file()
+
+
+def test_doris_type_check_scoped_by_owner_type_id_source_id_and_all_legacy_issues():
+    synced_v3 = {
+        "name": DORIS_V2_V3_TABLE,
+        "columns": [
+            {"name": "release_id", "type": "varchar(64)"},
+            {"name": "stat_date", "type": "date"},
+            {"name": "created_at", "type": "datetime"},
+            {"name": "updated_at", "type": "datetime(3)"},
+            {"name": "change_cost", "type": "decimalv3(18, 4)"},
+            {"name": "total_requests", "type": "largeint"},
+            {"name": "summary_note", "type": "string"},
+        ],
+    }
+    v3_fields = {
+        c: {"kind": "column", "source_id": "main", "column": c}
+        for c in ("release_id", "stat_date", "created_at", "updated_at", "change_cost", "total_requests", "summary_note")
+    }
+    # 1. Target type has change_cost=string (wrong); another type later has change_cost=decimal.
+    props_with_collision = [
+        {"owner_type_id": "ot_target", "name": "release_id", "value_kind": "string"},
+        {"owner_type_id": "ot_target", "name": "stat_date", "value_kind": "date"},
+        {"owner_type_id": "ot_target", "name": "created_at", "value_kind": "datetime"},
+        {"owner_type_id": "ot_target", "name": "updated_at", "value_kind": "datetime"},
+        {"owner_type_id": "ot_target", "name": "change_cost", "value_kind": "string"},
+        {"owner_type_id": "ot_target", "name": "total_requests", "value_kind": "integer"},
+        {"owner_type_id": "ot_target", "name": "summary_note", "value_kind": "string"},
+        {"owner_type_id": "ot_other", "name": "change_cost", "value_kind": "decimal"},
+    ]
+    res_collision = evaluate_doris_v2_v3_types(
+        mode="simplified",
+        target_table=DORIS_V2_V3_TABLE,
+        synced_table=synced_v3,
+        batch=None,
+        session={
+            "draft": {
+                "properties": props_with_collision,
+                "datasets": [{"id": "d_target", "table_name": DORIS_V2_V3_TABLE}],
+                "mappings": [
+                    {
+                        "id": "m1",
+                        "type_id": "ot_target",
+                        "sources": [{"id": "main", "dataset_id": "d_target"}],
+                        "fields": v3_fields,
+                    }
+                ],
+            }
+        },
+        review={"pre_publish_issues": {"issues": []}},
+        status="finished",
+    )
+    assert res_collision["passed"] is False
+    assert res_collision["mismatched_value_kinds"] == {
+        "change_cost": {"expected": "decimal", "actual": "string"}
+    }
+
+    # 2. Binding source_id points to another dataset (not target table) -> counted as unbound.
+    good_props = [
+        {**p, "value_kind": "decimal"} if p["owner_type_id"] == "ot_target" and p["name"] == "change_cost" else p
+        for p in props_with_collision
+    ]
+    wrong_source_fields = {
+        **v3_fields,
+        "change_cost": {"kind": "column", "source_id": "other_src", "column": "change_cost"},
+    }
+    res_wrong_src = evaluate_doris_v2_v3_types(
+        mode="simplified",
+        target_table=DORIS_V2_V3_TABLE,
+        synced_table=synced_v3,
+        batch=None,
+        session={
+            "draft": {
+                "properties": good_props,
+                "datasets": [
+                    {"id": "d_target", "table_name": DORIS_V2_V3_TABLE},
+                    {"id": "d_other", "table_name": "other_table"},
+                ],
+                "mappings": [
+                    {
+                        "id": "m1",
+                        "type_id": "ot_target",
+                        "sources": [
+                            {"id": "main", "dataset_id": "d_target"},
+                            {"id": "other_src", "dataset_id": "d_other"},
+                        ],
+                        "fields": wrong_source_fields,
+                    }
+                ],
+            }
+        },
+        review={"pre_publish_issues": {"issues": []}},
+        status="finished",
+    )
+    assert res_wrong_src["passed"] is False
+    assert res_wrong_src["unbound_columns"] == ["change_cost"]
+
+    # 3. Legacy: type verification issue at index 5 (6th item, beyond first 5 samples) MUST still fail.
+    all_issues = [f"无关提示 #{i}" for i in range(5)] + [
+        "发布度量：数据集 dim_release_metric_v3 的列 change_cost（decimalv3(18, 4)）类型暂不支持自动验证"
+    ]
+    res_6th = evaluate_doris_v2_v3_types(
+        mode="simplified",
+        target_table=DORIS_V2_V3_TABLE,
+        synced_table=synced_v3,
+        batch=None,
+        session={
+            "draft": {
+                "properties": good_props,
+                "datasets": [{"id": "d_target", "table_name": DORIS_V2_V3_TABLE}],
+                "mappings": [
+                    {
+                        "id": "m1",
+                        "type_id": "ot_target",
+                        "sources": [{"id": "main", "dataset_id": "d_target"}],
+                        "fields": v3_fields,
+                    }
+                ],
+            }
+        },
+        review={
+            "_pre_acceptance_issues": all_issues,
+            "pre_acceptance_issue_samples": all_issues[:5],
+        },
+        status="finished",
+    )
+    assert res_6th["passed"] is False
+    assert res_6th["type_verification_issues_count"] == 1
+
+
+def test_fix2_partial_items_transport_errors_missing_timestamps_and_error_redaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    cfg = RegressionConfig(
+        mode="simplified",
+        cases=("pure_qa",),
+        output_dir=tmp_path / "out",
+        private_dir=tmp_path / "raw",
+    )
+    cfg.resolve_paths_and_env()
+    runner = RegressionRunner(cfg)
+
+    # #2: Transport error, TimeoutError, and bad JSON on /unpublished-changes -> unavailable, not case error.
+    for exc in (
+        urllib.error.URLError("connection refused"),
+        TimeoutError("read timed out"),
+        json.JSONDecodeError("bad json", "{", 1),
+    ):
+        class BrokenApi:
+            def __init__(self, e):
+                self._e = e
+
+            def request(self, _path, **_kwargs):
+                raise self._e
+
+        assert runner._fetch_unpublished_changes(BrokenApi(exc), "/api/v1/workspaces/w1/sessions/s1") == (
+            None,
+            False,
+            [],
+        )
+
+    # #4: Events without timestamps must mark single-write duration unavailable (never fall back to 0.0 s polling).
+    conv_no_ts = {
+        "messages": [
+            {
+                "type": "assistant",
+                "task_id": "t1",
+                "records": [
+                    {"event_type": "tool.started", "data": {"tool_call_id": "w1", "tool_name": "mcp__modeling__apply_changes", "input": {}}},
+                    {"event_type": "tool.completed", "data": {"tool_call_id": "w1", "tool_name": "mcp__modeling__apply_changes"}},
+                ],
+                "blocks": [],
+            }
+        ]
+    }
+    ev_no_ts = extract_event_write_durations(conv_no_ts, task_id="t1")
+    max_w, src = select_max_write_duration(
+        "simplified",
+        event_timing=ev_no_ts,
+        api_log_timing={"max_write_call_seconds": None},
+        live_max_seconds=0.0,
+        write_tool_calls=1,
+    )
+    assert max_w is None
+    assert src == "unavailable"
+    md = render_markdown_report({
+        "meta": {"label": "no-ts", "mode": "simplified", "cases_requested": ["edit_single_description"]},
+        "cases": {
+            "edit_single_description": {
+                "status": "finished",
+                "wall_seconds": 3.0,
+                "max_write_call_seconds": None,
+                "write_timing_detail": {"selected_source": "unavailable"},
+                "conversation": {"turns": 1, "tool_calls": 1, "write_tool_calls": 1, "temp_scripts_written": 0},
+                "ontology": {"changes_count": 1, "changes_available": True},
+                "checks": {"passed": True},
+                "notes": [],
+            }
+        },
+    })
+    assert "| 不可用 |" in md
+    assert "| 0.000 |" not in md
+
+    # #8: Public report JSON keeps ONLY exception type + whitelisted short code; full text goes to private_dir only.
+    class FakeRuntime:
+        def __init__(self, *_args, **_kwargs):
+            self.commit = "deadbeef"
+            self.ro_user = None
+            self.ro_password = None
+            self.ro_grants = None
+
+        def start(self):
+            return "http://127.0.0.1:18098", {"doris": {"backend_alive": True}}
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr("regression.runner.IsolatedRuntime", FakeRuntime)
+    monkeypatch.setattr(runner, "preflight", lambda _api: {"ok": True})
+    monkeypatch.setattr(
+        runner,
+        "run_case_pure_qa",
+        lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("sync failed on real_intranet_table_xyz")),
+    )
+    report = runner.run_all()
+    pub_case = json.loads((cfg.output_dir / "report.json").read_text(encoding="utf-8"))["cases"]["pure_qa"]
+    assert pub_case["error_type"] == "RuntimeError"
+    assert pub_case["error_code"] == "RUNTIME_ERROR"
+    assert "error" not in pub_case
+    pub_all = (cfg.output_dir / "report.json").read_text(encoding="utf-8") + (cfg.output_dir / "report.md").read_text(encoding="utf-8")
+    assert "real_intranet_table_xyz" not in pub_all
+    priv_err = json.loads((cfg.private_dir / "pure_qa-error.json").read_text(encoding="utf-8"))
+    assert "real_intranet_table_xyz" in priv_err["error"]
+    assert report["summary"]["ok"] is False

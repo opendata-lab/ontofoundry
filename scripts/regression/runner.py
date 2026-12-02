@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from .config import RegressionConfig
+from .config import DEFAULT_ARCH164_CHECKLIST_PATH, RegressionConfig
 from .doris_fixtures import (
     BEYOND_TRUNCATION_TABLE,
     DELIVERY_TICKET_TABLE,
@@ -48,6 +48,7 @@ from .metrics import (
     evaluate_olap_no_pk,
     extract_event_write_durations,
     extract_ontology_metrics,
+    load_fixed_checklist,
     merge_conversation_metrics,
     parse_api_log_write_durations,
     parse_conversation_metrics,
@@ -109,6 +110,29 @@ class ApiHttpError(RuntimeError):
         self.status_code = status_code
         self.path = path
         self.detail = detail
+
+
+def _classify_error_code(exc: Exception) -> str:
+    """Map an exception to a strictly whitelisted short code safe for public reports."""
+    if isinstance(exc, ApiHttpError):
+        return f"HTTP_{exc.status_code}"
+    if isinstance(exc, TimeoutError):
+        return "TIMEOUT"
+    if isinstance(exc, urllib.error.URLError):
+        return "CONNECTION_ERROR"
+    if isinstance(exc, json.JSONDecodeError):
+        return "JSON_DECODE_ERROR"
+    if isinstance(exc, FileNotFoundError):
+        return "FILE_NOT_FOUND"
+    if isinstance(exc, ValueError):
+        return "VALUE_ERROR"
+    if isinstance(exc, KeyError):
+        return "KEY_ERROR"
+    if isinstance(exc, RuntimeError):
+        return "RUNTIME_ERROR"
+    if isinstance(exc, OSError):
+        return "OS_ERROR"
+    return "UNHANDLED_EXCEPTION"
 
 
 def detect_api_mode(api: ApiClient) -> str:
@@ -529,7 +553,15 @@ class RegressionRunner:
             qs = urllib.parse.urlencode(params)
             try:
                 page = api.request(f"{session_path}/unpublished-changes?{qs}")
-            except ApiHttpError:
+            except (
+                ApiHttpError,
+                urllib.error.URLError,
+                TimeoutError,
+                OSError,
+                json.JSONDecodeError,
+                UnicodeDecodeError,
+                ValueError,
+            ):
                 return None, False, []
             if isinstance(page, dict):
                 pages.append(page)
@@ -1180,6 +1212,7 @@ class RegressionRunner:
             event_timing=event_timing,
             api_log_timing=api_log_metrics,
             live_max_seconds=live_max_write,
+            write_tool_calls=int(conv_metrics.get("write_tool_calls") or 0),
         )
 
         # Fetch batch / draft / changes depending on mode
@@ -1312,7 +1345,11 @@ class RegressionRunner:
                 rev = (res.get("session") or {}).get("revision", rev + 1)
             self._save_raw(f"{case_name}-accept-done.json", {"ok": True})
         except ApiHttpError as exc:
-            out["decision_error"] = f"HTTP {exc.status_code}: {exc.detail[:300]}"
+            self._save_raw(
+                f"{case_name}-decision-error.json",
+                {"status_code": exc.status_code, "path": exc.path, "detail": exc.detail},
+            )
+            out["decision_error"] = f"HTTP_{exc.status_code}"
             return out
 
         accepted = 0
@@ -1344,7 +1381,11 @@ class RegressionRunner:
                 out["publish_definition_issues"] = len(def_issues)
                 out["publish_definition_issue_messages"] = [str(x) for x in def_issues[:10]]
         except ApiHttpError as exc:
-            out["publish_preview_error"] = f"HTTP {exc.status_code}: {exc.detail[:300]}"
+            self._save_raw(
+                f"{case_name}-publish-preview-error.json",
+                {"status_code": exc.status_code, "path": exc.path, "detail": exc.detail},
+            )
+            out["publish_preview_error"] = f"HTTP_{exc.status_code}"
         return out
 
     def _run_simplified_preview(
@@ -1381,7 +1422,11 @@ class RegressionRunner:
                 out["publish_definition_issues"] = len(def_issues)
                 out["publish_definition_issue_messages"] = [str(x) for x in def_issues[:10]]
         except ApiHttpError as exc:
-            out["publish_preview_error"] = f"HTTP {exc.status_code}: {exc.detail[:300]}"
+            self._save_raw(
+                f"{case_name}-publish-preview-error.json",
+                {"status_code": exc.status_code, "path": exc.path, "detail": exc.detail},
+            )
+            out["publish_preview_error"] = f"HTTP_{exc.status_code}"
         return out
 
     @staticmethod
@@ -1398,25 +1443,22 @@ class RegressionRunner:
         cleaned["notes"] = notes
         return cleaned
 
-    def _load_expected_checklist(self) -> dict[str, Any] | None:
-        if self.cfg.expected_checklist_path is None:
-            return None
-        return json.loads(self.cfg.expected_checklist_path.read_text(encoding="utf-8"))
+    def _load_expected_checklist(self) -> dict[str, Any]:
+        return load_fixed_checklist(self.cfg.expected_checklist_path or DEFAULT_ARCH164_CHECKLIST_PATH)
 
     def _run_simplified_explicit_import(
         self,
         api: ApiClient,
         ws_id: str,
         material_path: Path,
-    ) -> tuple[dict[str, Any] | None, str | None, bool]:
-        """Try explicit Ossie import preview + confirm in simplified mode.
+    ) -> tuple[dict[str, Any] | None, str | None, bool, str | None]:
+        """Run explicit Ossie import preview + confirm in simplified mode.
 
-        Returns `(session, material_id, import_performed)`. Falls back cleanly to
-        `(None, None, False)` when the file is not an Ossie document or the endpoint
-        is unavailable.
+        Returns `(session, material_id, import_performed, error_code)`. Never falls back
+        to a passable non-import path on failure.
         """
         if not material_path.name.endswith(".ossie.json"):
-            return None, None, False
+            return None, None, False, "UNSUPPORTED_MATERIAL_FORMAT"
         mat_name = urllib.parse.quote(material_path.name)
         try:
             preview = api.request(
@@ -1438,10 +1480,20 @@ class RegressionRunner:
             self._save_raw("arch164-import-confirmed.json", confirmed)
             session_id = confirmed["session_id"]
             session = api.request(f"/api/v1/workspaces/{ws_id}/sessions/{session_id}")
-            return session, preview.get("material_id"), True
-        except ApiHttpError as exc:
-            self.log("arch164", f"Explicit Ossie import unavailable/failed (HTTP {exc.status_code}); falling back to upload")
-            return None, None, False
+            return session, preview.get("material_id"), True, None
+        except Exception as exc:  # noqa: BLE001 - capture exact error privately and fail the case cleanly
+            err_code = _classify_error_code(exc)
+            self._save_raw(
+                "arch164-import-error.json",
+                {
+                    "error_type": type(exc).__name__,
+                    "error_code": err_code,
+                    "error": str(exc),
+                    "traceback": traceback.format_exc(),
+                },
+            )
+            self.log("arch164", f"Explicit Ossie import failed ({err_code}); marking case failed")
+            return None, None, False, err_code
 
     def run_case_arch164(self, api: ApiClient, runtime: IsolatedRuntime, *, mode: str) -> dict[str, Any]:
         if not self.cfg.doris_schemas or self.cfg.material_path is None:
@@ -1471,29 +1523,30 @@ class RegressionRunner:
         mat_id: str | None = None
 
         if mode == "simplified":
-            imported_session, imported_mat_id, explicit_import_performed = self._run_simplified_explicit_import(
-                api, ws_id, self.cfg.material_path
+            imported_session, imported_mat_id, explicit_import_performed, import_err = (
+                self._run_simplified_explicit_import(api, ws_id, self.cfg.material_path)
             )
-            if imported_session is not None:
-                session = imported_session
-                mat_id = imported_mat_id
-            else:
-                mat_name = urllib.parse.quote(self.cfg.material_path.name)
-                mat = api.request(
-                    f"/api/v1/workspaces/{ws_id}/materials?name={mat_name}",
-                    raw=self.cfg.material_path.read_bytes(),
-                    method="POST",
-                )
-                mat_id = mat["id"]
-                session = self._create_session(
-                    api,
-                    ws_id,
-                    mode=mode,
-                    title="固定回归-164表模拟",
-                    conn_id=conn_id,
-                    linked_tables=linked,
-                    material_ids=[mat_id],
-                )
+            if not explicit_import_performed or imported_session is None:
+                setup_sec = round(time.monotonic() - t0, 3)
+                return {
+                    "workspace_id": ws_id,
+                    "wall_seconds": setup_sec,
+                    "status": "failed",
+                    "timed_out": False,
+                    "error_type": "ExplicitImportError",
+                    "error_code": import_err or "EXPLICIT_IMPORT_FAILED",
+                    "checks": {
+                        "synced_tables": len(reg),
+                        "keys_populated": keys_populated,
+                        "setup_seconds": setup_sec,
+                        "explicit_import_performed": False,
+                        "explicit_import_error_code": import_err or "EXPLICIT_IMPORT_FAILED",
+                        "passed": False,
+                    },
+                    "notes": [f"explicit_import_failed={import_err or 'EXPLICIT_IMPORT_FAILED'}"],
+                }
+            session = imported_session
+            mat_id = imported_mat_id
             sp = f"/api/v1/workspaces/{ws_id}/sessions/{session['id']}"
             pre_draft = session.get("draft")
             pre_changes_count, _, _ = self._fetch_unpublished_changes(api, sp, raw_prefix="arch164-pre")
@@ -1522,11 +1575,7 @@ class RegressionRunner:
         )
 
         prompt = "根据材料和关联的数据表建立本工作空间的完整本体定义（含对象、属性、关系、数据集、映射、指标与规则）。"
-        attachments = (
-            [{"material_id": mat_id, "name": self.cfg.material_path.name}]
-            if mode == "simplified" and mat_id and not explicit_import_performed
-            else None
-        )
+        attachments = None
         res = self._run_conversation(
             api,
             runtime,
@@ -1575,7 +1624,7 @@ class RegressionRunner:
                 f"preview_ok={review.get('publish_preview_ok')}"
             )
             if review.get("decision_error"):
-                notes.append(f"decision_error={review['decision_error'][:100]}")
+                notes.append(f"decision_error={review['decision_error']}")
         checks = {
             "synced_tables": len(reg),
             "keys_populated": keys_populated,
@@ -1587,7 +1636,11 @@ class RegressionRunner:
             "snapshot_columns": split["final_ontology"]["snapshot_columns"],
             "physical_joins": split["final_ontology"]["physical_joins"],
             "review": review,
-            "passed": res["status"] == "finished" and bool(split["agent_delta"]["submitted"]),
+            "passed": (
+                res["status"] == "finished"
+                and bool(split["agent_delta"]["submitted"])
+                and (mode == "legacy" or explicit_import_performed)
+            ),
         }
         return self._finalize_case(res, notes=notes, checks=checks)
 
@@ -1948,11 +2001,13 @@ class RegressionRunner:
                 try:
                     report["cases"][case_name] = dispatch[case_name](api, runtime, mode=detected)
                 except Exception as exc:  # noqa: BLE001 - isolate per-case failures so remaining cases still run
-                    self.log(case_name, f"ERROR ({type(exc).__name__}): {exc}")
+                    error_code = _classify_error_code(exc)
+                    self.log(case_name, f"ERROR ({type(exc).__name__}/{error_code}): {exc}")
                     self._save_raw(
                         f"{case_name}-error.json",
                         {
                             "error_type": type(exc).__name__,
+                            "error_code": error_code,
                             "error": str(exc),
                             "traceback": traceback.format_exc(),
                         },
@@ -1960,18 +2015,20 @@ class RegressionRunner:
                     report["cases"][case_name] = {
                         "status": "error",
                         "error_type": type(exc).__name__,
-                        "error": str(exc),
+                        "error_code": error_code,
                         "checks": {"passed": False},
-                        "notes": [f"error={type(exc).__name__}"],
+                        "notes": [f"error={error_code}"],
                     }
                 # Persist sanitized incremental report after each case so partial runs are never lost.
                 report["summary"] = summarize_report(report)
                 self._write_report(report, sensitive_tokens=self._sensitive_tokens(runtime))
         finally:
-            report["meta"]["ended_at"] = now_iso()
-            report["summary"] = summarize_report(report)
-            self._write_report(report, sensitive_tokens=self._sensitive_tokens(runtime))
-            runtime.stop()
+            try:
+                report["meta"]["ended_at"] = now_iso()
+                report["summary"] = summarize_report(report)
+                self._write_report(report, sensitive_tokens=self._sensitive_tokens(runtime))
+            finally:
+                runtime.stop()
         return report
 
     def _write_report(

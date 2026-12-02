@@ -1,0 +1,17 @@
+{
+  "description": "Default fixed fictional checklist for arch164 regression scoring (used identically by legacy and simplified modes unless overridden by --expected-checklist / REGRESSION_EXPECTED_CHECKLIST_PATH).",
+  "snapshot_tables": [
+    "dws_reg_delivery_metric_df",
+    "dws_reg_release_summary_df",
+    "dws_reg_service_slo_df",
+    "dws_reg_capacity_audit_df",
+    "dws_reg_incident_daily_df"
+  ],
+  "physical_join_links": [
+    "ticket_belongs_to_service",
+    "release_deploys_service",
+    "service_runs_on_cluster",
+    "incident_impacts_service",
+    "metric_tracks_release"
+  ]
+}
