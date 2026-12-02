@@ -417,8 +417,17 @@ export type ElementChange = {
   after: CoreElement | null;
 };
 
-/** model: builds and refines the ontology; chat: asks questions about it. */
+/** @deprecated Unified single conversation mode (MM-11); retained for legacy payload compatibility until phase 3 cleanup. */
 export type SessionMode = "model" | "chat";
+
+export type DraftIssueCategory = "structure" | "completeness" | "dataset" | "instance";
+export type DraftIssue = {
+  target_kind?: TargetKind | string | null;
+  target_id?: UUID | null;
+  code: string;
+  message: string;
+  category: DraftIssueCategory;
+};
 
 export type ModelingSession = {
   /** Set once the session is explicitly abandoned (IS-10); it then accepts no writes, runs or publishing. */
@@ -443,8 +452,8 @@ export type ModelingSession = {
   linked_tables?: LinkedTable[];
   /** The user the DataAgent conversation belongs to; only they send in it. */
   created_by: UUID;
-  /** Fixed once the conversation starts (dataagent_topic_id set). */
-  mode: SessionMode;
+  /** @deprecated Legacy session mode column; removed in phase 3 cleanup. */
+  mode?: SessionMode;
   task_status: string;
   task_detail: string;
   dataagent_topic_id: string | null;
@@ -458,6 +467,8 @@ export type ModelingSession = {
   result_claimed_at?: ISOTime | null;
   updated_at: ISOTime;
   validation?: ValidationReport;
+  /** Non-blocking completeness issues returned by human element saves (MM-02). */
+  write_issues?: DraftIssue[];
 };
 
 export type ModelingSessionSummary = Pick<
@@ -673,11 +684,65 @@ export type ChangeEvent = {
   before: Json | null;
   after: Json | null;
   cause_id?: UUID | null;
+  atomic_group_id?: UUID | null;
+  undone_at?: ISOTime | null;
 };
 
 export type ChangeEventPage = {
   items: ChangeEvent[];
   next_cursor: string | null;
+};
+
+export type UnpublishedChangeAction = "added" | "updated" | "removed";
+
+export type UnpublishedChange = {
+  target_kind: TargetKind;
+  target_id: UUID;
+  action: UnpublishedChangeAction;
+  display_name: string;
+  owner_label?: string | null;
+  before: CoreElement | null;
+  after: CoreElement | null;
+  field_changes: FieldChange[];
+  undo_event_id: UUID | null;
+  undoable_event_ids: UUID[];
+  atomic_group_id: UUID | null;
+  dependent_event_ids: UUID[];
+  actor_id: UUID | null;
+  actor_display_name: string | null;
+  actor_kind: ChangeActorKind | null;
+  at: ISOTime | null;
+};
+
+export type UnpublishedChangesPage = {
+  items: UnpublishedChange[];
+  next_cursor: string | null;
+  total: number;
+};
+
+export type UndoTarget = {
+  target_kind: TargetKind;
+  target_id: UUID;
+};
+
+export type UndoChangeResult = {
+  session: ModelingSession;
+  undone_event_ids: UUID[];
+  undone_targets: UndoTarget[];
+};
+
+export type UndoBlocker = {
+  target_kind: string;
+  target_id: UUID;
+  display_name: string;
+  event_id: UUID | null;
+  reason: string;
+};
+
+export type PublishIssues = {
+  publishable: boolean;
+  issues: DraftIssue[];
+  warnings: ValidationIssue[];
 };
 
 // --- data catalog, datasets, mapping preview ------------------------------

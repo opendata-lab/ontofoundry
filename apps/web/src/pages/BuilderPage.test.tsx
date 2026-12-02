@@ -11,6 +11,7 @@ import { BuilderPage } from "./BuilderPage";
 const context = vi.hoisted(() => ({
   workspace: {} as Workspace,
   reload: vi.fn(),
+  reloadUnpublished: vi.fn(),
   setError: vi.fn(),
   model: {} as Record<string, unknown>,
 }));
@@ -21,6 +22,27 @@ vi.mock("../hooks/useWorkspaceContext", () => ({
 vi.mock("../hooks/usePageTab", () => ({ usePageTab: vi.fn() }));
 vi.mock("../hooks/useModeling", () => ({
   useModeling: () => context.model,
+}));
+vi.mock("../hooks/useUnpublishedChanges", () => ({
+  useUnpublishedChanges: () => ({
+    items: [],
+    total: 0,
+    nextCursor: null,
+    actorFilter: "all",
+    setActorFilter: vi.fn(),
+    error: "",
+    itemErrors: {},
+    publishIssues: { publishable: true, issues: [], warnings: [] },
+    issuesError: "",
+    undoingEventId: null,
+    busy: false,
+    loading: false,
+    loadingMore: false,
+    issuesLoading: false,
+    reload: context.reloadUnpublished,
+    loadMore: vi.fn(),
+    undo: vi.fn(),
+  }),
 }));
 vi.mock("../components/ModelResults", () => ({
   ModelResults: () => null,
@@ -34,12 +56,9 @@ vi.mock("../api/client", () => ({
       connections_configured: false,
       skills: [],
     }),
-    updateSettings: vi.fn(),
-  },
-  proposalsApi: {
-    batches: vi.fn().mockResolvedValue({ items: [], next_cursor: null }),
-    batch: vi.fn().mockResolvedValue(null),
-    decide: vi.fn(),
+    upload: vi.fn(),
+    abandon: vi.fn(),
+    get: vi.fn(),
   },
   ApiError: class extends Error {},
 }));
@@ -73,7 +92,7 @@ afterEach(cleanup);
 // The page is ready once it has read the workspace's capabilities.
 const ready = () => waitFor(() => expect(modelingApi.capabilities).toHaveBeenCalled());
 
-it("reloads the session after an agent error advances the backend revision", async () => {
+it("reloads the session after an agent error and configures attachments on the conversation element", async () => {
   const { container } = renderWithProviders(
     <MemoryRouter>
       <BuilderPage />
@@ -87,6 +106,7 @@ it("reloads the session after an agent error advances the backend revision", asy
   );
   expect(conversationElement.endpointResolver).toBeTypeOf("function");
   expect(conversationElement.transportFactory).toBeTypeOf("function");
+  expect(conversationElement.showAttachments).toBe(true);
   expect(conversation?.hasAttribute("transportFactory")).toBe(false);
   expect(conversation?.hasAttribute("endpointResolver")).toBe(false);
 
@@ -109,7 +129,7 @@ it("reloads the session after an agent error advances the backend revision", asy
   expect(screen.getByRole("heading", { name: "本体构建" })).toBeInTheDocument();
 });
 
-it("sends messages as typed, tagged with the session's mode", async () => {
+it("sends messages without legacy chat/model mode metadata and reloads unpublished changes on completion", async () => {
   const fetchMock = vi.fn().mockResolvedValue(
     new Response(JSON.stringify({ task_id: "t-1", status: "running" }), {
       status: 200,
@@ -122,30 +142,34 @@ it("sends messages as typed, tagged with the session's mode", async () => {
     await ready();
     const conversation = container.querySelector("dataagent-conversation") as AgentConversationElement;
     const transport = conversation.transportFactory!("/api/v1/workspaces/w1/sessions/s1/agent-conversation");
+    expect(transport.uploadFiles).toBeTypeOf("function");
+    expect(transport.readFile).toBeTypeOf("function");
 
     await act(async () => { await transport.sendMessage({ content: "只建采购订单" }); });
     const body = JSON.parse(fetchMock.mock.calls.at(-1)![1].body as string);
     expect(body.content).toBe("只建采购订单");
-    expect(body.metadata).toEqual({ mode: "model" });
+    expect(body.metadata).toBeUndefined();
+
+    await act(async () => {
+      conversation.dispatchEvent(
+        new CustomEvent("dataagent-complete", {
+          detail: { taskId: "t-1", status: "finished" },
+        }),
+      );
+    });
+    expect(context.reload).toHaveBeenCalled();
+    expect(context.reloadUnpublished).toHaveBeenCalled();
   } finally {
     vi.unstubAllGlobals();
   }
 });
 
-it("lets the agent run while proposals are pending (it revises them)", async () => {
-  const { container, unmount } = renderWithProviders(<MemoryRouter><BuilderPage /></MemoryRouter>);
+it("removes the legacy chat/model mode selector from the builder toolbar", async () => {
+  renderWithProviders(<MemoryRouter><BuilderPage /></MemoryRouter>);
   await ready();
-  const el = container.querySelector("dataagent-conversation") as AgentConversationElement;
-  await waitFor(() => expect(el.beforeSend!({ content: "建模", settings: {}, attachments: [] })).toBe(true));
-  expect(screen.queryByRole("status")).toBeNull();
-  unmount();
-
-  context.model.session = { ...session(), pending_proposal_count: 1 };
-  const pending = renderWithProviders(<MemoryRouter><BuilderPage /></MemoryRouter>);
-  await ready();
-  const open = pending.container.querySelector("dataagent-conversation") as AgentConversationElement;
-  await waitFor(() => expect(open.beforeSend!({ content: "请修订待审提案", settings: {}, attachments: [] })).toBe(true));
-  expect(screen.queryByText("请先处理完待审提案，或在提案上修订")).toBeNull();
+  expect(screen.queryByRole("button", { name: "选择会话模式" })).toBeNull();
+  expect(screen.queryByText(/日常模式/)).toBeNull();
+  expect(screen.queryByText(/模式已固定/)).toBeNull();
 });
 
 it("points an unconfigured DataAgent at the deployment admin, not workspace settings", async () => {
@@ -164,47 +188,22 @@ it("points an unconfigured DataAgent at the deployment admin, not workspace sett
   expect(el.beforeSend!({ content: "建模", settings: {}, attachments: [] })).toBe(false);
 });
 
-it("offers two permission modes (plan / acceptEdits) defaulting to plan for modeling and leaves them out of daily mode", async () => {
-  context.model.session = { ...session(), mode: "model" };
-  const { container, unmount } = renderWithProviders(<MemoryRouter><BuilderPage /></MemoryRouter>);
+it("offers two permission modes (plan / acceptEdits) defaulting to plan with uploadBeforeConversation enabled", async () => {
+  const { container } = renderWithProviders(<MemoryRouter><BuilderPage /></MemoryRouter>);
   await ready();
   const el = container.querySelector("dataagent-conversation") as AgentConversationElement;
-  expect(el.composerConfig).toEqual({ permissionModes: expect.any(Array), permissionMode: "plan" });
+  expect(el.composerConfig).toEqual({
+    permissionModes: expect.any(Array),
+    permissionMode: "plan",
+    uploadBeforeConversation: true,
+  });
   expect(el.composerConfig?.permissionModes?.map((m) => [m.value, m.label])).toEqual([
     ["plan", "计划"],
     ["acceptEdits", "自动写入"],
   ]);
-  unmount();
-
-  context.model.session = { ...session(), mode: "model", dataagent_topic_id: "topic-1" };
-  const executed = renderWithProviders(<MemoryRouter><BuilderPage /></MemoryRouter>);
-  await ready();
-  const executedEl = executed.container.querySelector("dataagent-conversation") as AgentConversationElement;
-  expect(executedEl.composerConfig).toEqual({ permissionModes: expect.any(Array), permissionMode: "plan" });
-  executed.unmount();
-
-  context.model.session = { ...session(), mode: "chat" };
-  const daily = renderWithProviders(<MemoryRouter><BuilderPage /></MemoryRouter>);
-  await ready();
-  const chat = daily.container.querySelector("dataagent-conversation") as AgentConversationElement;
-  expect(chat.composerConfig).toEqual({});
 });
 
-it("keeps the user's pick when the first send creates the session and its topic", async () => {
-  context.model.session = { ...session(), mode: "model" };
-  const { container, rerender } = renderWithProviders(<MemoryRouter><BuilderPage /></MemoryRouter>);
-  await ready();
-  const el = container.querySelector("dataagent-conversation") as AgentConversationElement;
-  const before = el.composerConfig;
-
-  context.model.session = { ...session(), mode: "model", dataagent_topic_id: "topic-1" };
-  rerender(<MemoryRouter><BuilderPage /></MemoryRouter>);
-  await ready();
-  expect(el.composerConfig).toBe(before);
-  expect(el.composerConfig).toEqual({ permissionModes: expect.any(Array), permissionMode: "plan" });
-});
-
-it("keeps the picker when a new session is created by its first send", async () => {
+it("keeps the picker when a new session is created by its first send or upload", async () => {
   context.model.session = null;
   context.model.sessionId = null;
   context.model.createdSessionId = null;
@@ -212,9 +211,13 @@ it("keeps the picker when a new session is created by its first send", async () 
   await ready();
   const el = container.querySelector("dataagent-conversation") as AgentConversationElement;
   const before = el.composerConfig;
-  expect(before).toEqual({ permissionModes: expect.any(Array), permissionMode: "plan" });
+  expect(before).toEqual({
+    permissionModes: expect.any(Array),
+    permissionMode: "plan",
+    uploadBeforeConversation: true,
+  });
 
-  context.model.session = { ...session(), mode: "model" };
+  context.model.session = session();
   context.model.sessionId = "s1";
   context.model.createdSessionId = "s1";
   rerender(<MemoryRouter><BuilderPage /></MemoryRouter>);
@@ -231,33 +234,38 @@ it("resets the picker to plan when opening an unexecuted historical session from
   const el = container.querySelector("dataagent-conversation") as AgentConversationElement;
   const before = el.composerConfig;
 
-  // Historical session with no DataAgent topic yet must not inherit the blank view's pick.
-  context.model.session = { ...session(), id: "s-hist", mode: "model", dataagent_topic_id: null };
+  context.model.session = { ...session(), id: "s-hist", dataagent_topic_id: null };
   context.model.sessionId = "s-hist";
   context.model.createdSessionId = null;
   rerender(<MemoryRouter><BuilderPage /></MemoryRouter>);
   await ready();
   expect(el.composerConfig).not.toBe(before);
-  expect(el.composerConfig).toEqual({ permissionModes: expect.any(Array), permissionMode: "plan" });
+  expect(el.composerConfig).toEqual({
+    permissionModes: expect.any(Array),
+    permissionMode: "plan",
+    uploadBeforeConversation: true,
+  });
 });
 
 it("resets the picker to plan when another session is opened", async () => {
-  context.model.session = { ...session(), mode: "model" };
   const { container, rerender } = renderWithProviders(<MemoryRouter><BuilderPage /></MemoryRouter>);
   await ready();
   const el = container.querySelector("dataagent-conversation") as AgentConversationElement;
   const before = el.composerConfig;
 
-  context.model.session = { ...session(), id: "s2", mode: "model", dataagent_topic_id: "topic-2" };
+  context.model.session = { ...session(), id: "s2", dataagent_topic_id: "topic-2" };
   context.model.sessionId = "s2";
   rerender(<MemoryRouter><BuilderPage /></MemoryRouter>);
   await ready();
   expect(el.composerConfig).not.toBe(before);
-  expect(el.composerConfig).toEqual({ permissionModes: expect.any(Array), permissionMode: "plan" });
+  expect(el.composerConfig).toEqual({
+    permissionModes: expect.any(Array),
+    permissionMode: "plan",
+    uploadBeforeConversation: true,
+  });
 });
 
 it("leaves dataagent-plan-open unclaimed so plans expand inside the conversation card", async () => {
-  context.model.session = { ...session(), mode: "model" };
   const { container } = renderWithProviders(<MemoryRouter><BuilderPage /></MemoryRouter>);
   await ready();
   const el = container.querySelector("dataagent-conversation") as AgentConversationElement;
@@ -296,40 +304,6 @@ it("uses the SDK composer alone, without a configuration sidebar, scenario box o
   expect(container.querySelector("dataagent-conversation")!.className).not.toContain("send-button");
 });
 
-it("adds no platform message or retry button for a failed run", async () => {
-  context.model.session = { ...session(), task_status: "failed", task_detail: "提案结果被拒收：目标连接列不是唯一属性" };
-  const { container } = renderWithProviders(<MemoryRouter><BuilderPage /></MemoryRouter>);
-  await ready();
-  expect(container.querySelector('[slot="composer-overlay"]')).toBeNull();
-  expect(screen.queryByText("平台消息")).toBeNull();
-  expect(screen.queryByRole("button", { name: "重试" })).toBeNull();
-});
-
-it("switches an unstarted session's mode", async () => {
-  const chat = { ...session(), mode: "chat" as const };
-  vi.mocked(modelingApi.updateSettings).mockResolvedValue(chat);
-  renderWithProviders(
-    <MemoryRouter>
-      <BuilderPage />
-    </MemoryRouter>,
-  );
-  fireEvent.click(screen.getByRole("button", { name: "选择会话模式" }));
-  fireEvent.click(await screen.findByText("日常模式"));
-  await waitFor(() => expect(modelingApi.updateSettings).toHaveBeenCalledWith(expect.objectContaining({ id: "s1" }), { mode: "chat" }));
-  expect(context.model.setSession).toHaveBeenCalledWith(chat);
-});
-
-it("fixes the mode once the conversation has started", () => {
-  context.model.session = { ...session(), mode: "chat", dataagent_topic_id: "topic-1" };
-  renderWithProviders(
-    <MemoryRouter>
-      <BuilderPage />
-    </MemoryRouter>,
-  );
-  expect(screen.getByText("日常模式 · 模式已固定")).toBeInTheDocument();
-  expect(screen.queryByRole("button", { name: "选择会话模式" })).toBeNull();
-});
-
 it.each([
   ["viewer member", { role: "viewer" as const, is_public: false, visibility: "member" as const }],
   ["public non-member", { role: null, is_public: true, visibility: "public" as const }],
@@ -345,7 +319,6 @@ it.each([
   await ready();
 
   expect(screen.queryByRole("button", { name: "新建会话" })).toBeNull();
-  expect(screen.queryByRole("button", { name: "选择会话模式" })).toBeNull();
   expect(screen.queryByRole("button", { name: "放弃会话" })).toBeNull();
 
   const conversation = container.querySelector("dataagent-conversation") as AgentConversationElement;
@@ -354,8 +327,7 @@ it.each([
   expect(conversation.beforeSend?.({ text: "hello" } as never)).toBe(false);
 });
 
-it("renders a splitter separator only in modeling mode and restores valid stored widths", async () => {
-  // The limits come from tokens.css, which jsdom does not load; set the same tokens here.
+it("always renders the two-column splitter and restores valid stored widths", async () => {
   const tokens = {
     "--builder-conversation-min-width": "360px",
     "--builder-results-min-width": "340px",
@@ -386,16 +358,6 @@ it("renders a splitter separator only in modeling mode and restores valid stored
   );
   await ready();
   expect(fallback.container.querySelectorAll<HTMLElement>(".builder-splitter > .ant-splitter-panel")[1].style.flexBasis).toBe("360px");
-
-  cleanup();
-  context.model.session = { ...session(), mode: "chat" };
-  renderWithProviders(
-    <MemoryRouter>
-      <BuilderPage />
-    </MemoryRouter>,
-  );
-  await ready();
-  expect(screen.queryByRole("separator")).toBeNull();
   measured.mockRestore();
   for (const name of Object.keys(tokens)) document.documentElement.style.removeProperty(name);
 });

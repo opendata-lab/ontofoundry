@@ -1,4 +1,11 @@
-import type { ProposalItem, ProposalStatus, TargetKind } from "../../api/types";
+import type {
+  ChangeActorKind,
+  DraftIssueCategory,
+  ProposalItem,
+  ProposalStatus,
+  TargetKind,
+  UnpublishedChangeAction,
+} from "../../api/types";
 
 export const KIND: Record<TargetKind, { label: string; color: string }> = {
   object_type: { label: "对象", color: "blue" },
@@ -12,6 +19,25 @@ export const KIND: Record<TargetKind, { label: string; color: string }> = {
   material_link: { label: "关系实例", color: "gold" },
   value_type: { label: "值类型", color: "lime" },
   action: { label: "动作", color: "default" },
+};
+
+export const UNPUBLISHED_ACTION: Record<UnpublishedChangeAction, string> = {
+  added: "新增",
+  updated: "修改",
+  removed: "删除",
+};
+
+export const ACTOR_KIND_LABEL: Record<ChangeActorKind, string> = {
+  human: "人工",
+  agent: "智能体",
+  import: "导入",
+};
+
+export const ISSUE_CATEGORY_LABEL: Record<DraftIssueCategory, string> = {
+  structure: "结构错误",
+  completeness: "待完善",
+  dataset: "数据来源",
+  instance: "实例校验",
 };
 
 export const OPERATION: Record<ProposalItem["operation"], string> = {

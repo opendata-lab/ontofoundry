@@ -304,4 +304,68 @@ describe("api client endpoint routes (step 1)", () => {
       expect.anything(),
     );
   });
+
+  it("routes unpublished changes, undo, publish issues, and session creation without mode", async () => {
+    const session = {
+      id: "session-1",
+      workspace_id: "ws-1",
+      revision: 4,
+      draft: {
+        schema_version: "core-1",
+        workspace_id: "ws-1",
+        object_types: [],
+        properties: [],
+        link_types: [],
+        rules: [],
+        metrics: [],
+        datasets: [],
+        mappings: [],
+        value_types: [],
+        actions: [],
+        material_objects: [],
+        material_links: [],
+      },
+    } as unknown as Parameters<typeof modelingApi.undoUnpublishedChange>[0];
+    const fetcher = vi.fn().mockImplementation(async (url: string) => {
+      if (url.endsWith("/instance-baseline")) {
+        return new Response(JSON.stringify({ change_sequence: 0, items: [] }));
+      }
+      if (url.includes("/unpublished-changes") && url.endsWith("/undo")) {
+        return new Response(JSON.stringify({ session, undone_event_ids: ["ev-1"], undone_targets: [] }));
+      }
+      if (url.includes("/unpublished-changes")) {
+        return new Response(JSON.stringify({ items: [], next_cursor: null, total: 0 }));
+      }
+      if (url.endsWith("/publish-issues")) {
+        return new Response(JSON.stringify({ publishable: true, issues: [], warnings: [] }));
+      }
+      return new Response(JSON.stringify(session));
+    });
+    vi.stubGlobal("fetch", fetcher);
+
+    await modelingApi.create("ws-1", "采购建模");
+    const createCall = fetcher.mock.calls.find(([u]) => u === "/api/v1/workspaces/ws-1/sessions");
+    expect(createCall).toBeDefined();
+    expect(JSON.parse(createCall![1].body as string)).toEqual({ title: "采购建模" });
+
+    await modelingApi.unpublishedChanges(session, { actor_kind: "agent", limit: 50, cursor: "c-1" });
+    expect(fetcher).toHaveBeenCalledWith(
+      "/api/v1/workspaces/ws-1/sessions/session-1/unpublished-changes?actor_kind=agent&limit=50&cursor=c-1",
+      expect.anything(),
+    );
+
+    await modelingApi.undoUnpublishedChange(session, "ev-1");
+    const undoCall = fetcher.mock.calls.find(
+      ([u]) => u === "/api/v1/workspaces/ws-1/sessions/session-1/unpublished-changes/ev-1/undo",
+    );
+    expect(undoCall).toBeDefined();
+    expect(undoCall![1]).toMatchObject({ method: "POST" });
+    expect(JSON.parse(undoCall![1].body as string)).toEqual({ expected_session_revision: 4 });
+
+    await modelingApi.publishIssues(session);
+    expect(fetcher).toHaveBeenCalledWith(
+      "/api/v1/workspaces/ws-1/sessions/session-1/publish-issues",
+      expect.anything(),
+    );
+  });
 });

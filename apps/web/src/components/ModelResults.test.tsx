@@ -2,6 +2,7 @@ import { cleanup, fireEvent, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ModelingSession } from "../api/types";
+import type { UnpublishedChangesState } from "../hooks/useUnpublishedChanges";
 import { example } from "../test/drafts";
 import { renderWithProviders } from "../test/renderWithProviders";
 import { ModelResults } from "./ModelResults";
@@ -9,7 +10,9 @@ import { ModelResults } from "./ModelResults";
 vi.mock("./OntologyGraph", () => ({
   OntologyGraph: ({ graph }: { graph: { nodes: unknown[] } }) => <div data-testid="semantic-graph">{graph.nodes.length}</div>,
 }));
-vi.mock("./proposals/ProposalPanel", () => ({ ProposalPanel: () => <div data-testid="proposal-panel" /> }));
+vi.mock("./proposals/UnpublishedChangesPanel", () => ({
+  UnpublishedChangesPanel: () => <div data-testid="unpublished-changes-panel" />,
+}));
 afterEach(cleanup);
 
 function session(extra: Partial<ModelingSession> = {}): ModelingSession {
@@ -29,10 +32,34 @@ function session(extra: Partial<ModelingSession> = {}): ModelingSession {
     ...extra,
   } as unknown as ModelingSession;
 }
-const show = (s: ModelingSession | null) =>
+
+function unpublishedState(extra: Partial<UnpublishedChangesState> = {}): UnpublishedChangesState {
+  return {
+    items: [],
+    total: 0,
+    nextCursor: null,
+    actorFilter: "all",
+    setActorFilter: vi.fn(),
+    error: "",
+    itemErrors: {},
+    publishIssues: { publishable: true, issues: [], warnings: [] },
+    issuesError: "",
+    undoingEventId: null,
+    busy: false,
+    loading: false,
+    loadingMore: false,
+    issuesLoading: false,
+    reload: vi.fn(),
+    loadMore: vi.fn(),
+    undo: vi.fn(),
+    ...extra,
+  };
+}
+
+const show = (s: ModelingSession | null, unpublished?: UnpublishedChangesState, entry = "/") =>
   renderWithProviders(
-    <MemoryRouter>
-      <ModelResults session={s} />
+    <MemoryRouter initialEntries={[entry]}>
+      <ModelResults session={s} unpublished={unpublished} />
     </MemoryRouter>,
   );
 
@@ -48,18 +75,52 @@ describe("modeling results", () => {
     expect(screen.getByRole("button", { name: "所在地区" })).toBeInTheDocument();
   });
 
-  it("marks changes against the base version, including deletions", () => {
+  it("marks changes against the base version, including deletions, and shows publish issue badges", () => {
     const s = session();
     const customer = s.draft.object_types[0];
     show(
       session({
         base_diff: [
-          { element_kind: "object_type", element_id: customer.id, label: (customer.display_name || customer.name), change: "updated", field_changes: [], before: null, after: null },
-          { element_kind: "object_type", element_id: "gone", label: "旧对象", change: "deleted", field_changes: [], before: { name: "old" } as never, after: null },
+          {
+            element_kind: "object_type",
+            element_id: customer.id,
+            label: customer.display_name || customer.name,
+            change: "updated",
+            field_changes: [],
+            before: null,
+            after: null,
+          },
+          {
+            element_kind: "object_type",
+            element_id: "gone",
+            label: "旧对象",
+            change: "deleted",
+            field_changes: [],
+            before: { name: "old" } as never,
+            after: null,
+          },
         ],
       }),
+      unpublishedState({
+        publishIssues: {
+          publishable: false,
+          issues: [
+            {
+              target_kind: "object_type",
+              target_id: customer.id,
+              code: "MISSING_LOGICAL_KEY",
+              message: "缺少逻辑键",
+              category: "completeness",
+            },
+          ],
+          warnings: [],
+        },
+      }),
+      "/?panel=draft",
     );
-    expect(within(screen.getByRole("button", { name: (customer.display_name || customer.name) }).closest("tr")!).getByText("已修改")).toBeInTheDocument();
+    const customerRow = screen.getByRole("button", { name: customer.display_name || customer.name }).closest("tr")!;
+    expect(within(customerRow).getByText("已修改")).toBeInTheDocument();
+    expect(within(customerRow).getByText("待完善")).toBeInTheDocument();
     expect(within(screen.getByText("旧对象").closest("tr")!).getByText("待删除")).toBeInTheDocument();
   });
 
@@ -78,20 +139,26 @@ describe("modeling results", () => {
     expect(screen.getAllByText(/^待发布 · /)).toHaveLength(1);
   });
 
-  it("badges the draft tab only when the draft itself changed", () => {
+  it("badges the draft tab only when the draft itself changed while viewing unpublished changes", () => {
+    const u = unpublishedState({ total: 2 });
     const view = (s: ModelingSession) => (
       <MemoryRouter>
-        <ModelResults session={s} proposals={{} as never} />
+        <ModelResults session={s} unpublished={u} />
       </MemoryRouter>
     );
-    const base = session({ pending_proposal_count: 3, draft_sha256: "a".repeat(64) });
+    const base = session({ unpublished_change_count: 2, draft_sha256: "a".repeat(64) });
     const { rerender } = renderWithProviders(view(base));
-    // A run starting or storing its batch bumps the revision, not the draft.
+    // A revision bump without draft content changes should not badge the draft tab.
     rerender(view({ ...base, revision: 1 }));
     expect(screen.queryByText("+1")).not.toBeInTheDocument();
-    // Accepting proposals changes the draft.
+    // A draft write changes draft_sha256 and badges the draft tab.
     rerender(view({ ...base, revision: 2, draft_sha256: "b".repeat(64) }));
     expect(screen.getByText("+1")).toBeInTheDocument();
+  });
+
+  it("maps legacy ?panel=proposals links to the unpublished changes tab", () => {
+    show(session(), unpublishedState(), "/?panel=proposals");
+    expect(screen.getByTestId("unpublished-changes-panel")).toBeInTheDocument();
   });
 
   it("has an honest empty state before generation", () => {
@@ -113,8 +180,8 @@ describe("modeling results", () => {
     expect(screen.queryByText("shared_parent")).not.toBeInTheDocument();
   });
 
-  it("shows the unpublished change count next to the publish button", () => {
-    show(session({ unpublished_change_count: 3 }));
+  it("enables publish on direct draft changes without requiring a legacy proposal batch", () => {
+    show(session({ unpublished_change_count: 3, latest_batch_id: null }));
     expect(screen.getByText("3 项待发布")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "发布本体" })).toBeEnabled();
   });

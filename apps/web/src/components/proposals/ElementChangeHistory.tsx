@@ -240,6 +240,7 @@ export function ElementChangeHistory({
                   <span className="font-medium text-ink">
                     {ACTION_LABEL[event.action]}
                   </span>
+                  {event.undone_at && <Tag className="m-0">已撤销</Tag>}
                   {transition && (
                     <Text type="secondary" className="text-xs">
                       {transition}
