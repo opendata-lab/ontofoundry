@@ -126,6 +126,8 @@ def matrix(client, monkeypatch):
     client.app.state.settings.dataagent_base_url = "http://agent.invalid"
 
     class Agent:
+        async def topic(self, *args):
+            return {"topic_id": "fiction-topic", "current_task_id": "fiction-task", "current_task_status": "finished"}
         async def messages(self, *args):
             return []
         async def task(self, *args):
