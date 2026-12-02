@@ -22,6 +22,7 @@ def test_modeling_agent_config_and_prompt():
 
     assert "ontology-modeling" in system_body
     assert "计划卡" in system_body and "提问卡" in system_body
+    assert "先不执行" in system_body and "auto_timeout" in system_body
     assert "list_changes" in system_body
     assert "不发布" in system_body
     for removed in ("ontology-discovery", "entity-extraction", "提案"):
@@ -36,6 +37,9 @@ def test_migration_guide_covers_upgrade_order_token_odw_and_non_preview_snapshot
         "/api/v1/mcp/modeling",
         "ONTOFOUNDRY_MODELING_MCP_TOKEN",
         "tools/list",
+        "MCP-Protocol-Version: 2025-11-25",
+        "Accept: application/json, text/event-stream",
+        ". ./.env",
         "关闭计划超时自动批准",
         "plan_timeout_action",
         "odw_query_readonly",

@@ -100,6 +100,8 @@ def test_modeling_skill_package_is_pure_markdown_method(packages, tmp_path):
     for required in (
         "计划卡",
         "AskUserQuestion",
+        "先不执行",
+        "auto_timeout",
         "list_changes",
         "人工担保证据",
         "snapshot_date_column",
@@ -107,6 +109,7 @@ def test_modeling_skill_package_is_pure_markdown_method(packages, tmp_path):
         "学生选课",
         "many_to_many",
         "mapping_table",
+        "不需要中间表",
     ):
         assert required in combined_text, required
     for forbidden in FORBIDDEN_MODELING_TOKENS:
