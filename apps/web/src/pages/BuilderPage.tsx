@@ -1,19 +1,15 @@
-import { Ban, ChevronDown, Database, FileText, Upload as UploadIcon, Plus, PanelLeftClose, PanelLeftOpen } from "lucide-react";
-import { Alert, Button, Checkbox, Dropdown, Popconfirm, Segmented, Splitter, Tooltip, Typography, Upload } from "antd";
+import { Ban, ChevronDown, Plus } from "lucide-react";
+import { Alert, Button, Dropdown, Popconfirm, Splitter, Tooltip, Typography } from "antd";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { datasetApi, modelingApi } from "../api/client";
-import type { Capabilities, Material, RegisteredTable, SessionMode } from "../api/types";
+import { modelingApi } from "../api/client";
+import type { Capabilities, SessionMode } from "../api/types";
 import { useWorkspaceContext } from "../hooks/useWorkspaceContext";
 import { useWorkspacePermissions } from "../hooks/useWorkspacePermissions";
-import type { AgentConversationElement, CompleteDetail, ErrorDetail, PlanOpenDetail, RunChangeDetail } from "../types/agent-conversation";
+import type { AgentConversationElement, CompleteDetail, ErrorDetail, RunChangeDetail } from "../types/agent-conversation";
 import { PageBody, PageHeader, Panel, PanelToolbar, SectionTitle } from "../components/layout";
 import { ModelResults } from "../components/ModelResults";
-import { PlanPanel, type OpenPlan } from "../components/PlanPanel";
 import { BuilderConversationEmpty } from "../components/BuilderConversationEmpty";
-import { TableMaterialPicker } from "../components/TableMaterialPicker";
-import { tableKey, tableLabel } from "../lib/linkedTables";
 import { SessionPicker } from "../components/SessionPicker";
-import { TagList } from "../components/TagList";
 import { useModeling } from "../hooks/useModeling";
 import { useProposals } from "../hooks/useProposals";
 import { usePageTab } from "../hooks/usePageTab";
@@ -30,12 +26,10 @@ const CONVERSATION = [
   "[&::part(run-detail)]:hidden [&::part(root)]:justify-start [&::part(messages)]:flex-1 [&::part(messages)]:overflow-auto",
 ].join(" ");
 
-// DataAgent's permission modes, sent as `settings.permission_mode`.
+// DataAgent's permission modes exposed in modeling, sent as `settings.permission_mode`.
 const PERMISSION_MODES = [
   { value: "plan", label: "计划", desc: "先给出计划，确认后再写入" },
-  { value: "default", label: "执行", desc: "直接执行，每次写入前确认" },
-  { value: "acceptEdits", label: "自动接受编辑", desc: "只在高风险操作前确认" },
-  { value: "bypassPermissions", label: "跳过所有确认", desc: "不再询问任何确认" },
+  { value: "acceptEdits", label: "自动写入", desc: "直接写入草稿，无需逐条确认" },
 ];
 const SETTLED_RUN = ["finished", "failed", "cancelled", "suspended"];
 const SETTLED_RESULTS = ["done", "failed_permanent"];
@@ -178,29 +172,19 @@ export function BuilderPage() {
   const model = useModeling(workspace.id, true, true);
   const { session, sessionId, setSession, error, setError } = model;
   useErrorMessage(error);
-  const [materials, setMaterials] = useState<Material[]>([]);
-  const [registeredTables, setRegisteredTables] = useState<RegisteredTable[]>();
   const [capabilities, setCapabilities] = useState<Capabilities | null>(null);
-  const [collapsed, setCollapsed] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [uploading, setUploading] = useState(false);
-  const [materialMode, setMaterialMode] = useState("upload");
-  const effectiveMaterialMode = canEdit ? materialMode : "library";
   // A session's mode is fixed once its conversation starts; before a session
   // exists, the choice is held here and used to create it.
   const [newMode, setNewMode] = useState<SessionMode>("model");
   const mode: SessionMode = session?.mode ?? newMode;
   const modeLocked = !!session?.dataagent_topic_id;
   const [composerDraft, setComposerDraft] = useState("");
-  // A plan card expanded from the conversation takes the results column
-  // until it is closed.
-  const [openPlan, setOpenPlan] = useState<OpenPlan | null>(null);
-  useEffect(() => setOpenPlan(null), [sessionId, mode]);
   const conversation = useRef<AgentConversationElement>(null);
   usePageTab({
     title: session ? `构建 · ${session.title}` : undefined,
     dirty: !!composerDraft.trim(),
-    busy: busy || uploading,
+    busy,
   });
   // Run state comes from the element, not from a status column the page
   // polls. It knows first, and it covers the parked states — waiting_input is
@@ -211,6 +195,18 @@ export function BuilderPage() {
   // few seconds after the conversation ends. Until that read lands, the
   // results column keeps saying proposals are on their way.
   const [settling, setSettling] = useState(false);
+  const prevSessionId = useRef<string | null>(sessionId);
+  useEffect(() => {
+    const previous = prevSessionId.current;
+    prevSessionId.current = sessionId;
+    // Switching away from an existing session resets live-run flags; a blank
+    // view gaining its id on first send keeps the active run state intact.
+    if (previous !== null && previous !== sessionId) {
+      setRunning(false);
+      wasRunning.current = false;
+      setSettling(false);
+    }
+  }, [sessionId]);
   const proposals = useProposals(session, setSession, model.reload);
   const reloadProposals = proposals.reload;
   const reloadModel = model.reload;
@@ -232,21 +228,10 @@ export function BuilderPage() {
     return () => window.clearTimeout(timer);
   }, [resultPending, resultUnsettled, session, error, reloadModel]);
   useEffect(() => {
-    Promise.all([modelingApi.materials(workspace.id), modelingApi.capabilities(workspace.id)])
-      .then(([m, c]) => {
-        setMaterials(m.items);
-        setCapabilities(c);
-      })
+    modelingApi.capabilities(workspace.id)
+      .then((c) => setCapabilities(c))
       .catch((e: Error) => setError(e.message));
   }, [workspace.id, setError]);
-  useEffect(() => {
-    let live = true;
-    // Only for the summary count; without it the summary omits the number.
-    datasetApi.registeredTables(workspace.id, sessionId ?? undefined)
-      .then((res) => { if (live) setRegisteredTables(res.items); })
-      .catch(() => { if (live) setRegisteredTables(undefined); });
-    return () => { live = false; };
-  }, [workspace.id, sessionId]);
   const act = async (fn: () => Promise<void>) => {
     setError("");
     setBusy(true);
@@ -264,11 +249,11 @@ export function BuilderPage() {
       void act(async () => setSession(await modelingApi.updateSettings(session, { mode: next })));
   };
   // Sending waits for DataAgent to be configured, the previous run and its
-  // result, pending proposals and uploads. The SDK itself requires some text.
+  // result, and pending page actions. The SDK itself requires some text.
   // Pending proposals do not block a run: the agent sees them and revises them (AI-08).
   // A DataAgent conversation belongs to its creator; other members read it.
   const notCreator = !!session && !!user && session.created_by !== user.id;
-  const blocked = !canEdit || notCreator || !capabilities?.agent_configured || running || resultPending || busy || uploading;
+  const blocked = !canEdit || notCreator || !capabilities?.agent_configured || running || resultPending || busy;
   // Why sending is refused, shown above the input. A live run needs no note:
   // the composer shows its stop button.
   const blockedReason = !canEdit ? ""
@@ -276,28 +261,11 @@ export function BuilderPage() {
     : running ? ""
     : capabilities && !capabilities.agent_configured ? "DataAgent 建模服务未配置，请联系部署管理员"
     : resultPending ? "上一轮结果还在处理，请稍候"
-    : uploading ? "正在上传材料"
     : busy ? "操作处理中" : "";
   const sendState = useRef({ mode, blocked });
   useLayoutEffect(() => {
     sendState.current = { mode, blocked };
   });
-  const attach = async (material: Material) => {
-    const current = await model.ensure();
-    setMaterials((ms) => [material, ...ms.filter((m) => m.id !== material.id)]);
-    const saved = await modelingApi.updateSettings(current, {
-      material_ids: [...new Set([...current.material_ids, material.id])],
-    });
-    setSession(saved);
-    setMaterialMode("library");
-  };
-  const upload = async (files: FileList | File[]) => {
-    setUploading(true);
-    await act(async () => {
-      for (const file of Array.from(files)) await attach(await modelingApi.upload(workspace.id, file));
-    });
-    setUploading(false);
-  };
 
   // The element owns the network; the page only reacts to what it reports.
   useEffect(() => {
@@ -305,13 +273,6 @@ export function BuilderPage() {
     if (!el) return;
 
     const onDraft = (event: Event) => setComposerDraft((event as CustomEvent<{ value: string }>).detail.value);
-
-    const onPlanOpen = (event: Event) => {
-      if (sendState.current.mode !== "model") return;
-      const { title, body, markdown, requestId } = (event as CustomEvent<PlanOpenDetail>).detail;
-      event.preventDefault();
-      setOpenPlan({ title, body, markdown, requestId });
-    };
 
     const onRun = (event: Event) => {
       const { status } = (event as CustomEvent<RunChangeDetail>).detail;
@@ -351,9 +312,7 @@ export function BuilderPage() {
     el.addEventListener("dataagent-draft-change", onDraft);
     el.addEventListener("dataagent-complete", onComplete);
     el.addEventListener("dataagent-error", onError);
-    el.addEventListener("dataagent-plan-open", onPlanOpen);
     return () => {
-      el.removeEventListener("dataagent-plan-open", onPlanOpen);
       el.removeEventListener("dataagent-run-change", onRun);
       el.removeEventListener("dataagent-draft-change", onDraft);
       el.removeEventListener("dataagent-complete", onComplete);
@@ -393,30 +352,30 @@ export function BuilderPage() {
     el.showAttachments = false;
     el.endpointResolver = async () => `/api/v1/workspaces/${workspace.id}/sessions/${(await ensure.current(sendState.current.mode)).id}/agent-conversation`;
   }, [workspace.id]);
-  // Modeling offers DataAgent's permission modes in the composer picker. A
-  // session that has not run starts in plan; one that has run starts in
-  // default. Daily mode only asks questions, so it has no picker.
+  // Modeling offers two permission modes (plan / acceptEdits), defaulting to
+  // plan. Daily mode only asks questions, so it has no picker.
   // The SDK resets the picker whenever the config is reassigned, so it is
-  // assigned only when the mode or the shown session changes. The id a new
-  // session gains on its first send is the same session: the user's pick stays.
+  // assigned only when the mode or the shown session changes. Only a session
+  // just created by this tab on its first send keeps the user's pick; opening
+  // any historical session resets to default plan.
   const composer = useRef<{ mode?: SessionMode; id: string | null }>({ id: null });
-  const sessionKey = session?.id ?? null;
-  const executed = !!session?.dataagent_topic_id;
+  const sessionKey = sessionId;
   useLayoutEffect(() => {
     const el = conversation.current;
     if (!el) return;
     const shown = composer.current;
-    const created = shown.mode !== undefined && shown.id === null && sessionKey !== null && !executed;
-    const changed = shown.mode !== mode || (shown.id !== sessionKey && !created);
+    const createdHere =
+      shown.mode !== undefined &&
+      shown.id === null &&
+      sessionKey !== null &&
+      sessionKey === model.createdSessionId;
+    const changed = shown.mode !== mode || (shown.id !== sessionKey && !createdHere);
     composer.current = { mode, id: sessionKey };
     if (!changed) return;
     el.composerConfig = mode === "model"
-      ? { permissionModes: PERMISSION_MODES, permissionMode: executed ? "default" : "plan" }
+      ? { permissionModes: PERMISSION_MODES, permissionMode: "plan" }
       : {};
-    // `executed` is read only when the session changes; a later change must not
-    // reassign the config.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, sessionKey]);
+  }, [mode, sessionKey, model.createdSessionId]);
   useLayoutEffect(() => {
     const el = conversation.current;
     if (!el) return;
@@ -431,209 +390,16 @@ export function BuilderPage() {
       />
       <PageBody>
         <div className="flex min-h-0 flex-1 gap-4">
-          {mode === "model" && <Panel fill className={collapsed ? "max-w-16" : "max-w-64 2xl:max-w-80"}>
-            <PanelToolbar>
-              {!collapsed && <SectionTitle title="构建配置" />}
-              <Button
-                type="text"
-                size="small"
-                onClick={() => setCollapsed(!collapsed)}
-                aria-label={collapsed ? "展开构建配置" : "收起构建配置"}
-                icon={collapsed ? <PanelLeftOpen size={15} /> : <PanelLeftClose size={15} />}
-              />
-            </PanelToolbar>
-            {!collapsed && (
-              <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-auto p-4">
-                <section className="flex shrink-0 flex-col gap-3">
-                  <SectionTitle title="业务场景标签" />
-                  <TagList tags={[workspace.name]} />
-                </section>
-                <section className="flex shrink-0 flex-col gap-3">
-                  <SectionTitle title="业务知识" />
-                  {canEdit && (
-                    <Segmented
-                      size="small"
-                      aria-label="建模材料来源"
-                      className="max-w-full self-start overflow-x-auto"
-                      value={materialMode}
-                      onChange={(v) => setMaterialMode(String(v))}
-                      options={[
-                        { value: "upload", label: "上传业务知识" },
-                        { value: "library", label: "选择已上传材料" },
-                      ]}
-                    />
-                  )}
-                  {canEdit && effectiveMaterialMode === "upload" && (
-                    <Upload.Dragger
-                      className="block w-full [&_.ant-upload-drag]:h-auto"
-                      aria-label="上传业务知识材料"
-                      accept=".md,.markdown,.txt,.json,.yaml,.yml,.csv"
-                      multiple
-                      showUploadList={false}
-                      disabled={uploading || running}
-                      beforeUpload={(file, fileList) => {
-                        if (!fileList.length || file === fileList[0]) {
-                          void upload(fileList.length ? fileList : [file]);
-                        }
-                        return false;
-                      }}
-                    >
-                      <div className="flex flex-col items-center gap-2 px-2 py-2 text-center text-ink-2">
-                        <UploadIcon size={23} className="text-accent" />
-                        <strong className="text-sm">{uploading ? "正在上传…" : "点击或拖拽文件至此上传"}</strong>
-                        <small className="text-xs leading-base text-muted">
-                          支持 Markdown、TXT、JSON、YAML、CSV · UTF-8
-                          <br />
-                          单文件不超过 {capabilities?.max_file_mb ?? 256} MB
-                        </small>
-                      </div>
-                    </Upload.Dragger>
-                  )}
-                  {effectiveMaterialMode === "library" && (
-                    <div className="flex flex-col gap-1">
-                      {!materials.length && (
-                        <Typography.Text type="secondary" className="text-xs">
-                          尚未上传材料，请先上传业务知识文件。
-                        </Typography.Text>
-                      )}
-                      {materials.map((m) => (
-                        <Checkbox
-                          key={m.id}
-                          checked={!!session?.material_ids.includes(m.id)}
-                          disabled={!canEdit || busy || running}
-                          onChange={() =>
-                            act(async () => {
-                              const s = await model.ensure();
-                              setSession(
-                                await modelingApi.updateSettings(s, {
-                                  material_ids: s.material_ids.includes(m.id)
-                                    ? s.material_ids.filter((id) => id !== m.id)
-                                    : [...s.material_ids, m.id],
-                                }),
-                              );
-                            })
-                          }
-                        >
-                          <span className="inline-flex min-w-0 items-center gap-2 text-sm">
-                            <FileText size={14} className="flex-none" />
-                            <span className="truncate" title={m.name}>
-                              {m.name}
-                            </span>
-                            <Typography.Text type="secondary" className="text-xs">
-                              {m.chunk_count} 段
-                            </Typography.Text>
-                          </span>
-                        </Checkbox>
-                      ))}
-                    </div>
-                  )}
-                </section>
-                <section className="flex shrink-0 flex-col gap-3">
-                  <SectionTitle title="业务数据" />
-                  {(() => {
-                    const tableScope = session?.table_scope ?? "all";
-                    const linked = session?.linked_tables ?? [];
-
-                    if (tableScope === "all") {
-                      return (
-                        <div className="flex items-center gap-2 text-sm text-ink-2">
-                          <Database size={14} className="flex-none text-muted" />
-                          <span>{registeredTables !== undefined ? `全部已同步数据表（${registeredTables.length} 张）` : "全部已同步数据表"}</span>
-                        </div>
-                      );
-                    }
-
-                    if (linked.length === 0) {
-                      return (
-                        <Typography.Text type="secondary" className="text-sm">
-                          未关联数据表（仅从文档建模）
-                        </Typography.Text>
-                      );
-                    }
-
-                    if (linked.length <= 5) {
-                      return (
-                        <div className="flex flex-col gap-1">
-                          {linked.map((t) => (
-                            <Checkbox
-                              key={tableKey(t)}
-                              checked
-                              disabled={!canEdit || busy || running}
-                              onChange={() =>
-                                act(async () => {
-                                  const s = await model.ensure();
-                                  setSession(
-                                    await modelingApi.updateSettings(s, {
-                                      table_scope: "selected",
-                                      linked_tables: (s.linked_tables ?? []).filter((x) => tableKey(x) !== tableKey(t)),
-                                    }),
-                                  );
-                                })
-                              }
-                            >
-                              <span className="inline-flex min-w-0 items-center gap-2 text-sm">
-                                <Database size={14} className="flex-none" />
-                                <span className="truncate" title={tableLabel(t)}>{tableLabel(t)}</span>
-                              </span>
-                            </Checkbox>
-                          ))}
-                        </div>
-                      );
-                    }
-
-                    const connectionCounts = new Map<string, number>();
-                    for (const t of linked) {
-                      connectionCounts.set(t.connection_id, (connectionCounts.get(t.connection_id) ?? 0) + 1);
-                    }
-                    const connectionNameMap = new Map<string, string>();
-                    for (const r of registeredTables ?? []) {
-                      if (r.connection_id && r.connection_name) {
-                        connectionNameMap.set(r.connection_id, r.connection_name);
-                      }
-                    }
-                    const groupSummaries = Array.from(connectionCounts.entries()).map(([cid, count]) => {
-                      const name = connectionNameMap.get(cid) || cid;
-                      return `${name} ${count}`;
-                    });
-                    const multipleSummary = `已选 ${linked.length} 张（${groupSummaries.join("、")}）`;
-
-                    return (
-                      <div className="flex items-center gap-2 text-sm text-ink-2">
-                        <Database size={14} className="flex-none text-muted" />
-                        <span className="truncate" title={multipleSummary}>{multipleSummary}</span>
-                      </div>
-                    );
-                  })()}
-                  {canEdit && (
-                    <TableMaterialPicker
-                      workspaceId={workspace.id}
-                      sessionId={session?.id}
-                      tableScope={session?.table_scope ?? "all"}
-                      linked={session?.linked_tables ?? []}
-                      disabled={busy || running}
-                      onTablesLoaded={setRegisteredTables}
-                      onSave={(patch) =>
-                        act(async () => {
-                          const current = await model.ensure();
-                          setSession(await modelingApi.updateSettings(current, patch));
-                        })
-                      }
-                    />
-                  )}
-                </section>
-              </div>
-            )}
-          </Panel>}
           <BuilderSplit
             conversation={
                 <Panel fill className="min-w-0">
                   <PanelToolbar extra={<>
-                    <SessionPicker session={session} sessionId={sessionId} sessions={model.sessions} onSelect={model.select} presentation="dialog" disabled={busy || uploading} />
+                    <SessionPicker session={session} sessionId={sessionId} sessions={model.sessions} onSelect={model.select} presentation="dialog" disabled={busy} />
                     {canEdit && (
                       <>
                         <Tooltip title="新建会话">
-                          <Button size="small" type="text" aria-label="新建会话" icon={<Plus size={15} />} disabled={busy || uploading}
-                            onClick={() => act(async () => { await model.create(undefined, mode); })} />
+                          <Button size="small" type="text" aria-label="新建会话" icon={<Plus size={15} />} disabled={busy}
+                            onClick={() => model.clear()} />
                         </Tooltip>
                         {session && !session.abandoned_at && (
                           <Popconfirm
@@ -648,7 +414,7 @@ export function BuilderPage() {
                             })}
                           >
                             <Tooltip title="放弃会话">
-                              <Button size="small" type="text" aria-label="放弃会话" icon={<Ban size={15} />} disabled={busy || uploading || running} />
+                              <Button size="small" type="text" aria-label="放弃会话" icon={<Ban size={15} />} disabled={busy || running} />
                             </Tooltip>
                           </Popconfirm>
                         )}
@@ -660,9 +426,9 @@ export function BuilderPage() {
                     ) : modeLocked ? (
                       <Typography.Text type="secondary" className="text-xs whitespace-nowrap" role="status">{MODES[mode].label} · 模式已固定</Typography.Text>
                     ) : (
-                      <Dropdown trigger={["click"]} disabled={busy || uploading}
+                      <Dropdown trigger={["click"]} disabled={busy}
                         menu={{ selectable: true, selectedKeys: [mode], items: MODE_ITEMS, onClick: ({ key }) => changeMode(key as SessionMode) }}>
-                        <Button size="small" type="text" aria-label="选择会话模式" icon={<ChevronDown size={14} />} iconPosition="end" disabled={busy || uploading}>
+                        <Button size="small" type="text" aria-label="选择会话模式" icon={<ChevronDown size={14} />} iconPosition="end" disabled={busy}>
                           {MODES[mode].label}
                         </Button>
                       </Dropdown>
@@ -687,9 +453,7 @@ export function BuilderPage() {
                 </Panel>
             }
             results={mode === "model"
-              ? openPlan
-                ? <PlanPanel key={openPlan.requestId ?? openPlan.markdown} plan={openPlan} onClose={() => setOpenPlan(null)} />
-                : <ModelResults session={session} proposals={proposals} running={running || resultPending} loading={!!sessionId && !session} busy={busy || uploading} canEdit={canEdit} />
+              ? <ModelResults session={session} proposals={proposals} running={running || resultPending} loading={!!sessionId && !session} busy={busy} canEdit={canEdit} />
               : null}
           />
         </div>

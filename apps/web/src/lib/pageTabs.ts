@@ -41,6 +41,8 @@ export function tabTitle(href: string) {
   );
 }
 
+export const NEW_SESSION_PARAM = "new";
+
 export function isTabPromotion(from: string, to: string) {
   const a = new URL(from, "http://local");
   const b = new URL(to, "http://local");
@@ -51,8 +53,11 @@ export function isTabPromotion(from: string, to: string) {
   if (/\/elements\/[^/]+\/new$/.test(a.pathname) &&
       b.pathname.replace(/\/[^/]+$/, "") === a.pathname.replace(/\/new$/, "") &&
       a.searchParams.get("session") === b.searchParams.get("session")) return true;
-  if (a.pathname === b.pathname && /\/(builder|delivery)$/.test(a.pathname))
-    return !a.searchParams.has("session") && b.searchParams.has("session");
+  if (a.pathname === b.pathname && /\/(builder|delivery)$/.test(a.pathname)) {
+    const fromSession = a.searchParams.get("session");
+    const toSession = b.searchParams.get("session");
+    return (!fromSession || fromSession === NEW_SESSION_PARAM) && !!toSession && toSession !== NEW_SESSION_PARAM;
+  }
   return (
     a.pathname.endsWith("/new/edit") &&
     b.pathname.endsWith("/edit") &&

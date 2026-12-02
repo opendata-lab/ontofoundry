@@ -1,8 +1,8 @@
 import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { datasetApi, modelingApi } from "../api/client";
-import type { Material, ModelingSession, Workspace } from "../api/types";
+import { modelingApi } from "../api/client";
+import type { ModelingSession, Workspace } from "../api/types";
 import { modelingSession, workspace } from "../test/apiRecords";
 import { renderWithProviders } from "../test/renderWithProviders";
 import type { AgentConversationElement } from "../types/agent-conversation";
@@ -27,7 +27,6 @@ vi.mock("../components/ModelResults", () => ({
 }));
 vi.mock("../api/client", () => ({
   modelingApi: {
-    materials: vi.fn().mockResolvedValue({ items: [] }),
     capabilities: vi.fn().mockResolvedValue({
       agent_configured: true,
       model: "DataAgent",
@@ -35,15 +34,7 @@ vi.mock("../api/client", () => ({
       connections_configured: false,
       skills: [],
     }),
-    upload: vi.fn(),
     updateSettings: vi.fn(),
-  },
-  catalogApi: {
-    connections: vi.fn().mockResolvedValue({ items: [] }),
-    tables: vi.fn().mockResolvedValue({ items: [] }),
-  },
-  datasetApi: {
-    registeredTables: vi.fn().mockResolvedValue({ items: [] }),
   },
   proposalsApi: {
     batches: vi.fn().mockResolvedValue({ items: [], next_cursor: null }),
@@ -64,11 +55,13 @@ beforeEach(() => {
   context.model = {
     session: session(),
     sessionId: "s1",
+    createdSessionId: null,
     setSession: vi.fn(),
     sessions: [],
     error: "",
     setError: context.setError,
     select: vi.fn(),
+    clear: vi.fn(),
     create: vi.fn(),
     ensure: vi.fn().mockResolvedValue(session()),
     reload: context.reload,
@@ -171,50 +164,23 @@ it("points an unconfigured DataAgent at the deployment admin, not workspace sett
   expect(el.beforeSend!({ content: "建模", settings: {}, attachments: [] })).toBe(false);
 });
 
-it("uploads business knowledge files through Upload.Dragger and switches to the material library", async () => {
-  const uploaded: Material = {
-    id: "m-new",
-    name: "采购制度.md",
-    byte_size: 128,
-    chunk_count: 3,
-    sha256: "f".repeat(64),
-  };
-  vi.mocked(modelingApi.upload).mockResolvedValue(uploaded);
-  vi.mocked(modelingApi.updateSettings).mockResolvedValue({ ...session(), material_ids: ["m-new"] });
-  const { container } = renderWithProviders(
-    <MemoryRouter>
-      <BuilderPage />
-    </MemoryRouter>,
-  );
-  expect(await screen.findByText("点击或拖拽文件至此上传")).toBeInTheDocument();
-  expect(screen.getByText(/单文件不超过 256 MB/)).toBeInTheDocument();
-
-  const file = new File(["# 采购制度"], "采购制度.md", { type: "text/markdown" });
-  const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement;
-  expect(fileInput).not.toBeNull();
-  expect(fileInput.accept).toBe(".md,.markdown,.txt,.json,.yaml,.yml,.csv");
-
-  fireEvent.change(fileInput, { target: { files: [file] } });
-
-  await waitFor(() => expect(modelingApi.upload).toHaveBeenCalledWith("w1", file));
-  expect(modelingApi.updateSettings).toHaveBeenCalled();
-  expect(await screen.findByText("采购制度.md")).toBeInTheDocument();
-});
-
-it("offers permission modes for modeling and leaves them out of daily mode", async () => {
+it("offers two permission modes (plan / acceptEdits) defaulting to plan for modeling and leaves them out of daily mode", async () => {
   context.model.session = { ...session(), mode: "model" };
   const { container, unmount } = renderWithProviders(<MemoryRouter><BuilderPage /></MemoryRouter>);
   await ready();
   const el = container.querySelector("dataagent-conversation") as AgentConversationElement;
   expect(el.composerConfig).toEqual({ permissionModes: expect.any(Array), permissionMode: "plan" });
-  expect(el.composerConfig?.permissionModes?.map((m) => m.value)).toEqual(["plan", "default", "acceptEdits", "bypassPermissions"]);
+  expect(el.composerConfig?.permissionModes?.map((m) => [m.value, m.label])).toEqual([
+    ["plan", "计划"],
+    ["acceptEdits", "自动写入"],
+  ]);
   unmount();
 
   context.model.session = { ...session(), mode: "model", dataagent_topic_id: "topic-1" };
   const executed = renderWithProviders(<MemoryRouter><BuilderPage /></MemoryRouter>);
   await ready();
   const executedEl = executed.container.querySelector("dataagent-conversation") as AgentConversationElement;
-  expect(executedEl.composerConfig).toEqual({ permissionModes: expect.any(Array), permissionMode: "default" });
+  expect(executedEl.composerConfig).toEqual({ permissionModes: expect.any(Array), permissionMode: "plan" });
   executed.unmount();
 
   context.model.session = { ...session(), mode: "chat" };
@@ -241,6 +207,7 @@ it("keeps the user's pick when the first send creates the session and its topic"
 it("keeps the picker when a new session is created by its first send", async () => {
   context.model.session = null;
   context.model.sessionId = null;
+  context.model.createdSessionId = null;
   const { container, rerender } = renderWithProviders(<MemoryRouter><BuilderPage /></MemoryRouter>);
   await ready();
   const el = container.querySelector("dataagent-conversation") as AgentConversationElement;
@@ -249,90 +216,48 @@ it("keeps the picker when a new session is created by its first send", async () 
 
   context.model.session = { ...session(), mode: "model" };
   context.model.sessionId = "s1";
+  context.model.createdSessionId = "s1";
   rerender(<MemoryRouter><BuilderPage /></MemoryRouter>);
   await ready();
   expect(el.composerConfig).toBe(before);
 });
 
-it("resets the picker when another session is opened", async () => {
+it("resets the picker to plan when opening an unexecuted historical session from a blank view", async () => {
+  context.model.session = null;
+  context.model.sessionId = null;
+  context.model.createdSessionId = null;
+  const { container, rerender } = renderWithProviders(<MemoryRouter><BuilderPage /></MemoryRouter>);
+  await ready();
+  const el = container.querySelector("dataagent-conversation") as AgentConversationElement;
+  const before = el.composerConfig;
+
+  // Historical session with no DataAgent topic yet must not inherit the blank view's pick.
+  context.model.session = { ...session(), id: "s-hist", mode: "model", dataagent_topic_id: null };
+  context.model.sessionId = "s-hist";
+  context.model.createdSessionId = null;
+  rerender(<MemoryRouter><BuilderPage /></MemoryRouter>);
+  await ready();
+  expect(el.composerConfig).not.toBe(before);
+  expect(el.composerConfig).toEqual({ permissionModes: expect.any(Array), permissionMode: "plan" });
+});
+
+it("resets the picker to plan when another session is opened", async () => {
   context.model.session = { ...session(), mode: "model" };
   const { container, rerender } = renderWithProviders(<MemoryRouter><BuilderPage /></MemoryRouter>);
   await ready();
   const el = container.querySelector("dataagent-conversation") as AgentConversationElement;
+  const before = el.composerConfig;
 
   context.model.session = { ...session(), id: "s2", mode: "model", dataagent_topic_id: "topic-2" };
   context.model.sessionId = "s2";
   rerender(<MemoryRouter><BuilderPage /></MemoryRouter>);
   await ready();
-  expect(el.composerConfig).toEqual({ permissionModes: expect.any(Array), permissionMode: "default" });
+  expect(el.composerConfig).not.toBe(before);
+  expect(el.composerConfig).toEqual({ permissionModes: expect.any(Array), permissionMode: "plan" });
 });
 
-it("opens an expanded plan in the results column and closes back", async () => {
+it("leaves dataagent-plan-open unclaimed so plans expand inside the conversation card", async () => {
   context.model.session = { ...session(), mode: "model" };
-  const { container } = renderWithProviders(<MemoryRouter><BuilderPage /></MemoryRouter>);
-  await ready();
-  const el = container.querySelector("dataagent-conversation") as AgentConversationElement;
-  const event = new CustomEvent("dataagent-plan-open", {
-    cancelable: true,
-    detail: {
-      title: "星河采购建模计划",
-      body: "## 步骤\n1. 新建对象 **供应商**",
-      markdown: "# 星河采购建模计划\n\n## 步骤\n1. 新建对象 **供应商**",
-      requestId: "plan-1",
-    },
-  });
-  act(() => { el.dispatchEvent(event); });
-
-  // The page claims the plan, so the card does not also expand in place.
-  expect(event.defaultPrevented).toBe(true);
-  expect(await screen.findByRole("heading", { name: "星河采购建模计划" })).toBeInTheDocument();
-  expect(screen.getByText("供应商")).toBeInTheDocument();
-  expect(screen.getAllByText("星河采购建模计划")).toHaveLength(1);
-
-  const writeText = vi.fn().mockResolvedValue(undefined);
-  const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
-  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
-  try {
-    fireEvent.click(screen.getByRole("button", { name: "复制计划" }));
-    await waitFor(() => expect(writeText).toHaveBeenCalledWith("# 星河采购建模计划\n\n## 步骤\n1. 新建对象 **供应商**"));
-  } finally {
-    if (originalClipboard) Object.defineProperty(navigator, "clipboard", originalClipboard);
-    else delete (navigator as unknown as { clipboard?: unknown }).clipboard;
-  }
-
-  // Opening another plan replaces the panel and resets per-plan copy feedback.
-  const second = new CustomEvent("dataagent-plan-open", {
-    cancelable: true,
-    detail: {
-      title: "星河库存补充计划",
-      body: "## 步骤\n1. 新建对象 **仓库**",
-      markdown: "# 星河库存补充计划\n\n## 步骤\n1. 新建对象 **仓库**",
-      requestId: "plan-2",
-    },
-  });
-  act(() => { el.dispatchEvent(second); });
-  expect(await screen.findByRole("heading", { name: "星河库存补充计划" })).toBeInTheDocument();
-  expect(screen.getByText("仓库")).toBeInTheDocument();
-
-  // Plain-HTTP LAN fallback uses focus({ preventScroll: true }) + execCommand.
-  const originalExecCommand = document.execCommand;
-  Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined });
-  document.execCommand = vi.fn().mockReturnValue(true);
-  try {
-    fireEvent.click(screen.getByRole("button", { name: "复制计划" }));
-    await waitFor(() => expect(document.execCommand).toHaveBeenCalledWith("copy"));
-  } finally {
-    document.execCommand = originalExecCommand;
-    if (originalClipboard) Object.defineProperty(navigator, "clipboard", originalClipboard);
-    else delete (navigator as unknown as { clipboard?: unknown }).clipboard;
-  }
-
-  fireEvent.click(screen.getByRole("button", { name: "关闭计划" }));
-  expect(screen.queryByRole("heading", { name: "星河库存补充计划" })).toBeNull();
-});
-
-it("does not claim dataagent-plan-open in daily mode where PlanPanel is hidden", async () => {
-  context.model.session = { ...session(), mode: "chat" };
   const { container } = renderWithProviders(<MemoryRouter><BuilderPage /></MemoryRouter>);
   await ready();
   const el = container.querySelector("dataagent-conversation") as AgentConversationElement;
@@ -347,13 +272,24 @@ it("does not claim dataagent-plan-open in daily mode where PlanPanel is hidden",
   });
   act(() => { el.dispatchEvent(event); });
   expect(event.defaultPrevented).toBe(false);
+  expect(screen.queryByRole("toolbar", { name: "计划" })).toBeNull();
   expect(screen.queryByRole("heading", { name: "星河采购建模计划" })).toBeNull();
 });
 
+it("clears the current selection on new session without creating an empty session upfront", async () => {
+  renderWithProviders(<MemoryRouter><BuilderPage /></MemoryRouter>);
+  await ready();
+  fireEvent.click(screen.getByRole("button", { name: "新建会话" }));
+  expect(context.model.clear).toHaveBeenCalledTimes(1);
+  expect(context.model.create).not.toHaveBeenCalled();
+});
 
-it("uses the SDK composer alone, without a scenario box or a page send button", async () => {
+it("uses the SDK composer alone, without a configuration sidebar, scenario box or page send button", async () => {
   const { container } = renderWithProviders(<MemoryRouter><BuilderPage /></MemoryRouter>);
   await ready();
+  expect(screen.queryByRole("heading", { name: "构建配置" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "选择数据表…" })).toBeNull();
+  expect(screen.queryByText("点击或拖拽文件至此上传")).toBeNull();
   expect(screen.queryByRole("textbox", { name: "业务场景描述" })).toBeNull();
   expect(screen.queryByRole("button", { name: "发送" })).toBeNull();
   expect(container.querySelector('[slot="composer-actions"]')).toBeNull();
@@ -369,7 +305,7 @@ it("adds no platform message or retry button for a failed run", async () => {
   expect(screen.queryByRole("button", { name: "重试" })).toBeNull();
 });
 
-it("switches an unstarted session's mode and shows chat without builder side panels", async () => {
+it("switches an unstarted session's mode", async () => {
   const chat = { ...session(), mode: "chat" as const };
   vi.mocked(modelingApi.updateSettings).mockResolvedValue(chat);
   renderWithProviders(
@@ -377,7 +313,6 @@ it("switches an unstarted session's mode and shows chat without builder side pan
       <BuilderPage />
     </MemoryRouter>,
   );
-  expect(screen.getByRole("heading", { name: "构建配置" })).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "选择会话模式" }));
   fireEvent.click(await screen.findByText("日常模式"));
   await waitFor(() => expect(modelingApi.updateSettings).toHaveBeenCalledWith(expect.objectContaining({ id: "s1" }), { mode: "chat" }));
@@ -393,93 +328,6 @@ it("fixes the mode once the conversation has started", () => {
   );
   expect(screen.getByText("日常模式 · 模式已固定")).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "选择会话模式" })).toBeNull();
-  expect(screen.queryByRole("heading", { name: "构建配置" })).toBeNull();
-});
-
-it("shows 全部已同步数据表 summary when table_scope is all", async () => {
-  vi.mocked(datasetApi.registeredTables).mockResolvedValue({
-    items: [
-      { connection_id: "c1", connection_name: "连接A", schema_name: "s", table_name: "t1", kind: "table", comment: "", column_count: 3, datasets: [], observed_at: null },
-      { connection_id: "c1", connection_name: "连接A", schema_name: "s", table_name: "t2", kind: "table", comment: "", column_count: 5, datasets: [], observed_at: null },
-    ],
-  });
-  context.model.session = { ...session(), table_scope: "all", linked_tables: [] };
-  renderWithProviders(
-    <MemoryRouter>
-      <BuilderPage />
-    </MemoryRouter>,
-  );
-  expect(await screen.findByText("全部已同步数据表（2 张）")).toBeInTheDocument();
-  expect(screen.getByRole("button", { name: "选择数据表…" })).toBeInTheDocument();
-});
-
-it("shows secondary text when selected scope has 0 tables", () => {
-  context.model.session = { ...session(), table_scope: "selected", linked_tables: [] };
-  renderWithProviders(
-    <MemoryRouter>
-      <BuilderPage />
-    </MemoryRouter>,
-  );
-  expect(screen.getByText("未关联数据表（仅从文档建模）")).toBeInTheDocument();
-  expect(screen.getByRole("button", { name: "选择数据表…" })).toBeInTheDocument();
-});
-
-it("lists removable tables when 1 to 5 tables are selected", async () => {
-  const currentSession = {
-    ...session(),
-    table_scope: "selected" as const,
-    linked_tables: [
-      { connection_id: "c1", schema_name: "dw", table_name: "orders" },
-      { connection_id: "c1", schema_name: "dw", table_name: "customers" },
-    ],
-  };
-  context.model.session = currentSession;
-  context.model.ensure = vi.fn().mockResolvedValue(currentSession);
-  vi.mocked(modelingApi.updateSettings).mockResolvedValue({
-    ...currentSession,
-    linked_tables: [{ connection_id: "c1", schema_name: "dw", table_name: "customers" }],
-  });
-
-  renderWithProviders(
-    <MemoryRouter>
-      <BuilderPage />
-    </MemoryRouter>,
-  );
-  const ordersBox = screen.getByRole("checkbox", { name: "dw.orders" });
-  expect(ordersBox).toBeChecked();
-  expect(screen.getByRole("checkbox", { name: "dw.customers" })).toBeChecked();
-
-  fireEvent.click(ordersBox);
-  await waitFor(() => {
-    expect(modelingApi.updateSettings).toHaveBeenCalledWith(
-      currentSession,
-      {
-        table_scope: "selected",
-        linked_tables: [{ connection_id: "c1", schema_name: "dw", table_name: "customers" }],
-      },
-    );
-  });
-});
-
-it("shows grouped count summary when more than 5 tables are selected", () => {
-  context.model.session = {
-    ...session(),
-    table_scope: "selected" as const,
-    linked_tables: [
-      { connection_id: "c1", schema_name: "dw", table_name: "t1" },
-      { connection_id: "c1", schema_name: "dw", table_name: "t2" },
-      { connection_id: "c1", schema_name: "dw", table_name: "t3" },
-      { connection_id: "c1", schema_name: "dw", table_name: "t4" },
-      { connection_id: "c2", schema_name: "dw", table_name: "t5" },
-      { connection_id: "c2", schema_name: "dw", table_name: "t6" },
-    ],
-  };
-  renderWithProviders(
-    <MemoryRouter>
-      <BuilderPage />
-    </MemoryRouter>,
-  );
-  expect(screen.getByText("已选 6 张（c1 4、c2 2）")).toBeInTheDocument();
 });
 
 it.each([
@@ -487,11 +335,7 @@ it.each([
   ["public non-member", { role: null, is_public: true, visibility: "public" as const }],
 ])("disables editing and conversation sending for %s", async (_label, patch) => {
   context.workspace = workspace(patch);
-  vi.mocked(modelingApi.materials).mockResolvedValue({
-    items: [{ id: "m1", name: "制度.md", byte_size: 120, chunk_count: 2, sha256: "a".repeat(64) } as Material],
-  });
-  const currentSession = { ...session(), material_ids: ["m1"] };
-  context.model.session = currentSession;
+  context.model.session = session();
 
   const { container } = renderWithProviders(
     <MemoryRouter>
@@ -500,13 +344,9 @@ it.each([
   );
   await ready();
 
-  expect(await screen.findByText("制度.md")).toBeInTheDocument();
-  expect(screen.getByRole("checkbox")).toBeDisabled();
   expect(screen.queryByRole("button", { name: "新建会话" })).toBeNull();
   expect(screen.queryByRole("button", { name: "选择会话模式" })).toBeNull();
   expect(screen.queryByRole("button", { name: "放弃会话" })).toBeNull();
-  expect(screen.queryByRole("button", { name: "选择数据表…" })).toBeNull();
-  expect(screen.queryByText("点击或拖拽文件至此上传")).toBeNull();
 
   const conversation = container.querySelector("dataagent-conversation") as AgentConversationElement;
   expect(conversation).toHaveAttribute("disabled");

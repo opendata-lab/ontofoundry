@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { useCallback, useContext, useEffect, useRef, useState } from "react";
+import { useLocation, useSearchParams } from "react-router-dom";
 import { modelingApi } from "../api/client";
 
 /** Mirrors the backend's ACTIVE_RUN_STATUSES; a parked run is still a run. */
@@ -11,8 +11,9 @@ const ACTIVE_TASK_STATUSES = [
   "waiting_permission",
 ];
 import type { ModelingSession, ModelingSessionSummary, SessionMode } from "../api/types";
-import { usePageActive } from "./usePageTab";
+import { PageTabContext, usePageActive } from "./usePageTab";
 import { ONTOLOGY_SAVED, type OntologySaved } from "../lib/elementInspector";
+import { NEW_SESSION_PARAM } from "../lib/pageTabs";
 
 export function useModeling(
   workspaceId: string,
@@ -20,11 +21,19 @@ export function useModeling(
   refreshOnActivate = false,
 ) {
   const pageActive = usePageActive();
+  const pageTab = useContext(PageTabContext);
+  const replaceHref = pageTab?.replaceHref;
   const wasActive = useRef(pageActive);
+  const location = useLocation();
+  const locationRef = useRef(location);
+  locationRef.current = location;
   const [params, setParams] = useSearchParams();
-  const sessionId = params.get("session");
+  const rawSession = params.get("session");
+  const isBlankSession = rawSession === NEW_SESSION_PARAM;
+  const sessionId = rawSession && !isBlankSession ? rawSession : null;
   const [session, setSession] = useState<ModelingSession | null>(null);
   const [sessions, setSessions] = useState<ModelingSessionSummary[]>([]);
+  const [createdSessionId, setCreatedSessionId] = useState<string | null>(null);
   const [error, setError] = useState("");
   const pending = useRef<Promise<ModelingSession> | null>(null);
   const [refresh, setRefresh] = useState(0);
@@ -34,7 +43,8 @@ export function useModeling(
     sessionRef.current = session;
   }, [session]);
   const select = useCallback(
-    (id: string, created = false) =>
+    (id: string, created = false) => {
+      setCreatedSessionId(created ? id : null);
       setParams(
         (p) => {
           const next = new URLSearchParams(p);
@@ -45,9 +55,31 @@ export function useModeling(
           replace: true,
           state: created ? { tabOperation: "session-created" } : null,
         },
-      ),
+      );
+    },
     [setParams],
   );
+  const clear = useCallback(() => {
+    setCreatedSessionId(null);
+    if (isBlankSession) return;
+    if (!sessionId && replaceHref) {
+      const current = locationRef.current;
+      const next = new URLSearchParams(current.search);
+      next.set("session", NEW_SESSION_PARAM);
+      next.delete("panel");
+      replaceHref(`${current.pathname}?${next.toString()}${current.hash}`);
+      return;
+    }
+    setParams(
+      (p) => {
+        const next = new URLSearchParams(p);
+        next.set("session", NEW_SESSION_PARAM);
+        next.delete("panel");
+        return next;
+      },
+      { replace: true },
+    );
+  }, [isBlankSession, sessionId, replaceHref, setParams]);
   const reload = useCallback(() => setRefresh((value) => value + 1), []);
   useEffect(() => {
     const saved = (event: Event) => {
@@ -98,12 +130,12 @@ export function useModeling(
     };
   }, [workspaceId, sessionId, enabled, refresh]);
   useEffect(() => {
-    if (!enabled || sessionId) return;
+    if (!enabled || sessionId || isBlankSession) return;
     const activeSession = sessions.find((item) =>
       ACTIVE_TASK_STATUSES.includes(item.task_status),
     );
     if (activeSession) select(activeSession.id);
-  }, [enabled, sessionId, sessions, select]);
+  }, [enabled, sessionId, isBlankSession, sessions, select]);
   useEffect(() => {
     if (
       !pageActive ||
@@ -154,7 +186,11 @@ export function useModeling(
   }, [workspaceId, sessionId, taskStatus, pageActive]);
   const create = async (title = "新的建模会话", mode: SessionMode = "model") => {
     const created = await modelingApi.create(workspaceId, title, mode);
-    if (!sessionId) setSession(created);
+    setCreatedSessionId(created.id);
+    if (!sessionId) {
+      loadedKey.current = `${workspaceId}:${created.id}:${enabled}`;
+      setSession(created);
+    }
     setSessions((list) => [
       {
         id: created.id,
@@ -166,7 +202,17 @@ export function useModeling(
       },
       ...list,
     ]);
-    select(created.id, true);
+    if (replaceHref) {
+      // Promote only the tab that started the request, without hijacking
+      // navigation if the user switched to another tab while create was in flight.
+      const current = locationRef.current;
+      const next = new URLSearchParams(current.search);
+      next.set("session", created.id);
+      const search = next.toString();
+      replaceHref(`${current.pathname}${search ? `?${search}` : ""}${current.hash}`);
+    } else {
+      select(created.id, true);
+    }
     return created;
   };
   /** The current session, created on demand in `mode`. */
@@ -186,11 +232,13 @@ export function useModeling(
     // a conversation address must use this: an address that briefly goes empty
     // reads as a switch and resets the embedded conversation.
     sessionId,
+    createdSessionId,
     setSession,
     sessions,
     error,
     setError,
     select,
+    clear,
     create,
     ensure,
     reload,

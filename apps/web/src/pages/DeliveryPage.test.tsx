@@ -13,10 +13,14 @@ const context = vi.hoisted(() => ({ workspace: {} as Workspace }));
 vi.mock("../hooks/useWorkspaceContext", () => ({
   useWorkspaceContext: () => ({ workspace: context.workspace, refresh: vi.fn() }),
 }));
-vi.mock("../hooks/usePageTab", () => ({
-  usePageTab: vi.fn(),
-  usePageActive: () => true,
-}));
+vi.mock("../hooks/usePageTab", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../hooks/usePageTab")>();
+  return {
+    ...actual,
+    usePageTab: vi.fn(),
+    usePageActive: () => true,
+  };
+});
 vi.mock("../components/publish/PublishPanel", () => ({
   PublishPanel: ({ session }: { session: ModelingSession }) => <p>发布面板 {session.title}</p>,
 }));

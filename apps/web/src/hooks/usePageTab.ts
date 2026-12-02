@@ -5,6 +5,8 @@ export const PageTabContext = createContext<{
   active: boolean;
   update: (meta: PageTabMeta) => void;
   updateElement?: (meta: PageTabMeta) => void;
+  /** Updates only this tab's address; syncs the browser URL only when this tab is active. */
+  replaceHref?: (href: string) => void;
   /** Closes this page's tab without asking; the page has already discarded its edits. */
   close?: () => void;
 } | null>(null);

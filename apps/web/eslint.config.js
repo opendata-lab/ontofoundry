@@ -106,7 +106,6 @@ export default tseslint.config(
       "src/pages/BuilderPage.tsx",
       "src/components/BuilderConversationEmpty.tsx",
       "src/components/SessionPicker.tsx",
-      "src/components/TableMaterialPicker.tsx",
       "src/pages/OntologyViewPage.tsx",
       "src/components/OntologyOverview.tsx",
       "src/components/Markdown.tsx",
@@ -122,7 +121,6 @@ export default tseslint.config(
       "src/components/WorkspaceTabs.tsx",
       "src/components/Brand.tsx",
       "src/components/AsyncState.tsx",
-      "src/components/TagList.tsx",
 
       "src/components/publish/PublishPanel.tsx",
       "src/components/publish/ConflictResolver.tsx",

@@ -659,7 +659,7 @@ async def send_message(
             agent_id=request.app.state.settings.dataagent_agent_id,
             # Plan mode is a modeling choice: the agent submits its plan and
             # waits for approval inside the same run.
-            permission_mode=(body.settings.permission_mode or "default") if mode == "model" else None,
+            permission_mode=(body.settings.permission_mode or "plan") if mode == "model" else None,
         )
         task_id = str(submitted.get("task_id") or "")
         if not task_id:

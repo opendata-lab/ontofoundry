@@ -26,7 +26,7 @@
   & .ant-form-item-label > label { height: auto; line-height: var(--leading-base); }
 }
 
-/* Builder split between conversation and right results/plan column keeps the canvas gap as drag area. */
+/* Builder split between conversation and right results column keeps the canvas gap as drag area. */
 @utility builder-splitter {
   flex: 1 1 0%;
   width: auto;
