@@ -79,3 +79,32 @@ it("automatically resumes the latest active session when the URL has none", asyn
   await waitFor(() => expect(result.current.session?.id).toBe("active"));
   expect(modelingApi.get).toHaveBeenCalledWith("w", "active");
 });
+
+it("clears the current session without immediately re-entering an active session", async () => {
+  vi.mocked(modelingApi.sessions).mockResolvedValue({
+    items: [
+      sessionSummary({
+        id: "active",
+        title: "电商核心业务本体构建",
+        task_status: "running",
+        updated_at: "2026-09-22T07:00:00Z",
+      }),
+    ],
+  });
+  vi.mocked(modelingApi.get).mockImplementation((_workspace, id) =>
+    Promise.resolve(session(id)),
+  );
+
+  const { result } = renderHook(() => useModeling("w-clear"), {
+    wrapper: ({ children }) => (
+      <MemoryRouter initialEntries={["/?session=active&panel=proposals"]}>
+        {children}
+      </MemoryRouter>
+    ),
+  });
+
+  await waitFor(() => expect(result.current.session?.id).toBe("active"));
+  act(() => result.current.clear());
+  await waitFor(() => expect(result.current.sessionId).toBeNull());
+  expect(result.current.session).toBeNull();
+});

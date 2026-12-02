@@ -105,7 +105,7 @@ def work_pack(uploads, manifest):
         ({"permission_mode": "default"}, "default"),
         ({"permission_mode": "acceptEdits"}, "acceptEdits"),
         ({"permission_mode": "bypassPermissions"}, "bypassPermissions"),
-        (None, "default"),
+        (None, "plan"),
     ],
 )
 def test_permission_mode_reaches_dataagent(client, fake_agent, settings, expected):

@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, screen } from "@testing-library/react";
+import { cleanup, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { modelingApi } from "../api/client";
 import type { ManagedMaterial, Workspace } from "../api/types";
@@ -21,26 +21,13 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 describe("document materials", () => {
-  it("distinguishes conversation requests from uploaded documents", async () => {
-    renderWithProviders(<DocumentMaterials workspace={{ id: "w", role: "admin" } as Workspace} />);
-    await screen.findByText("虚构采购说明.md");
-    expect(screen.queryByText("建模需求-2026-10-25-1646.md")).toBeNull();
-    fireEvent.mouseDown(screen.getByRole("combobox", { name: "文档来源" }));
-    fireEvent.click(await screen.findByText("对话需求", { selector: ".ant-select-item-option-content" }));
-    expect(await screen.findByText("建模需求-2026-10-25-1646.md")).toBeInTheDocument();
-    expect(screen.queryByText("虚构采购说明.md")).toBeNull();
-    expect(screen.getByText("1 个文档")).toBeInTheDocument();
-  });
-
-  it("lists uploaded documents by default and table receipts on demand", async () => {
+  it("lists only uploaded documents and hides receipt and conversation request filters", async () => {
     renderWithProviders(<DocumentMaterials workspace={{ id: "w", role: "admin" } as Workspace} />);
     expect(await screen.findByText("虚构采购说明.md")).toBeInTheDocument();
+    expect(screen.queryByText("建模需求-2026-10-25-1646.md")).toBeNull();
     expect(screen.queryByText("表结构收据 · 虚构采购库 · 2026-10-21")).toBeNull();
+    expect(screen.queryByRole("combobox", { name: "文档来源" })).toBeNull();
     expect(screen.getByText("1 个文档")).toBeInTheDocument();
-    fireEvent.mouseDown(screen.getByRole("combobox", { name: "文档来源" }));
-    fireEvent.click(await screen.findByText("表结构收据", { selector: ".ant-select-item-option-content" }));
-    expect(await screen.findByText("表结构收据 · 虚构采购库 · 2026-10-21")).toBeInTheDocument();
-    expect(screen.queryByText("虚构采购说明.md")).toBeNull();
   });
 
   it.each([

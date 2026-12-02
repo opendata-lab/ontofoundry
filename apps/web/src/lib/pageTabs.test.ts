@@ -54,6 +54,10 @@ describe("路由页签身份", () => {
     expect(s.active).toBe(release);
     s = openTab(s, base + "/builder");
     expect(s.active).toBe(first);
+    // Explicit blank new session opens a fresh builder tab instead of reusing an existing session tab.
+    s = openTab(s, base + "/builder", true, false);
+    expect(s.tabs).toHaveLength(5);
+    expect(s.tabs.find((t) => t.id === s.active)?.href).toBe(base + "/builder");
   });
   it("关闭当前页返回最近访问页，关闭其他页不改变当前页", () => {
     let s = openTab(empty(), base + "/view");

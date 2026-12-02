@@ -87,9 +87,10 @@ export function openTab(
   state: TabState,
   href: string,
   replace = false,
+  reuseSamePage = true,
 ): TabState {
   const found = state.tabs.find((t) => tabKey(t.href) === tabKey(href));
-  const reused = found ? undefined : samePage(state, href);
+  const reused = found || !reuseSamePage ? undefined : samePage(state, href);
   if (reused)
     // Keep the tab's own address: the caller syncs the URL to it.
     return {

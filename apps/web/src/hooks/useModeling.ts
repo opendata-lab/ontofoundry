@@ -10,6 +10,9 @@ const ACTIVE_TASK_STATUSES = [
   "waiting_input",
   "waiting_permission",
 ];
+// Workspaces where the user explicitly asked for a blank new conversation:
+// skip auto-resuming an active session until the user selects or creates one.
+const skipAutoResume = new Set<string>();
 import type { ModelingSession, ModelingSessionSummary, SessionMode } from "../api/types";
 import { usePageActive } from "./usePageTab";
 import { ONTOLOGY_SAVED, type OntologySaved } from "../lib/elementInspector";
@@ -34,7 +37,8 @@ export function useModeling(
     sessionRef.current = session;
   }, [session]);
   const select = useCallback(
-    (id: string, created = false) =>
+    (id: string, created = false) => {
+      skipAutoResume.delete(workspaceId);
       setParams(
         (p) => {
           const next = new URLSearchParams(p);
@@ -45,9 +49,25 @@ export function useModeling(
           replace: true,
           state: created ? { tabOperation: "session-created" } : null,
         },
-      ),
-    [setParams],
+      );
+    },
+    [setParams, workspaceId],
   );
+  const clear = useCallback(() => {
+    skipAutoResume.add(workspaceId);
+    setParams(
+      (p) => {
+        const next = new URLSearchParams(p);
+        next.delete("session");
+        next.delete("panel");
+        return next;
+      },
+      {
+        replace: true,
+        state: { tabOperation: "session-cleared" },
+      },
+    );
+  }, [setParams, workspaceId]);
   const reload = useCallback(() => setRefresh((value) => value + 1), []);
   useEffect(() => {
     const saved = (event: Event) => {
@@ -98,12 +118,12 @@ export function useModeling(
     };
   }, [workspaceId, sessionId, enabled, refresh]);
   useEffect(() => {
-    if (!enabled || sessionId) return;
+    if (!enabled || sessionId || skipAutoResume.has(workspaceId)) return;
     const activeSession = sessions.find((item) =>
       ACTIVE_TASK_STATUSES.includes(item.task_status),
     );
     if (activeSession) select(activeSession.id);
-  }, [enabled, sessionId, sessions, select]);
+  }, [enabled, sessionId, sessions, select, workspaceId]);
   useEffect(() => {
     if (
       !pageActive ||
@@ -191,6 +211,7 @@ export function useModeling(
     error,
     setError,
     select,
+    clear,
     create,
     ensure,
     reload,

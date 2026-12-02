@@ -134,15 +134,23 @@ export function WorkspaceTabs({
   // landed alongside it, leaving the previous tab on screen.
   const resyncTo = useRef<string | null>(null);
   useLayoutEffect(() => {
+    const reuseSamePage =
+      (location.state as { tabOperation?: string } | null)?.tabOperation !==
+      "session-cleared";
     setState((current) => {
-      const next = openTab(current, href, navigationType === "REPLACE");
+      const next = openTab(
+        current,
+        href,
+        navigationType === "REPLACE",
+        reuseSamePage,
+      );
       const target = next.tabs.find((t) => t.id === next.active);
       // A bare menu link that brought an open tab forward leaves the URL short
       // of that tab's address (its session); put the address back.
       resyncTo.current = target && tabKey(target.href) !== tabKey(href) ? target.href : null;
       return next;
     });
-  }, [location.key, href, navigationType]);
+  }, [location.key, location.state, href, navigationType]);
   useEffect(() => {
     const to = resyncTo.current;
     if (!to) return;
