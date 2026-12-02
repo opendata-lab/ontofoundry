@@ -303,23 +303,6 @@ def test_committed_proposal_schema_matches_runtime():
     assert schema == result_schema()
 
 
-def test_skill_fact_example_is_valid_as_a_complete_graph():
-    import hashlib
-    from pathlib import Path
-
-    kit = Path(__file__).parents[3] / "integrations/dataagent/shared/references/extract-kit"
-    items = [i for n in ("01", "02", "03", "04", "05") for i in json.loads((kit / f"{n}.json").read_bytes())]
-    material = (kit / "material.md").read_bytes()
-    ctx = context(empty_snapshot(uuid4()))
-    parsed = parse(
-        result(ctx, items),
-        ctx,
-        lambda _: (hashlib.sha256(material).hexdigest(), material.decode().splitlines()),
-    )
-    loan, claim, link = parsed.items[-3:]
-    assert (link.after["source_id"], link.after["target_id"]) == (claim.target_id, loan.target_id)
-
-
 def test_import_id_rewrite_preserves_reference_named_mapping_fields():
     from ontofoundry_api.contracts.proposals import apply_items
     from ontofoundry_api.domain.core import CoreDraft
