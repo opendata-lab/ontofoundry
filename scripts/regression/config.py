@@ -1,0 +1,189 @@
+"""Configuration loading for the OntoFoundry fixed regression suite."""
+
+from __future__ import annotations
+
+import datetime
+import os
+import secrets
+from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.parse import urlsplit
+
+ALL_CASES: tuple[str, ...] = (
+    "arch164",
+    "pure_qa",
+    "edit_single_description",
+    "olap_no_pk",
+    "doris_v2_v3_types",
+    "beyond_truncation",
+)
+
+FORBIDDEN_PORT = 8900
+
+
+def parse_env_file(path: Path) -> dict[str, str]:
+    """Read key=value pairs from a local .env file without modifying os.environ."""
+    values: dict[str, str] = {}
+    if not path.is_file():
+        return values
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        if key.startswith("ONTOFOUNDRY_OAUTH_"):
+            continue
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in {'"', "'"}:
+            val = val[1:-1]
+        values[key] = val
+    return values
+
+
+def _split_csv(raw: str | None) -> tuple[str, ...]:
+    if not raw:
+        return ()
+    return tuple(item.strip() for item in raw.split(",") if item.strip())
+
+
+def _port_of_url(url: str) -> int | None:
+    parsed = urlsplit(url)
+    return parsed.port
+
+
+@dataclass
+class RegressionConfig:
+    """All runtime parameters for one regression run.
+
+    Private dataset locations (external Doris schemas and material file path)
+    are supplied via CLI flags or environment variables so the repository never
+    stores intranet table names or private material paths.
+    """
+
+    mode: str = "auto"  # auto | legacy | simplified
+    repo_path: Path = field(default_factory=lambda: Path(__file__).resolve().parents[2])
+    git_ref: str | None = None
+    api_url: str | None = None
+    api_port: int = 18060
+    public_api_host: str = "host.docker.internal"
+    python_bin: Path | None = None
+    env_file: Path | None = None
+
+    dataagent_url: str = "http://127.0.0.1:8902"
+    dataagent_website_id: str = "ontofoundry"
+    dataagent_agent_id: str | None = None
+    dataagent_access_key: str | None = None
+    dataagent_container: str | None = "dataagent-backend-eval"
+    modeling_mcp_token: str | None = None
+
+    postgres_url: str | None = None
+    postgres_image: str = "postgres:17-alpine"
+    postgres_port: int = 15432
+
+    doris_host: str = "127.0.0.1"
+    doris_port: int = 9030
+    doris_root_user: str = "root"
+    doris_root_password: str = ""
+    doris_sql_container: str | None = "dataagent-mysql"
+    doris_sql_host: str = "host.docker.internal"
+    doris_schemas: tuple[str, ...] = ()
+    synthetic_schema: str = "of_reg_synth"
+    synthetic_filler_count: int = 120
+
+    material_path: Path | None = None
+    permission_mode: str | None = None
+    cases: tuple[str, ...] = ALL_CASES
+    poll_interval_seconds: float = 2.0
+    case_timeout_seconds: int = 1800
+
+    run_id: str = field(
+        default_factory=lambda: (
+            datetime.datetime.now(datetime.UTC).strftime("%Y%m%d-%H%M%S")
+            + "-"
+            + secrets.token_hex(3)
+        )
+    )
+    output_dir: Path | None = None
+    private_dir: Path | None = None
+    keep_env: bool = False
+    label: str = ""
+
+    def resolve_paths_and_env(self) -> None:
+        """Populate defaults from env vars and optional .env file, then validate."""
+        if self.env_file is None:
+            env_file_raw = os.environ.get("REGRESSION_ENV_FILE")
+            if env_file_raw:
+                self.env_file = Path(env_file_raw).expanduser()
+        file_env = parse_env_file(self.env_file) if self.env_file else {}
+
+        def pick(current: str | None, *keys: str) -> str | None:
+            if current:
+                return current
+            for k in keys:
+                val = os.environ.get(k) or file_env.get(k)
+                if val:
+                    return val
+            return None
+
+        self.dataagent_website_id = (
+            pick(None, "REGRESSION_DATAAGENT_WEBSITE_ID", "ONTOFOUNDRY_DATAAGENT_WEBSITE_ID")
+            or self.dataagent_website_id
+        )
+        self.dataagent_agent_id = pick(
+            self.dataagent_agent_id,
+            "REGRESSION_DATAAGENT_AGENT_ID",
+            "ONTOFOUNDRY_DATAAGENT_AGENT_ID",
+        )
+        self.dataagent_access_key = pick(
+            self.dataagent_access_key,
+            "REGRESSION_DATAAGENT_ACCESS_KEY",
+            "ONTOFOUNDRY_DATAAGENT_ACCESS_KEY",
+        )
+        self.modeling_mcp_token = pick(
+            self.modeling_mcp_token,
+            "REGRESSION_MODELING_MCP_TOKEN",
+            "ONTOFOUNDRY_MODELING_MCP_TOKEN",
+        )
+
+        if not self.doris_schemas:
+            self.doris_schemas = _split_csv(os.environ.get("REGRESSION_DORIS_SCHEMAS"))
+        if self.material_path is None:
+            mat_raw = os.environ.get("REGRESSION_MATERIAL_PATH")
+            if mat_raw:
+                self.material_path = Path(mat_raw).expanduser()
+
+        if self.python_bin is None:
+            venv_py = self.repo_path / "apps" / "api" / ".venv" / "bin" / "python"
+            self.python_bin = venv_py if venv_py.exists() else Path(os.environ.get("PYTHON", "python3"))
+
+        base_state = Path(
+            os.environ.get(
+                "REGRESSION_STATE_DIR",
+                str(Path.home() / ".local" / "share" / "ontofoundry-regression"),
+            )
+        ).expanduser()
+        if self.private_dir is None:
+            self.private_dir = base_state / self.run_id / "raw"
+        if self.output_dir is None:
+            self.output_dir = base_state / self.run_id / "report"
+
+        self.validate()
+
+    def validate(self) -> None:
+        if self.mode not in {"auto", "legacy", "simplified"}:
+            raise ValueError(f"Unsupported mode: {self.mode}")
+        if self.api_port == FORBIDDEN_PORT:
+            raise ValueError(f"Refusing to run OntoFoundry API on forbidden port {FORBIDDEN_PORT}")
+        if self.api_url and _port_of_url(self.api_url) == FORBIDDEN_PORT:
+            raise ValueError(f"Refusing to target forbidden port {FORBIDDEN_PORT} in api_url")
+        if _port_of_url(self.dataagent_url) == FORBIDDEN_PORT:
+            raise ValueError(
+                f"Refusing to target forbidden DataAgent port {FORBIDDEN_PORT}; "
+                "use an isolated eval port such as 8902"
+            )
+        unknown = [c for c in self.cases if c not in ALL_CASES]
+        if unknown:
+            raise ValueError(f"Unknown regression case(s): {unknown}; valid: {ALL_CASES}")
+        if self.material_path is not None and not self.material_path.is_file():
+            raise FileNotFoundError(f"Material file not found: {self.material_path}")

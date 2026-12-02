@@ -1,0 +1,96 @@
+# 固定建模回归集
+
+本目录提供一套**一条命令可重放**的建模回归套件，用于对比旧架构（`v0.6.0`：工作包 + 沙箱脚本 + 待审批次）与简化后架构（会话级建模 MCP + 草稿直写）在同等数据集与场景下的表现。
+
+## 隐私与隔离约定
+
+- 仓库内**不包含**任何真实内网表名、真实材料内容或访问凭据。
+- 164 表 Doris 模拟的库名清单与外部材料文件通过环境变量或命令行参数传入；5 个专项用例使用完全虚构的临时库 `of_reg_synth`（运行结束后自动删除）。
+- 原始对话、提案批次与服务端日志写入本机仓库外目录（默认 `~/.local/share/ontofoundry-regression/<run_id>/raw`，权限 `0700`）；输出报告（`report.json`、`report.md`）只包含聚合指标，不含真实表名或凭据。
+- 禁止使用 `:8900`（脚本会直接拒绝以 `:8900` 作为平台或 DataAgent 端口）。默认在独立端口 `:18060` 启动临时平台 API，并用独立临时 PostgreSQL 容器（`:15432`）和临时只读 Doris 账号，运行后自动清理。
+
+## 回归用例清单
+
+| 用例 | 说明 | 核心记录指标 |
+| --- | --- | --- |
+| `arch164` | 164 表 Doris 模拟 + 外部 Ossie 材料全量建模 | 回合数、耗时、工具调用数、修改数、快照列识别、物理关联、单次写调用最长耗时、临时脚本数 |
+| `pure_qa` | 对已有「交付工单」本体纯提问诊断，要求零写入 | 回合数、写入/提案数（应为 0）、回复非空、单次写调用耗时 |
+| `edit_single_description` | 仅修改「交付工单」一条对象说明 | 回合数、写调用次数（目标 1 次）、说明是否更新、无关修改数（应为 0） |
+| `olap_no_pk` | 无 DDL 主键的 Doris `DUPLICATE KEY` OLAP 表（`fact_service_event_dup`） | 同步主键为空、建模产出与逻辑键提示、是否无报错完成 |
+| `doris_v2_v3_types` | 含 Doris v2/v3 类型（`DATEV2`/`DATETIMEV2`/`DECIMALV3`/`LARGEINT`/`STRING`）的宽表（`dim_release_metric_v3`） | 同步列类型、属性映射数、类型核验/接受问题数 |
+| `beyond_truncation` | 超过旧版 6 KB 表清单截断位置的目标表（`zz_capacity_audit_daily`） | 同步表总数（≥121 或 165）、目标表是否成功找到并建模、快照列 `ds` 识别 |
+
+## 前置准备
+
+1. **启动本地 Doris 模拟**（如使用 164 表模拟，先在本地 Doris 目录设置 Docker VM 内核参数并原地启动现有 FE/BE 容器，勿重建 BE 卷以免清空 tablet）：
+   ```bash
+   docker run --rm --privileged --pid=host alpine:3 nsenter -t 1 -m -u -n -i sh -c 'sysctl -qw vm.max_map_count=2000000; swapoff -a'
+   docker start <doris-fe-container> <doris-be-container>
+   ```
+2. **确认隔离评估用 DataAgent**（如 `:8902`）已启动并安装了对应版本的技能/MCP 配置。
+3. **检查环境就绪**：
+   ```bash
+   python3 scripts/regression/run_regression.py check-env \
+     --dataagent-url http://127.0.0.1:8902 \
+     --env-file /path/to/ontofoundry-api.env \
+     --doris-schemas "$REGRESSION_DORIS_SCHEMAS" \
+     --material "$REGRESSION_MATERIAL_PATH"
+   ```
+
+## 一条命令运行
+
+### 1. 在 `v0.6.0` 上跑基线（旧架构）
+
+```bash
+python3 scripts/regression/run_regression.py run \
+  --git-ref v0.6.0 \
+  --label v0.6.0-baseline \
+  --api-port 18060 \
+  --dataagent-url http://127.0.0.1:8902 \
+  --env-file /path/to/ontofoundry-api.env \
+  --doris-schemas "$REGRESSION_DORIS_SCHEMAS" \
+  --material "$REGRESSION_MATERIAL_PATH"
+```
+
+### 2. 在简化架构分支上复跑（新版 MCP）
+
+```bash
+python3 scripts/regression/run_regression.py run \
+  --git-ref HEAD \
+  --label simplify-candidate \
+  --api-port 18061 \
+  --dataagent-url http://127.0.0.1:8902 \
+  --env-file /path/to/ontofoundry-api.env \
+  --modeling-mcp-token "$ONTOFOUNDRY_MODELING_MCP_TOKEN" \
+  --permission-mode acceptEdits \
+  --doris-schemas "$REGRESSION_DORIS_SCHEMAS" \
+  --material "$REGRESSION_MATERIAL_PATH"
+```
+
+### 3. 只跑 5 个合成用例（不依赖 164 表外部模拟）
+
+```bash
+python3 scripts/regression/run_regression.py run \
+  --git-ref HEAD \
+  --cases pure_qa,edit_single_description,olap_no_pk,doris_v2_v3_types,beyond_truncation \
+  --env-file /path/to/ontofoundry-api.env
+```
+
+> 当未提供 `--doris-schemas` 时，`beyond_truncation` 会自动在 `of_reg_synth` 中生成 120 张合成占位表，确保同步表清单总字节数超过旧版 6 KB 截断阈值。
+
+## 常用环境变量
+
+| 变量 | 说明 |
+| --- | --- |
+| `REGRESSION_ENV_FILE` | 读取 `ONTOFOUNDRY_DATAAGENT_*` 配置的 `.env` 文件路径 |
+| `REGRESSION_DORIS_SCHEMAS` | 164 表 Doris 模拟的库名列表（逗号分隔） |
+| `REGRESSION_MATERIAL_PATH` | 164 表模拟对应的本地 Ossie 材料文件路径 |
+| `REGRESSION_DATAAGENT_URL` | 隔离评估用 DataAgent 地址（默认 `http://127.0.0.1:8902`） |
+| `REGRESSION_MODELING_MCP_TOKEN` | 新版建模 MCP 专用令牌 |
+| `REGRESSION_STATE_DIR` | 原始产物与报告输出根目录（默认 `~/.local/share/ontofoundry-regression`） |
+
+## 单元测试
+
+```bash
+apps/api/.venv/bin/python -m pytest scripts/regression/tests
+```
