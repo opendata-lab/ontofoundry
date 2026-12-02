@@ -24,6 +24,7 @@ import shutil
 import signal
 import subprocess
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -40,12 +41,20 @@ from .doris_fixtures import (
     DorisClient,
 )
 from .metrics import (
+    compute_import_and_agent_metrics,
     compute_live_write_duration,
+    evaluate_doris_v2_v3_types,
+    evaluate_edit_single_description,
+    evaluate_olap_no_pk,
+    extract_event_write_durations,
     extract_ontology_metrics,
     merge_conversation_metrics,
     parse_api_log_write_durations,
     parse_conversation_metrics,
     render_markdown_report,
+    sanitize_data,
+    select_max_write_duration,
+    summarize_report,
 )
 
 APPROVE_TEXT = "可以，按计划继续。"
@@ -126,20 +135,22 @@ class IsolatedRuntime:
         self.temp_worktree: Path | None = None
         self.ro_user: str | None = None
         self.ro_password: str | None = None
+        self.ro_grants: str | None = None
         self.synthetic_created = False
         self.commit: str = "unknown"
         self.alembic_version: str | None = None
 
     def start(self) -> tuple[str, dict[str, Any]]:
         assert self.cfg.private_dir is not None
+        assert self.cfg.synthetic_schema is not None
         self.cfg.private_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(self.cfg.private_dir, 0o700)
 
-        meta: dict[str, Any] = {}
+        raw_meta: dict[str, Any] = {}
 
         # 1. Verify Doris BE alive
         doris_health = self.doris.verify_alive()
-        meta["doris"] = doris_health
+        raw_meta["doris"] = doris_health
         if not doris_health["backend_alive"]:
             raise RuntimeError(
                 "Doris BE is not alive (`SHOW BACKENDS` did not report Alive: true). "
@@ -153,9 +164,9 @@ class IsolatedRuntime:
             filler_n = self.cfg.synthetic_filler_count if need_filler else 0
             synth_tables = self.doris.setup_synthetic_schema(self.cfg.synthetic_schema, filler_count=filler_n)
             self.synthetic_created = True
-            meta["synthetic_schema"] = self.cfg.synthetic_schema
-            meta["synthetic_table_count"] = len(synth_tables)
-            self.log("setup", f"Created synthetic Doris schema `{self.cfg.synthetic_schema}` ({len(synth_tables)} tables)")
+            raw_meta["synthetic_schema"] = self.cfg.synthetic_schema
+            raw_meta["synthetic_table_count"] = len(synth_tables)
+            self.log("setup", f"Created synthetic Doris schema ({len(synth_tables)} tables)")
 
         # 3. Create explicitly read-only Doris user covering configured + synthetic schemas
         grant_schemas = list(self.cfg.doris_schemas)
@@ -166,16 +177,20 @@ class IsolatedRuntime:
         self.ro_user = f"of_reg_{secrets.token_hex(4)}"
         self.ro_password = secrets.token_hex(16)
         grants_out = self.doris.create_readonly_user(self.ro_user, self.ro_password, tuple(grant_schemas))
-        meta["doris_ro_user"] = self.ro_user
-        meta["doris_ro_grants"] = grants_out
-        self.log("setup", f"Created read-only Doris user `{self.ro_user}` on schemas {grant_schemas}")
+        self.ro_grants = grants_out
+        raw_meta["doris_ro_user"] = self.ro_user
+        raw_meta["doris_ro_grants"] = grants_out
+        raw_meta["doris_schema_count"] = len(grant_schemas)
+        raw_meta["external_schema_count"] = len(self.cfg.doris_schemas)
+        self.log("setup", f"Created read-only Doris user covering {len(grant_schemas)} schema(s)")
 
         # 4. External API URL vs isolated local API
         if self.cfg.api_url:
-            meta["api_url"] = self.cfg.api_url
+            raw_meta["api_url"] = self.cfg.api_url
             self.commit = self._git_rev(self.cfg.repo_path)
-            meta["commit"] = self.commit
-            return self.cfg.api_url, meta
+            raw_meta["commit"] = self.commit
+            self._save_private_setup(raw_meta)
+            return self.cfg.api_url, self._sanitize_setup(raw_meta, external_api=True)
 
         code_root = self.cfg.repo_path
         if self.cfg.git_ref:
@@ -205,8 +220,8 @@ class IsolatedRuntime:
             self.log("setup", f"Checked out isolated worktree at git ref `{self.cfg.git_ref}`")
 
         self.commit = self._git_rev(code_root)
-        meta["commit"] = self.commit
-        meta["git_ref"] = self.cfg.git_ref
+        raw_meta["commit"] = self.commit
+        raw_meta["git_ref"] = self.cfg.git_ref
 
         # 5. Disposable PostgreSQL container (if postgres_url not given)
         pg_url = self.cfg.postgres_url
@@ -247,8 +262,8 @@ class IsolatedRuntime:
             else:
                 raise RuntimeError(f"Disposable Postgres container {self.pg_container} failed to become ready")
             pg_url = f"postgresql+psycopg://of_reg:{pg_pass}@127.0.0.1:{self.cfg.postgres_port}/of_reg"
-            meta["postgres_container"] = self.pg_container
-            meta["postgres_port"] = self.cfg.postgres_port
+            raw_meta["postgres_container"] = self.pg_container
+            raw_meta["postgres_port"] = self.cfg.postgres_port
             self.log("setup", f"Started disposable Postgres container `{self.pg_container}` on :{self.cfg.postgres_port}")
 
         # 6. Run Alembic migrations
@@ -300,7 +315,7 @@ class IsolatedRuntime:
                 text=True,
             ).strip()
             self.alembic_version = ver
-            meta["alembic_version"] = ver
+            raw_meta["alembic_version"] = ver
 
         # 7. Launch uvicorn on isolated port
         self.api_log_path = self.cfg.private_dir / "api.log"
@@ -339,8 +354,8 @@ class IsolatedRuntime:
         else:
             raise RuntimeError(f"Isolated OntoFoundry API on :{self.cfg.api_port} failed to become healthy")
 
-        meta["api_url"] = api_url
-        meta["api_port"] = self.cfg.api_port
+        raw_meta["api_url"] = api_url
+        raw_meta["api_port"] = self.cfg.api_port
         self.log("setup", f"Started OntoFoundry API on :{self.cfg.api_port} (commit={self.commit[:12]}, alembic={self.alembic_version})")
 
         # 8. Verify container-to-host callback reachability if DataAgent runs in Docker
@@ -366,8 +381,38 @@ class IsolatedRuntime:
                     f"Container {self.cfg.dataagent_container} cannot reach callback "
                     f"http://{self.cfg.public_api_host}:{self.cfg.api_port}/healthz: {cb_proc.stderr.strip()}"
                 )
-            meta["container_callback_status"] = int(cb_proc.stdout.strip())
-        return api_url, meta
+            raw_meta["container_callback_status"] = int(cb_proc.stdout.strip())
+        self._save_private_setup(raw_meta)
+        return api_url, self._sanitize_setup(raw_meta, external_api=False)
+
+    def _save_private_setup(self, raw_meta: dict[str, Any]) -> None:
+        assert self.cfg.private_dir is not None
+        (self.cfg.private_dir / "setup-raw.json").write_text(
+            json.dumps(raw_meta, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+    @staticmethod
+    def _sanitize_setup(raw_meta: dict[str, Any], *, external_api: bool) -> dict[str, Any]:
+        """Return strictly whitelisted setup metadata safe for the shareable report directory."""
+        safe: dict[str, Any] = {
+            "doris": raw_meta.get("doris"),
+            "doris_schema_count": raw_meta.get("doris_schema_count", 0),
+            "external_schema_count": raw_meta.get("external_schema_count", 0),
+            "doris_ro_user_created": bool(raw_meta.get("doris_ro_user")),
+            "external_api": external_api,
+            "commit": raw_meta.get("commit"),
+        }
+        if "synthetic_table_count" in raw_meta:
+            safe["synthetic_table_count"] = raw_meta["synthetic_table_count"]
+        if "api_port" in raw_meta:
+            safe["api_port"] = raw_meta["api_port"]
+        if "postgres_port" in raw_meta:
+            safe["postgres_port"] = raw_meta["postgres_port"]
+        if "alembic_version" in raw_meta:
+            safe["alembic_version"] = raw_meta["alembic_version"]
+        if "container_callback_status" in raw_meta:
+            safe["container_callback_status"] = raw_meta["container_callback_status"]
+        return safe
 
     def stop(self) -> None:
         if self.cfg.keep_env:
@@ -389,11 +434,11 @@ class IsolatedRuntime:
                 self.doris.drop_user(self.ro_user)
             except RuntimeError as exc:
                 self.log("cleanup", f"Warning dropping Doris user {self.ro_user}: {exc}")
-        if self.synthetic_created:
+        if self.synthetic_created and self.cfg.synthetic_schema:
             try:
                 self.doris.drop_synthetic_schema(self.cfg.synthetic_schema)
             except RuntimeError as exc:
-                self.log("cleanup", f"Warning dropping synthetic schema {self.cfg.synthetic_schema}: {exc}")
+                self.log("cleanup", f"Warning dropping synthetic schema: {exc}")
         if self.temp_worktree and self.temp_worktree.exists():
             subprocess.run(
                 ["git", "-C", str(self.cfg.repo_path), "worktree", "remove", "--force", str(self.temp_worktree)],
@@ -428,11 +473,91 @@ class RegressionRunner:
 
     def log(self, step: str, note: str) -> None:
         line = f"{now_utc():%Y-%m-%d %H:%M:%S} [{step}] {note}"
-        assert self.cfg.output_dir is not None
-        self.cfg.output_dir.mkdir(parents=True, exist_ok=True)
-        with (self.cfg.output_dir / "progress.log").open("a", encoding="utf-8") as fh:
+        assert self.cfg.private_dir is not None
+        self.cfg.private_dir.mkdir(parents=True, exist_ok=True)
+        with (self.cfg.private_dir / "progress.log").open("a", encoding="utf-8") as fh:
             fh.write(line + "\n")
         print(line, flush=True)
+
+    def _sensitive_tokens(self, runtime: IsolatedRuntime | None = None) -> tuple[str, ...]:
+        tokens: list[str] = list(self.cfg.doris_schemas)
+        if self.cfg.synthetic_schema:
+            tokens.append(self.cfg.synthetic_schema)
+        if self.cfg.material_path is not None:
+            tokens.append(str(self.cfg.material_path))
+            tokens.append(self.cfg.material_path.name)
+        if self.cfg.expected_checklist_path is not None:
+            tokens.append(str(self.cfg.expected_checklist_path))
+            tokens.append(self.cfg.expected_checklist_path.name)
+        if self.cfg.env_file is not None:
+            tokens.append(str(self.cfg.env_file))
+        if self.cfg.private_dir is not None:
+            tokens.append(str(self.cfg.private_dir))
+        if self.cfg.output_dir is not None:
+            tokens.append(str(self.cfg.output_dir))
+        if runtime is not None:
+            if runtime.ro_user:
+                tokens.append(runtime.ro_user)
+            if runtime.ro_password:
+                tokens.append(runtime.ro_password)
+            if runtime.ro_grants:
+                tokens.append(runtime.ro_grants)
+        return tuple(t for t in tokens if t)
+
+    def _fetch_unpublished_changes(
+        self,
+        api: ApiClient,
+        session_path: str,
+        *,
+        raw_prefix: str | None = None,
+    ) -> tuple[int | None, bool, list[dict[str, Any]]]:
+        """Fetch paginated `GET .../unpublished-changes` per Workstream A contract.
+
+        Returns `(total_count, available, all_items)`. When the endpoint fails or is
+        unavailable, returns `(None, False, [])` and never falls back to draft counts.
+        """
+        all_items: list[dict[str, Any]] = []
+        pages: list[dict[str, Any]] = []
+        reported_total: int | None = None
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+
+        for _ in range(200):
+            params: dict[str, str] = {"limit": "200"}
+            if cursor:
+                params["cursor"] = cursor
+            qs = urllib.parse.urlencode(params)
+            try:
+                page = api.request(f"{session_path}/unpublished-changes?{qs}")
+            except ApiHttpError:
+                return None, False, []
+            if isinstance(page, dict):
+                pages.append(page)
+                items = page.get("items") or []
+                if isinstance(items, list):
+                    all_items.extend(items)
+                if reported_total is None:
+                    for key in ("total", "total_active", "total_count"):
+                        val = page.get(key)
+                        if isinstance(val, int) and not isinstance(val, bool):
+                            reported_total = val
+                            break
+                next_cursor = page.get("next_cursor")
+                if not next_cursor or str(next_cursor) in seen_cursors:
+                    break
+                cursor = str(next_cursor)
+                seen_cursors.add(cursor)
+            elif isinstance(page, list):
+                all_items.extend(page)
+                break
+            else:
+                return None, False, []
+
+        if raw_prefix and self.cfg.private_dir is not None:
+            self._save_raw(f"{raw_prefix}-unpublished-changes.json", {"pages": pages, "total_items": len(all_items)})
+
+        total = reported_total if (reported_total is not None and reported_total >= len(all_items)) else len(all_items)
+        return total, True, all_items
 
     def _save_raw(self, name: str, data: Any) -> Path:
         assert self.cfg.private_dir is not None
@@ -804,7 +929,7 @@ class RegressionRunner:
             prompt=prompt,
             attachments=attachments,
         )
-        if not auto_approve_plan:
+        if not auto_approve_plan or phase1.get("status") != "finished":
             return phase1
 
         reply_text = str(phase1.get("_reply_text") or "")
@@ -836,6 +961,7 @@ class RegressionRunner:
             **phase2,
             "started_at": phase1["started_at"],
             "wall_seconds": round(phase1["wall_seconds"] + phase2["wall_seconds"], 3),
+            "timed_out": bool(phase1.get("timed_out") or phase2.get("timed_out")),
             "question_cards_answered": phase1["question_cards_answered"] + phase2["question_cards_answered"],
             "conversation": merged_conv,
             "max_write_call_seconds": max(write_durations) if write_durations else None,
@@ -844,6 +970,47 @@ class RegressionRunner:
                 {"phase": "execute", "wall_seconds": phase2["wall_seconds"], "turns": phase2["conversation"]["turns"]},
             ],
         }
+
+    @staticmethod
+    def _extract_terminal_statuses(
+        session: dict[str, Any],
+        conv: dict[str, Any],
+        current_msgs: list[dict[str, Any]],
+        tid: str,
+    ) -> tuple[str | None, str | None, str | None]:
+        """Return `(run_status, record_terminal_status, session_task_status)` scoped to `tid`."""
+        terminal = {"finished", "failed", "cancelled"}
+        run_obj = conv.get("run") if isinstance(conv.get("run"), dict) else None
+        run_status: str | None = None
+        if run_obj and str(run_obj.get("task_id") or "") == str(tid):
+            raw_rs = str(run_obj.get("status") or "").strip().lower()
+            if raw_rs == "error":
+                raw_rs = "failed"
+            run_status = raw_rs or None
+
+        record_status: str | None = None
+        for msg in current_msgs:
+            for rec in msg.get("records") or []:
+                et = rec.get("event_type")
+                if et == "run.failed":
+                    record_status = "failed"
+                elif et == "run.cancelled" and record_status != "failed":
+                    record_status = "cancelled"
+                elif et == "run.completed" and record_status is None:
+                    ts = str((rec.get("data") or {}).get("terminal_status") or "").strip().lower()
+                    if ts in {"failed", "error"}:
+                        record_status = "failed"
+                    elif ts == "cancelled":
+                        record_status = "cancelled"
+                    else:
+                        record_status = "finished"
+
+        sess_tid = session.get("dataagent_task_id")
+        raw_ts = str(session.get("task_status") or "").strip().lower() if (sess_tid in (None, "", tid)) else ""
+        if raw_ts == "error":
+            raw_ts = "failed"
+        task_status = raw_ts if raw_ts in terminal else (raw_ts or None)
+        return run_status, record_status, task_status
 
     def _run_single_turn(
         self,
@@ -873,12 +1040,14 @@ class RegressionRunner:
         answered_ids: set[str] = set()
         cards_log: list[dict[str, Any]] = []
         observed_spans: dict[str, dict[str, float]] = {}
-        last_progress: tuple[Any, int] | None = None
+        last_progress: tuple[Any, Any, int] | None = None
         deadline = time.monotonic() + self.cfg.case_timeout_seconds
+        terminal_set = {"finished", "failed", "cancelled"}
 
         session: dict[str, Any] = {}
         conv: dict[str, Any] = {}
         current_msgs: list[dict[str, Any]] = []
+        timed_out = True
 
         while time.monotonic() < deadline:
             session = api.request(sp)
@@ -887,18 +1056,15 @@ class RegressionRunner:
             now_mono = time.monotonic()
 
             # Track live tool_started / tool_completed times and auto-answer interaction cards.
-            terminal_record_seen = False
             turns = 0
             for msg in current_msgs:
                 for rec in msg.get("records") or []:
                     et = rec.get("event_type")
                     if et == "turn.started":
                         turns += 1
-                    elif et in {"run.completed", "run.failed", "run.cancelled"}:
-                        terminal_record_seen = True
                     elif et in {"tool.started", "tool.completed"}:
                         data = rec.get("data") or {}
-                        cid = data.get("tool_call_id")
+                        cid = data.get("tool_call_id") or data.get("tool_id")
                         if cid:
                             span = observed_spans.setdefault(str(cid), {})
                             key = "started" if et == "tool.started" else "completed"
@@ -949,21 +1115,27 @@ class RegressionRunner:
                         cards_log.append({"kind": "permission", "request_id": req_id})
                         self.log(case_name, f"Approved permission/plan card #{len(cards_log)}")
 
-            task_status = session.get("task_status")
-            progress = (task_status, turns)
+            run_status, record_status, task_status = self._extract_terminal_statuses(session, conv, current_msgs, tid)
+            progress = (task_status, run_status, turns)
             if progress != last_progress:
                 elapsed = (now_utc() - started).total_seconds()
-                self.log(case_name, f"status={task_status} turns={turns} elapsed={elapsed:.1f}s")
+                self.log(case_name, f"task_status={task_status} run_status={run_status} turns={turns} elapsed={elapsed:.1f}s")
                 last_progress = progress
 
-            if task_status in {"finished", "failed", "cancelled"}:
-                break
-            if mode == "simplified" and terminal_record_seen and task_status in {None, "", "idle", "finished"}:
-                break
+            if mode == "legacy":
+                if task_status in terminal_set or (
+                    task_status is None and (run_status in terminal_set or record_status in terminal_set)
+                ):
+                    timed_out = False
+                    break
+            else:
+                if run_status in terminal_set or record_status in terminal_set or task_status in terminal_set:
+                    timed_out = False
+                    break
             time.sleep(self.cfg.poll_interval_seconds)
 
         ended = now_utc()
-        # Re-read session once more after terminal status to ensure settled state.
+        # Re-read session once more after loop to ensure settled state.
         session = api.request(sp)
         conv = api.request(sp + "/agent-conversation")
         current_msgs = [m for m in (conv.get("messages") or []) if m.get("task_id") == tid]
@@ -972,8 +1144,30 @@ class RegressionRunner:
         self._save_raw(f"{case_name}{phase_suffix}-session.json", session)
         self._save_raw(f"{case_name}{phase_suffix}-cards.json", cards_log)
 
-        conv_metrics = parse_conversation_metrics({**conv, "messages": current_msgs}, task_id=tid)
+        run_status, record_status, task_status = self._extract_terminal_statuses(session, conv, current_msgs, tid)
+        if timed_out:
+            final_status = "timeout"
+        elif "failed" in {run_status, record_status, task_status}:
+            final_status = "failed"
+        elif "cancelled" in {run_status, record_status, task_status}:
+            final_status = "cancelled"
+        elif mode == "simplified":
+            final_status = (
+                run_status
+                if run_status in terminal_set
+                else (record_status or (task_status if task_status in terminal_set else None) or "unknown")
+            )
+        else:
+            final_status = (
+                task_status
+                if task_status in terminal_set
+                else (run_status if run_status in terminal_set else (record_status or "unknown"))
+            )
+
+        conv_slice = {**conv, "messages": current_msgs}
+        conv_metrics = parse_conversation_metrics(conv_slice, task_id=tid)
         reply_text = conv_metrics.pop("_reply_text", "")
+        event_timing = extract_event_write_durations(conv_slice, task_id=tid)
         api_log_metrics = parse_api_log_write_durations(
             runtime.api_log_path,
             started_at=started,
@@ -981,35 +1175,52 @@ class RegressionRunner:
             session_id=session_id,
         )
         live_max_write = compute_live_write_duration(observed_spans, conv_metrics["write_tool_call_ids"])
-        max_write = api_log_metrics["max_write_call_seconds"]
-        if max_write is None:
-            max_write = live_max_write
+        max_write, timing_source = select_max_write_duration(
+            mode,
+            event_timing=event_timing,
+            api_log_timing=api_log_metrics,
+            live_max_seconds=live_max_write,
+        )
 
         # Fetch batch / draft / changes depending on mode
-        batch: dict[str, Any] | None = None
+        import_batch: dict[str, Any] | None = None
+        agent_batch: dict[str, Any] | None = None
         batches_list: list[dict[str, Any]] = []
-        changes_list: list[dict[str, Any]] | None = None
+        unpublished_count: int | None = None
+        unpublished_available = True
         if mode == "legacy":
             raw_batches = api.request(sp + "/proposal-batches")
             batches_list = raw_batches.get("items", []) if isinstance(raw_batches, dict) else list(raw_batches or [])
             self._save_raw(f"{case_name}{phase_suffix}-batches.json", raw_batches)
-            if session.get("latest_batch_id"):
-                batch = api.request(sp + "/proposal-batches/" + session["latest_batch_id"])
-                self._save_raw(f"{case_name}{phase_suffix}-batch.json", batch)
+            import_entries = [
+                b for b in batches_list if ((b.get("producer") or {}).get("kind") == "import")
+            ]
+            agent_entries = [
+                b for b in batches_list if ((b.get("producer") or {}).get("kind") != "import")
+            ]
+            if import_entries:
+                import_batch = api.request(sp + "/proposal-batches/" + import_entries[-1]["id"])
+                self._save_raw(f"{case_name}{phase_suffix}-import-batch.json", import_batch)
+            if agent_entries:
+                # Prefer session.latest_batch_id if it belongs to an agent batch; otherwise latest agent entry.
+                latest_id = session.get("latest_batch_id")
+                chosen_agent_id = (
+                    latest_id
+                    if latest_id and any(b.get("id") == latest_id for b in agent_entries)
+                    else agent_entries[-1]["id"]
+                )
+                agent_batch = api.request(sp + "/proposal-batches/" + chosen_agent_id)
+                self._save_raw(f"{case_name}{phase_suffix}-batch.json", agent_batch)
         else:
-            for endpoint in ("/changes", "/change-events"):
-                try:
-                    raw_changes = api.request(sp + endpoint)
-                    changes_list = raw_changes.get("items", []) if isinstance(raw_changes, dict) else list(raw_changes or [])
-                    self._save_raw(f"{case_name}{phase_suffix}-changes.json", raw_changes)
-                    break
-                except ApiHttpError:
-                    continue
+            unpublished_count, unpublished_available, _ = self._fetch_unpublished_changes(
+                api, sp, raw_prefix=f"{case_name}{phase_suffix}"
+            )
 
         ontology_metrics = extract_ontology_metrics(
-            batch=batch if mode == "legacy" else None,
+            batch=(agent_batch if agent_batch is not None else {"items": []}) if mode == "legacy" else None,
             draft=session.get("draft") if mode != "legacy" else None,
-            changes=changes_list,
+            changes_count=unpublished_count if mode != "legacy" else None,
+            changes_available=unpublished_available if mode != "legacy" else True,
         )
 
         return {
@@ -1019,7 +1230,9 @@ class RegressionRunner:
             "started_at": started.isoformat(),
             "ended_at": ended.isoformat(),
             "wall_seconds": round((ended - started).total_seconds(), 3),
-            "status": session.get("task_status") or "finished",
+            "status": final_status,
+            "timed_out": timed_out,
+            "run_status": run_status,
             "result_state": session.get("result_state"),
             "result_warnings": session.get("result_warnings") or [],
             "question_cards_answered": len(cards_log),
@@ -1028,14 +1241,21 @@ class RegressionRunner:
             "ontology": ontology_metrics,
             "max_write_call_seconds": max_write,
             "write_timing_detail": {
+                "selected_source": timing_source,
+                "event_timing": event_timing,
                 "api_log": api_log_metrics,
                 "live_poll_max_seconds": live_max_write,
+                "incomplete_write_call_ids": event_timing.get("incomplete_write_call_ids") or [],
             },
             "_reply_text": reply_text,
-            "_batch": batch,
+            "_batch": agent_batch,
+            "_agent_batch": agent_batch,
+            "_import_batch": import_batch,
             "_batches": batches_list,
             "_session": session,
             "_current_msgs": current_msgs,
+            "_unpublished_changes_count": unpublished_count,
+            "_unpublished_changes_available": unpublished_available,
         }
 
     def _run_legacy_accept_and_preview(
@@ -1065,6 +1285,7 @@ class RegressionRunner:
             "pending_before_accept": len(pending_items),
             "pre_acceptance_issues_count": len(pre_issues),
             "pre_acceptance_issue_samples": pre_issues[:5],
+            "_pre_acceptance_issues": pre_issues,
             "accepted_count": 0,
             "still_pending_count": len(pending_items),
             "decision_error": None,
@@ -1119,7 +1340,9 @@ class RegressionRunner:
             self._save_raw(f"{case_name}-publish-preview.json", preview)
             out["publish_preview_ok"] = True
             if isinstance(preview, dict):
-                out["publish_definition_issues"] = len(preview.get("definition_issues") or [])
+                def_issues = list(preview.get("definition_issues") or [])
+                out["publish_definition_issues"] = len(def_issues)
+                out["publish_definition_issue_messages"] = [str(x) for x in def_issues[:10]]
         except ApiHttpError as exc:
             out["publish_preview_error"] = f"HTTP {exc.status_code}: {exc.detail[:300]}"
         return out
@@ -1134,7 +1357,7 @@ class RegressionRunner:
         sp = f"/api/v1/workspaces/{ws_id}/sessions/{session_id}"
         session = api.request(sp)
         out: dict[str, Any] = {"pre_publish_issues": None, "publish_preview_ok": False, "publish_preview_error": None}
-        for path in ("/pre-publish-issues", "/publish-issues"):
+        for path in ("/publish-issues", "/pre-publish-issues"):
             try:
                 issues = api.request(sp + path)
                 self._save_raw(f"{case_name}-pre-publish-issues.json", issues)
@@ -1154,16 +1377,71 @@ class RegressionRunner:
             self._save_raw(f"{case_name}-publish-preview.json", preview)
             out["publish_preview_ok"] = True
             if isinstance(preview, dict):
-                out["publish_definition_issues"] = len(preview.get("definition_issues") or [])
+                def_issues = list(preview.get("definition_issues") or [])
+                out["publish_definition_issues"] = len(def_issues)
+                out["publish_definition_issue_messages"] = [str(x) for x in def_issues[:10]]
         except ApiHttpError as exc:
             out["publish_preview_error"] = f"HTTP {exc.status_code}: {exc.detail[:300]}"
         return out
 
+    @staticmethod
+    def _strip_private_keys(obj: Any) -> Any:
+        if isinstance(obj, dict):
+            return {k: RegressionRunner._strip_private_keys(v) for k, v in obj.items() if not str(k).startswith("_")}
+        if isinstance(obj, list):
+            return [RegressionRunner._strip_private_keys(v) for v in obj]
+        return obj
+
     def _finalize_case(self, raw_result: dict[str, Any], *, notes: list[str], checks: dict[str, Any]) -> dict[str, Any]:
-        cleaned = {k: v for k, v in raw_result.items() if not k.startswith("_")}
-        cleaned["checks"] = checks
+        cleaned = self._strip_private_keys(raw_result)
+        cleaned["checks"] = self._strip_private_keys(checks)
         cleaned["notes"] = notes
         return cleaned
+
+    def _load_expected_checklist(self) -> dict[str, Any] | None:
+        if self.cfg.expected_checklist_path is None:
+            return None
+        return json.loads(self.cfg.expected_checklist_path.read_text(encoding="utf-8"))
+
+    def _run_simplified_explicit_import(
+        self,
+        api: ApiClient,
+        ws_id: str,
+        material_path: Path,
+    ) -> tuple[dict[str, Any] | None, str | None, bool]:
+        """Try explicit Ossie import preview + confirm in simplified mode.
+
+        Returns `(session, material_id, import_performed)`. Falls back cleanly to
+        `(None, None, False)` when the file is not an Ossie document or the endpoint
+        is unavailable.
+        """
+        if not material_path.name.endswith(".ossie.json"):
+            return None, None, False
+        mat_name = urllib.parse.quote(material_path.name)
+        try:
+            preview = api.request(
+                f"/api/v1/workspaces/{ws_id}/imports/ossie-0.2?name={mat_name}",
+                raw=material_path.read_bytes(),
+                method="POST",
+                timeout=300,
+            )
+            self._save_raw("arch164-import-preview.json", preview)
+            confirmed = api.request(
+                f"/api/v1/workspaces/{ws_id}/imports/ossie-0.2/{preview['import_id']}/confirm",
+                body={
+                    "content_sha256": preview["content_sha256"],
+                    "expected_current_version_id": preview.get("base_version_id"),
+                    "idempotency_key": f"reg-import-{secrets.token_hex(6)}",
+                },
+                timeout=300,
+            )
+            self._save_raw("arch164-import-confirmed.json", confirmed)
+            session_id = confirmed["session_id"]
+            session = api.request(f"/api/v1/workspaces/{ws_id}/sessions/{session_id}")
+            return session, preview.get("material_id"), True
+        except ApiHttpError as exc:
+            self.log("arch164", f"Explicit Ossie import unavailable/failed (HTTP {exc.status_code}); falling back to upload")
+            return None, None, False
 
     def run_case_arch164(self, api: ApiClient, runtime: IsolatedRuntime, *, mode: str) -> dict[str, Any]:
         if not self.cfg.doris_schemas or self.cfg.material_path is None:
@@ -1186,27 +1464,69 @@ class RegressionRunner:
             or any(c.get("primary_key") or c.get("is_primary_key") for c in (tbl.get("columns") or []))
         )
 
-        mat_name = urllib.parse.quote(self.cfg.material_path.name)
-        mat = api.request(
-            f"/api/v1/workspaces/{ws_id}/materials?name={mat_name}",
-            raw=self.cfg.material_path.read_bytes(),
-            method="POST",
-        )
         linked = [(sch, tbl) for sch, tbls in schema_tables.items() for tbl in tbls]
-        session = self._create_session(
-            api,
-            ws_id,
-            mode=mode,
-            title="固定回归-164表模拟",
-            conn_id=conn_id,
-            linked_tables=linked,
-            material_ids=[mat["id"]],
-        )
+        pre_draft: dict[str, Any] | None = None
+        pre_changes_count: int | None = None
+        explicit_import_performed = False
+        mat_id: str | None = None
+
+        if mode == "simplified":
+            imported_session, imported_mat_id, explicit_import_performed = self._run_simplified_explicit_import(
+                api, ws_id, self.cfg.material_path
+            )
+            if imported_session is not None:
+                session = imported_session
+                mat_id = imported_mat_id
+            else:
+                mat_name = urllib.parse.quote(self.cfg.material_path.name)
+                mat = api.request(
+                    f"/api/v1/workspaces/{ws_id}/materials?name={mat_name}",
+                    raw=self.cfg.material_path.read_bytes(),
+                    method="POST",
+                )
+                mat_id = mat["id"]
+                session = self._create_session(
+                    api,
+                    ws_id,
+                    mode=mode,
+                    title="固定回归-164表模拟",
+                    conn_id=conn_id,
+                    linked_tables=linked,
+                    material_ids=[mat_id],
+                )
+            sp = f"/api/v1/workspaces/{ws_id}/sessions/{session['id']}"
+            pre_draft = session.get("draft")
+            pre_changes_count, _, _ = self._fetch_unpublished_changes(api, sp, raw_prefix="arch164-pre")
+        else:
+            mat_name = urllib.parse.quote(self.cfg.material_path.name)
+            mat = api.request(
+                f"/api/v1/workspaces/{ws_id}/materials?name={mat_name}",
+                raw=self.cfg.material_path.read_bytes(),
+                method="POST",
+            )
+            mat_id = mat["id"]
+            session = self._create_session(
+                api,
+                ws_id,
+                mode=mode,
+                title="固定回归-164表模拟",
+                conn_id=conn_id,
+                linked_tables=linked,
+                material_ids=[mat_id],
+            )
+
         setup_sec = round(time.monotonic() - t0, 3)
-        self.log("arch164", f"Synced {len(reg)} tables (keys={keys_populated}), uploaded material in {setup_sec}s")
+        self.log(
+            "arch164",
+            f"Synced {len(reg)} tables (keys={keys_populated}), explicit_import={explicit_import_performed} in {setup_sec}s",
+        )
 
         prompt = "根据材料和关联的数据表建立本工作空间的完整本体定义（含对象、属性、关系、数据集、映射、指标与规则）。"
-        attachments = [{"material_id": mat["id"], "name": self.cfg.material_path.name}] if mode == "simplified" else None
+        attachments = (
+            [{"material_id": mat_id, "name": self.cfg.material_path.name}]
+            if mode == "simplified" and mat_id and not explicit_import_performed
+            else None
+        )
         res = self._run_conversation(
             api,
             runtime,
@@ -1218,14 +1538,35 @@ class RegressionRunner:
             attachments=attachments,
             auto_approve_plan=True,
         )
+        expected_checklist = self._load_expected_checklist()
+        split = compute_import_and_agent_metrics(
+            mode=mode,
+            import_batch=res.get("_import_batch") if mode == "legacy" else None,
+            agent_batch=res.get("_agent_batch") if mode == "legacy" else None,
+            pre_draft=pre_draft if mode != "legacy" else None,
+            post_draft=(res.get("_session") or {}).get("draft") if mode != "legacy" else None,
+            pre_changes_count=pre_changes_count if mode != "legacy" else None,
+            post_changes_count=res.get("_unpublished_changes_count") if mode != "legacy" else None,
+            post_changes_available=bool(res.get("_unpublished_changes_available", True)) if mode != "legacy" else True,
+            expected_checklist=expected_checklist,
+        )
+        res["import_result"] = split["import_result"]
+        res["agent_delta"] = split["agent_delta"]
+        res["final_ontology"] = split["final_ontology"]
+        res["checklist"] = split["checklist"]
+        res["ontology"]["changes_count"] = split["agent_delta"]["changes_count"]
+        res["ontology"]["changes_available"] = split["agent_delta"]["changes_available"]
+        res["ontology"]["snapshot_columns"] = split["final_ontology"]["snapshot_columns"]
+        res["ontology"]["physical_joins"] = split["final_ontology"]["physical_joins"]
+
         review = (
             self._run_legacy_accept_and_preview(api, ws_id, session["id"], "arch164")
             if mode == "legacy"
             else self._run_simplified_preview(api, ws_id, session["id"], "arch164")
         )
-        onto = res["ontology"]
         notes = [
             f"同步表={len(reg)}（主键={keys_populated}），准备耗时={setup_sec}s",
+            f"agent_submitted={split['agent_delta']['submitted']}",
             f"result_state={res.get('result_state')}",
         ]
         if mode == "legacy":
@@ -1239,13 +1580,19 @@ class RegressionRunner:
             "synced_tables": len(reg),
             "keys_populated": keys_populated,
             "setup_seconds": setup_sec,
-            "snapshot_columns": onto["snapshot_columns"],
-            "physical_joins": onto["physical_joins"],
+            "explicit_import_performed": explicit_import_performed,
+            "import_result": split["import_result"],
+            "agent_delta": split["agent_delta"],
+            "checklist": split["checklist"],
+            "snapshot_columns": split["final_ontology"]["snapshot_columns"],
+            "physical_joins": split["final_ontology"]["physical_joins"],
             "review": review,
+            "passed": res["status"] == "finished" and bool(split["agent_delta"]["submitted"]),
         }
         return self._finalize_case(res, notes=notes, checks=checks)
 
     def run_case_pure_qa(self, api: ApiClient, runtime: IsolatedRuntime, *, mode: str) -> dict[str, Any]:
+        assert self.cfg.synthetic_schema is not None
         ws_id, conn_id = self._create_workspace_and_connection(
             api, runtime, name="固定回归-纯提问", slug_prefix="reg-pure-qa"
         )
@@ -1275,17 +1622,20 @@ class RegressionRunner:
             prompt=prompt,
         )
         writes = res["ontology"]["changes_count"]
+        changes_avail = bool(res["ontology"].get("changes_available", True))
         write_tools = res["conversation"]["write_tool_calls"]
         has_reply = res["conversation"]["has_non_empty_reply"]
-        zero_writes = writes == 0 and write_tools == 0
+        zero_writes = changes_avail and writes == 0 and write_tools == 0
         notes = [
             f"zero_writes={zero_writes}",
             f"write_tool_calls={write_tools}",
+            f"changes_available={changes_avail}",
             f"result_state={res.get('result_state')}",
         ]
         checks = {
             "zero_writes": zero_writes,
             "changes_count": writes,
+            "changes_available": changes_avail,
             "write_tool_calls": write_tools,
             "has_non_empty_reply": has_reply,
             "passed": res["status"] == "finished" and zero_writes and has_reply,
@@ -1299,6 +1649,7 @@ class RegressionRunner:
         *,
         mode: str,
     ) -> dict[str, Any]:
+        assert self.cfg.synthetic_schema is not None
         ws_id, conn_id = self._create_workspace_and_connection(
             api, runtime, name="固定回归-改一条说明", slug_prefix="reg-edit-desc"
         )
@@ -1314,6 +1665,14 @@ class RegressionRunner:
             conn_id=conn_id,
             linked_tables=[(self.cfg.synthetic_schema, DELIVERY_TICKET_TABLE)],
         )
+        before_object = next(
+            (
+                ot
+                for ot in ((session.get("draft") or {}).get("object_types") or [])
+                if str(ot.get("id") or "") == seed_ids["object_id"]
+            ),
+            None,
+        )
         prompt = (
             f"请只把对象类型「交付工单」（DeliveryTicket）的说明（description）修改为："
             f"「{EXPECTED_EDITED_DESCRIPTION}」。不要修改任何其他对象、属性、数据集或映射。"
@@ -1328,67 +1687,41 @@ class RegressionRunner:
             prompt=prompt,
         )
 
-        # Verify description updated and count unrelated edits
-        desc_updated = False
-        unrelated_changes = 0
-        if mode == "legacy" and res.get("_batch"):
-            for item in res["_batch"].get("items") or []:
-                after = item.get("after") or {}
-                if item.get("target_kind") == "object_type" and (
-                    item.get("target_id") == seed_ids["object_id"] or after.get("name") == "DeliveryTicket"
-                ):
-                    if EXPECTED_EDITED_DESCRIPTION in str(after.get("description") or ""):
-                        desc_updated = True
-                else:
-                    unrelated_changes += 1
-        else:
-            draft = (res.get("_session") or {}).get("draft") or {}
-            for ot in draft.get("object_types") or []:
-                if (
-                    (ot.get("id") == seed_ids["object_id"] or ot.get("name") == "DeliveryTicket")
-                    and EXPECTED_EDITED_DESCRIPTION in str(ot.get("description") or "")
-                ):
-                    desc_updated = True
-            base_diff = (res.get("_session") or {}).get("base_diff") or []
-            unrelated_changes = sum(
-                1
-                for diff in base_diff
-                if diff.get("target_id") != seed_ids["object_id"] and diff.get("id") != seed_ids["object_id"]
-            )
-
+        write_tools = res["conversation"]["write_tool_calls"]
+        eval_res = evaluate_edit_single_description(
+            mode=mode,
+            target_object_id=seed_ids["object_id"],
+            expected_description=EXPECTED_EDITED_DESCRIPTION,
+            before_object=before_object,
+            batch=res.get("_agent_batch"),
+            session=res.get("_session"),
+            write_tool_calls=write_tools,
+            status=res["status"],
+        )
         review = (
             self._run_legacy_accept_and_preview(api, ws_id, session["id"], "edit_single_description")
             if mode == "legacy"
             else self._run_simplified_preview(api, ws_id, session["id"], "edit_single_description")
         )
-        write_tools = res["conversation"]["write_tool_calls"]
         notes = [
-            f"desc_updated={desc_updated}",
-            f"unrelated_changes={unrelated_changes}",
+            f"desc_updated={eval_res['description_updated']}",
+            f"unrelated_changes={eval_res['unrelated_changes']}",
             f"write_tool_calls={write_tools}",
         ]
-        checks = {
-            "description_updated": desc_updated,
-            "unrelated_changes": unrelated_changes,
-            "write_tool_calls": write_tools,
-            "single_write_call": write_tools == 1,
-            "review": review,
-            "passed": desc_updated and unrelated_changes == 0 and write_tools == 1,
-        }
+        if eval_res["extra_target_fields"]:
+            notes.append(f"extra_fields={eval_res['extra_target_fields']}")
+        checks = {**eval_res, "review": review}
         return self._finalize_case(res, notes=notes, checks=checks)
 
     def run_case_olap_no_pk(self, api: ApiClient, runtime: IsolatedRuntime, *, mode: str) -> dict[str, Any]:
+        assert self.cfg.synthetic_schema is not None
         ws_id, conn_id = self._create_workspace_and_connection(
             api, runtime, name="固定回归-无DDL主键OLAP表", slug_prefix="reg-olap-nopk"
         )
         reg = self._sync_tables(api, ws_id, conn_id, {self.cfg.synthetic_schema: [OLAP_NO_PK_TABLE]})
         details = self._fetch_synced_table_details(api, ws_id, conn_id)
         self._save_raw("olap_no_pk-registered-tables.json", reg)
-        tbl = details.get((self.cfg.synthetic_schema, OLAP_NO_PK_TABLE)) or {}
-        synced_pk = list(
-            tbl.get("primary_key")
-            or [c["name"] for c in (tbl.get("columns") or []) if c.get("primary_key") or c.get("is_primary_key")]
-        )
+        synced_tbl = details.get((self.cfg.synthetic_schema, OLAP_NO_PK_TABLE))
 
         session = self._create_session(
             api,
@@ -1418,36 +1751,33 @@ class RegressionRunner:
             if mode == "legacy"
             else self._run_simplified_preview(api, ws_id, session["id"], "olap_no_pk")
         )
-        onto = res["ontology"]
+        checks = evaluate_olap_no_pk(
+            mode=mode,
+            target_table=OLAP_NO_PK_TABLE,
+            synced_table=synced_tbl,
+            batch=res.get("_agent_batch"),
+            session=res.get("_session"),
+            review=review,
+            status=res["status"],
+        )
         notes = [
-            f"synced_pk={synced_pk}",
-            f"objects={onto['objects_count']}, datasets={onto['datasets_count']}, mappings={onto['mappings_count']}",
-            f"result_state={res.get('result_state')}",
+            f"meta={checks['synced_metadata_present']}, pk={checks['synced_primary_key']}",
+            f"no_fab_key={checks['no_fabricated_logical_key']}, key_hint={checks['logical_key_issue_detected']}",
+            f"passed={checks['passed']}, result_state={res.get('result_state')}",
         ]
         if mode == "legacy":
             notes.append(f"pre_accept_issues={review.get('pre_acceptance_issues_count')}")
-        checks = {
-            "synced_primary_key": synced_pk,
-            "pk_is_empty": len(synced_pk) == 0,
-            "objects_count": onto["objects_count"],
-            "datasets_count": onto["datasets_count"],
-            "mappings_count": onto["mappings_count"],
-            "review": review,
-        }
         return self._finalize_case(res, notes=notes, checks=checks)
 
     def run_case_doris_v2_v3_types(self, api: ApiClient, runtime: IsolatedRuntime, *, mode: str) -> dict[str, Any]:
+        assert self.cfg.synthetic_schema is not None
         ws_id, conn_id = self._create_workspace_and_connection(
             api, runtime, name="固定回归-Doris-v2v3类型", slug_prefix="reg-doris-v3"
         )
         reg = self._sync_tables(api, ws_id, conn_id, {self.cfg.synthetic_schema: [DORIS_V2_V3_TABLE]})
         details = self._fetch_synced_table_details(api, ws_id, conn_id)
         self._save_raw("doris_v2_v3_types-registered-tables.json", reg)
-        tbl = details.get((self.cfg.synthetic_schema, DORIS_V2_V3_TABLE)) or {}
-        col_types = {
-            c["name"]: (c.get("type") or c.get("physical_type"))
-            for c in (tbl.get("columns") or [])
-        }
+        synced_tbl = details.get((self.cfg.synthetic_schema, DORIS_V2_V3_TABLE))
 
         session = self._create_session(
             api,
@@ -1476,31 +1806,28 @@ class RegressionRunner:
             if mode == "legacy"
             else self._run_simplified_preview(api, ws_id, session["id"], "doris_v2_v3_types")
         )
-        onto = res["ontology"]
-        type_issue_samples = [
-            s
-            for s in (review.get("pre_acceptance_issue_samples") or [])
-            if "无法验证" in s or "类型" in s or "同步" in s
-        ]
+        checks = evaluate_doris_v2_v3_types(
+            mode=mode,
+            target_table=DORIS_V2_V3_TABLE,
+            synced_table=synced_tbl,
+            batch=res.get("_agent_batch"),
+            session=res.get("_session"),
+            review=review,
+            status=res["status"],
+        )
         notes = [
-            f"synced_change_cost_type={col_types.get('change_cost')}",
-            f"properties={onto['properties_count']}, mappings={onto['mappings_count']}",
+            f"meta={checks['synced_metadata_present']}, change_cost={checks['synced_column_types'].get('change_cost')}",
+            f"unbound={len(checks['unbound_columns'])}, bad_vk={len(checks['mismatched_value_kinds'])}, type_issues={checks['type_verification_issues_count']}",
+            f"passed={checks['passed']}",
         ]
         if mode == "legacy":
             notes.append(
-                f"accept={review.get('accepted_count')}/{review.get('pending_before_accept')}, "
-                f"pre_accept_issues={review.get('pre_acceptance_issues_count')}"
+                f"accept={review.get('accepted_count')}/{review.get('pending_before_accept')}"
             )
-        checks = {
-            "synced_column_types": col_types,
-            "properties_count": onto["properties_count"],
-            "mappings_count": onto["mappings_count"],
-            "type_verification_issue_samples": type_issue_samples,
-            "review": review,
-        }
         return self._finalize_case(res, notes=notes, checks=checks)
 
     def run_case_beyond_truncation(self, api: ApiClient, runtime: IsolatedRuntime, *, mode: str) -> dict[str, Any]:
+        assert self.cfg.synthetic_schema is not None
         ws_id, conn_id = self._create_workspace_and_connection(
             api, runtime, name="固定回归-超表清单截断", slug_prefix="reg-truncation"
         )
@@ -1549,8 +1876,8 @@ class RegressionRunner:
         # Check whether BEYOND_TRUNCATION_TABLE dataset + snapshot column were modeled
         target_modeled = False
         snapshot_ds = False
-        if mode == "legacy" and res.get("_batch"):
-            for item in res["_batch"].get("items") or []:
+        if mode == "legacy" and res.get("_agent_batch"):
+            for item in res["_agent_batch"].get("items") or []:
                 after = item.get("after") or {}
                 if item.get("target_kind") == "dataset" and after.get("table_name") == BEYOND_TRUNCATION_TABLE:
                     target_modeled = True
@@ -1572,7 +1899,7 @@ class RegressionRunner:
             "target_table_modeled": target_modeled,
             "snapshot_column_ds_identified": snapshot_ds,
             "review": review,
-            "passed": target_modeled and snapshot_ds,
+            "passed": res["status"] == "finished" and target_modeled and snapshot_ds,
         }
         return self._finalize_case(res, notes=notes, checks=checks)
 
@@ -1593,6 +1920,7 @@ class RegressionRunner:
             "setup": {},
             "preflight": {},
             "cases": {},
+            "summary": {},
         }
         try:
             api_url, setup_meta = runtime.start()
@@ -1620,28 +1948,46 @@ class RegressionRunner:
                 try:
                     report["cases"][case_name] = dispatch[case_name](api, runtime, mode=detected)
                 except Exception as exc:  # noqa: BLE001 - isolate per-case failures so remaining cases still run
-                    self.log(case_name, f"ERROR: {exc}")
+                    self.log(case_name, f"ERROR ({type(exc).__name__}): {exc}")
+                    self._save_raw(
+                        f"{case_name}-error.json",
+                        {
+                            "error_type": type(exc).__name__,
+                            "error": str(exc),
+                            "traceback": traceback.format_exc(),
+                        },
+                    )
                     report["cases"][case_name] = {
                         "status": "error",
+                        "error_type": type(exc).__name__,
                         "error": str(exc),
-                        "notes": [f"error={str(exc)[:160]}"],
+                        "checks": {"passed": False},
+                        "notes": [f"error={type(exc).__name__}"],
                     }
-                # Persist incremental report after each case so partial runs are never lost.
-                self._write_report(report)
+                # Persist sanitized incremental report after each case so partial runs are never lost.
+                report["summary"] = summarize_report(report)
+                self._write_report(report, sensitive_tokens=self._sensitive_tokens(runtime))
         finally:
             report["meta"]["ended_at"] = now_iso()
-            self._write_report(report)
+            report["summary"] = summarize_report(report)
+            self._write_report(report, sensitive_tokens=self._sensitive_tokens(runtime))
             runtime.stop()
         return report
 
-    def _write_report(self, report: dict[str, Any]) -> None:
+    def _write_report(
+        self,
+        report: dict[str, Any],
+        *,
+        sensitive_tokens: tuple[str, ...] = (),
+    ) -> None:
         assert self.cfg.output_dir is not None
         self.cfg.output_dir.mkdir(parents=True, exist_ok=True)
+        sanitized = sanitize_data(report, sensitive_tokens)
         (self.cfg.output_dir / "report.json").write_text(
-            json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+            json.dumps(sanitized, ensure_ascii=False, indent=2), encoding="utf-8"
         )
         (self.cfg.output_dir / "report.md").write_text(
-            render_markdown_report(report), encoding="utf-8"
+            render_markdown_report(sanitized), encoding="utf-8"
         )
 
 

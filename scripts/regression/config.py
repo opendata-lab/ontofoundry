@@ -88,10 +88,11 @@ class RegressionConfig:
     doris_sql_container: str | None = "dataagent-mysql"
     doris_sql_host: str = "host.docker.internal"
     doris_schemas: tuple[str, ...] = ()
-    synthetic_schema: str = "of_reg_synth"
+    synthetic_schema: str | None = None
     synthetic_filler_count: int = 120
 
     material_path: Path | None = None
+    expected_checklist_path: Path | None = None
     permission_mode: str | None = None
     cases: tuple[str, ...] = ALL_CASES
     poll_interval_seconds: float = 2.0
@@ -148,10 +149,17 @@ class RegressionConfig:
 
         if not self.doris_schemas:
             self.doris_schemas = _split_csv(os.environ.get("REGRESSION_DORIS_SCHEMAS"))
+        if self.synthetic_schema is None:
+            env_synth = os.environ.get("REGRESSION_SYNTHETIC_SCHEMA")
+            self.synthetic_schema = env_synth.strip() if env_synth and env_synth.strip() else f"of_reg_synth_{secrets.token_hex(4)}"
         if self.material_path is None:
             mat_raw = os.environ.get("REGRESSION_MATERIAL_PATH")
             if mat_raw:
                 self.material_path = Path(mat_raw).expanduser()
+        if self.expected_checklist_path is None:
+            chk_raw = os.environ.get("REGRESSION_EXPECTED_CHECKLIST_PATH")
+            if chk_raw:
+                self.expected_checklist_path = Path(chk_raw).expanduser()
 
         if self.python_bin is None:
             venv_py = self.repo_path / "apps" / "api" / ".venv" / "bin" / "python"
@@ -185,5 +193,11 @@ class RegressionConfig:
         unknown = [c for c in self.cases if c not in ALL_CASES]
         if unknown:
             raise ValueError(f"Unknown regression case(s): {unknown}; valid: {ALL_CASES}")
+        if self.synthetic_schema is not None and self.synthetic_schema in self.doris_schemas:
+            raise ValueError(
+                f"synthetic_schema ({self.synthetic_schema!r}) must not overlap with doris_schemas"
+            )
         if self.material_path is not None and not self.material_path.is_file():
             raise FileNotFoundError(f"Material file not found: {self.material_path}")
+        if self.expected_checklist_path is not None and not self.expected_checklist_path.is_file():
+            raise FileNotFoundError(f"Expected checklist file not found: {self.expected_checklist_path}")

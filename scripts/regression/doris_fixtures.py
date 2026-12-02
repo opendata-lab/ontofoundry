@@ -1,15 +1,16 @@
 """Fictional Doris DDL fixtures and read-only user lifecycle for regression runs.
 
 All schemas, tables, and comments generated here are 100% fictional and isolated
-in a dedicated synthetic database (default: `of_reg_synth`). Existing Doris
-databases (such as local simulation databases) are only granted SELECT_PRIV and
-are never modified or dropped.
+in a dedicated per-run synthetic database (unique `of_reg_synth_<hex>` by default).
+Existing Doris databases (such as local simulation databases) are only granted
+SELECT_PRIV and are never modified or dropped.
 """
 
 from __future__ import annotations
 
 import re
 import subprocess
+from contextlib import suppress
 from dataclasses import dataclass
 
 SCHEMA_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
@@ -26,12 +27,10 @@ def validate_identifier(name: str) -> str:
     return name
 
 
-def build_synthetic_ddl(schema: str, *, filler_count: int = 0) -> str:
-    """Return Doris DDL creating the fictional synthetic regression database and tables."""
+def build_synthetic_table_ddl(schema: str, *, filler_count: int = 0) -> str:
+    """Return Doris CREATE TABLE DDL statements for an already-created synthetic schema."""
     schema = validate_identifier(schema)
     statements: list[str] = [
-        f"DROP DATABASE IF EXISTS `{schema}`;",
-        f"CREATE DATABASE `{schema}`;",
         # 1. Clean UNIQUE KEY table for pure_qa and edit_single_description.
         f"""
 CREATE TABLE `{schema}`.`{DELIVERY_TICKET_TABLE}` (
@@ -113,6 +112,15 @@ PROPERTIES ("replication_num" = "1");
     return "\n\n".join(statements) + "\n"
 
 
+def build_synthetic_ddl(schema: str, *, filler_count: int = 0) -> str:
+    """Return Doris DDL creating a brand-new synthetic database and its fictional tables.
+
+    Never emits DROP DATABASE so an existing database cannot be destroyed.
+    """
+    schema = validate_identifier(schema)
+    return f"CREATE DATABASE `{schema}`;\n\n" + build_synthetic_table_ddl(schema, filler_count=filler_count)
+
+
 @dataclass
 class DorisClient:
     """Thin MySQL-protocol client wrapper for local Doris administration."""
@@ -166,6 +174,10 @@ class DorisClient:
             "tablet_num": int(tablet_match.group(1)) if tablet_match else None,
         }
 
+    def list_databases(self) -> set[str]:
+        out = self.execute("SHOW DATABASES;")
+        return {line.strip() for line in out.splitlines() if line.strip()}
+
     def list_tables(self, schema: str) -> list[str]:
         schema = validate_identifier(schema)
         out = self.execute(f"SHOW TABLES FROM `{schema}`;")
@@ -200,9 +212,20 @@ class DorisClient:
         self.execute(f"DROP USER IF EXISTS '{username}'@'%';")
 
     def setup_synthetic_schema(self, schema: str, *, filler_count: int = 0) -> list[str]:
-        ddl = build_synthetic_ddl(schema, filler_count=filler_count)
-        self.execute(ddl)
-        return self.list_tables(schema)
+        schema = validate_identifier(schema)
+        if schema in self.list_databases():
+            raise RuntimeError(
+                f"Synthetic Doris database `{schema}` already exists; refusing to overwrite or drop it."
+            )
+        # CREATE DATABASE without IF NOT EXISTS also guards against concurrent creation races.
+        self.execute(f"CREATE DATABASE `{schema}`;")
+        try:
+            self.execute(build_synthetic_table_ddl(schema, filler_count=filler_count))
+            return self.list_tables(schema)
+        except Exception:
+            with suppress(Exception):
+                self.drop_synthetic_schema(schema)
+            raise
 
     def drop_synthetic_schema(self, schema: str) -> None:
         schema = validate_identifier(schema)

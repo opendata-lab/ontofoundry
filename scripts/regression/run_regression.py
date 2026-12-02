@@ -53,8 +53,18 @@ def _add_common_flags(parser: argparse.ArgumentParser, all_cases: tuple[str, ...
     parser.add_argument("--doris-port", type=int, default=9030)
     parser.add_argument("--doris-sql-container", default="dataagent-mysql")
     parser.add_argument("--doris-schemas", default=None, help="Comma-separated Doris simulation schemas")
-    parser.add_argument("--synthetic-schema", default="of_reg_synth")
+    parser.add_argument(
+        "--synthetic-schema",
+        default=None,
+        help="Optional synthetic Doris schema name (default: unique per-run of_reg_synth_<hex>)",
+    )
     parser.add_argument("--material", type=Path, default=None, help="Path to external Ossie material file")
+    parser.add_argument(
+        "--expected-checklist",
+        type=Path,
+        default=None,
+        help="Optional JSON file with fixed expected snapshot_tables and physical_join_links for arch164",
+    )
     parser.add_argument("--permission-mode", default=None, choices=(None, "default", "acceptEdits", "plan"))
     parser.add_argument(
         "--cases",
@@ -95,6 +105,7 @@ def _build_config(args: argparse.Namespace):
         doris_schemas=schemas,
         synthetic_schema=args.synthetic_schema,
         material_path=args.material,
+        expected_checklist_path=args.expected_checklist,
         permission_mode=args.permission_mode,
         cases=cases,
         output_dir=args.output_dir,
@@ -144,7 +155,8 @@ def main(argv: list[str] | None = None) -> int:
     assert cfg.output_dir is not None
     print(f"Sanitized report written to: {cfg.output_dir / 'report.md'}")
     print(f"JSON metrics written to:     {cfg.output_dir / 'report.json'}")
-    return 0
+    summary = report.get("summary") or {}
+    return 0 if summary.get("ok") else 1
 
 
 if __name__ == "__main__":
