@@ -1032,3 +1032,410 @@ def test_get_element_returns_oversized_single_element_in_full(mcp_client):
     assert res["isError"] is False
     assert len(res["content"][0]["text"].encode("utf-8")) > MODELING_PAGE_BYTES
     assert len(res["structuredContent"]["definition"]["columns"]) == 140
+
+
+# --- Fix round 1 regressions (#2, #3, #5, #7, #8) ---------------------------
+
+
+def test_read_material_large_file_streams_first_page_and_caps_structured_reads(mcp_client, monkeypatch):
+    import hashlib
+    from pathlib import Path
+
+    from ontofoundry_api.db_models import MaterialRecord
+    from ontofoundry_api.services.mcp_modeling import MAX_STRUCTURED_MATERIAL_BYTES
+
+    session = create_session(mcp_client)
+    # Build a > 5 MiB text file directly on disk + register its MaterialRecord.
+    line_template = "虚构大材料测试行数据用于验证流式读取与首屏预算" + ("X" * 60) + "\n"
+    line_count = (MAX_STRUCTURED_MATERIAL_BYTES // len(line_template.encode())) + 200
+    raw_bytes = (line_template * line_count).encode()
+    assert len(raw_bytes) > MAX_STRUCTURED_MATERIAL_BYTES
+    sha = hashlib.sha256(raw_bytes).hexdigest()
+    mat_id = str(uuid4())
+    dest = mcp_client.app.state.settings.data_dir.resolve() / WID / f"{sha}.md"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(raw_bytes)
+    with mcp_client.app.state.session_factory() as db:
+        db.add(
+            MaterialRecord(
+                id=mat_id,
+                workspace_id=WID,
+                name="虚构大体积材料.json",
+                sha256=sha,
+                origin="upload",
+                byte_size=len(raw_bytes),
+                chunk_count=0,
+            )
+        )
+        db.commit()
+
+    # Structured reads (outline / json_pointer) reject > 5 MiB before loading into memory.
+    orig_read_text = Path.read_text
+
+    def forbid_read_text(self, *args, **kwargs):
+        if self.resolve() == dest:
+            raise AssertionError("Large material must not be loaded with read_text()")
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", forbid_read_text)
+
+    outline_err = _call(
+        mcp_client,
+        "read_material",
+        {"session_id": session["id"], "material_id": mat_id, "outline": True},
+    )
+    assert outline_err["isError"] is False
+    assert outline_err["structuredContent"]["code"] == "material_too_large_for_structured_read"
+    assert outline_err["structuredContent"]["errors"][0]["path"] == "/outline"
+
+    ptr_err = _call(
+        mcp_client,
+        "read_material",
+        {"session_id": session["id"], "material_id": mat_id, "json_pointer": ""},
+    )
+    assert ptr_err["isError"] is False
+    assert ptr_err["structuredContent"]["code"] == "material_too_large_for_structured_read"
+    assert ptr_err["structuredContent"]["errors"][0]["path"] == "/json_pointer"
+
+    # Streaming line read serves page 1 and page 2 cleanly without calling read_text().
+    p1 = _call(
+        mcp_client,
+        "read_material",
+        {"session_id": session["id"], "material_id": mat_id, "start_line": 1},
+    )
+    assert p1["isError"] is False
+    assert len(p1["content"][0]["text"].encode()) <= MODELING_PAGE_BYTES
+    sc1 = p1["structuredContent"]
+    assert sc1["line_start"] == 1
+    assert sc1["line_end"] >= 1
+    assert sc1["next_cursor"] is not None
+    assert sc1["content"].startswith("1→")
+
+    p2 = _call(
+        mcp_client,
+        "read_material",
+        {
+            "session_id": session["id"],
+            "material_id": mat_id,
+            "start_line": 1,
+            "cursor": sc1["next_cursor"],
+        },
+    )
+    assert p2["isError"] is False
+    assert len(p2["content"][0]["text"].encode()) <= MODELING_PAGE_BYTES
+    sc2 = p2["structuredContent"]
+    assert sc2["line_start"] == sc1["line_end"] + 1
+    assert sc2["next_cursor"] is not None
+
+
+def test_list_tables_budgets_missing_names_within_12kb_with_continuation(mcp_client):
+    session = create_session(mcp_client)
+    missing_req = [f"dw_missing.tbl_not_found_{i:03d}_" + ("x" * 160) for i in range(100)]
+
+    collected = []
+    cursor = None
+    pages = 0
+    while True:
+        args = {"session_id": session["id"], "names": missing_req}
+        if cursor is not None:
+            args["cursor"] = cursor
+        res = _call(mcp_client, "list_tables", args)
+        assert res["isError"] is False
+        assert len(res["content"][0]["text"].encode()) <= MODELING_PAGE_BYTES
+        sc = res["structuredContent"]
+        assert sc["missing_names_total"] == 100
+        collected.extend(sc["missing_names"])
+        pages += 1
+        cursor = sc["missing_names_next_cursor"]
+        if cursor is None:
+            break
+    assert pages >= 2
+    assert collected == missing_req
+
+
+def test_get_element_budgets_referenced_by_within_12kb_with_continuation(mcp_client):
+    session = create_session(mcp_client)
+    draft = deepcopy(session["draft"])
+    owner = draft["object_types"][0]
+    added_ids = []
+    for i in range(180):
+        pid = str(uuid4())
+        added_ids.append(pid)
+        draft["properties"].append(
+            {
+                "id": pid,
+                "owner_type_id": owner["id"],
+                "name": f"ref_budget_prop_{i:03d}",
+                "display_name": f"虚构反查分页属性_{i:03d}",
+                "description": "",
+                "synonyms": [],
+                "value_kind": "string",
+                "value_type_id": None,
+                "identifier": False,
+                "required": False,
+                "evidence": [],
+            }
+        )
+    session = save(mcp_client, session, draft).json()
+
+    first = _call(
+        mcp_client,
+        "get_element",
+        {"session_id": session["id"], "id": owner["id"]},
+    )
+    assert first["isError"] is False
+    assert len(first["content"][0]["text"].encode()) <= MODELING_PAGE_BYTES
+    sc = first["structuredContent"]
+    assert sc["definition"]["id"] == owner["id"]
+    total_refs = sc["referenced_by_total"]
+    assert total_refs >= 180
+    assert sc["referenced_by_next_cursor"] is not None
+
+    seen_refs = [r["id"] for r in sc["referenced_by"]]
+    cursor = sc["referenced_by_next_cursor"]
+    pages = 1
+    while cursor is not None:
+        nxt = _call(
+            mcp_client,
+            "get_element",
+            {"session_id": session["id"], "id": owner["id"], "cursor": cursor},
+        )
+        assert nxt["isError"] is False
+        assert len(nxt["content"][0]["text"].encode()) <= MODELING_PAGE_BYTES
+        nsc = nxt["structuredContent"]
+        assert nsc["referenced_by_total"] == total_refs
+        seen_refs.extend(r["id"] for r in nsc["referenced_by"])
+        cursor = nsc["referenced_by_next_cursor"]
+        pages += 1
+
+    assert pages >= 2
+    assert len(seen_refs) == total_refs
+    assert len(set(seen_refs)) == total_refs
+    assert set(added_ids) <= set(seen_refs)
+
+
+def test_read_material_json_pointer_u2028_matches_lines_and_evidence_check(mcp_client):
+    from ontofoundry_api.domain.evidence import check_material_evidence
+    from ontofoundry_api.services.materials_lookup import material_lookup
+
+    session = create_session(mcp_client)
+    # Include a literal U+2028 line separator before the target field.
+    raw_json = '{\n  "intro": "第一段\u2028第二段",\n  "target": "星港订单口径"\n}\n'
+    mat = mcp_client.post(
+        ROOT + "/materials",
+        params={"name": "含行分隔符.json"},
+        content=raw_json.encode(),
+    ).json()
+
+    ptr_res = _call(
+        mcp_client,
+        "read_material",
+        {"session_id": session["id"], "material_id": mat["id"], "json_pointer": "/target"},
+    )["structuredContent"]
+    entry = ptr_res["items"][0]
+    ls, le = entry["line_start"], entry["line_end"]
+    assert ls == 4 and le == 4
+
+    # Normal streaming line read at (ls, le) returns the exact same target line.
+    line_res = _call(
+        mcp_client,
+        "read_material",
+        {
+            "session_id": session["id"],
+            "material_id": mat["id"],
+            "start_line": ls,
+            "end_line": le,
+        },
+    )["structuredContent"]
+    assert "星港订单口径" in line_res["content"]
+    assert line_res["line_start"] == ls and line_res["line_end"] == le
+
+    # Evidence validation passes with the exact line range returned by json_pointer.
+    with mcp_client.app.state.session_factory() as db:
+        lookup = material_lookup(db, mcp_client.app.state.settings, WID)
+        check_material_evidence(
+            {
+                "id": str(uuid4()),
+                "kind": "material",
+                "material_id": mat["id"],
+                "material_sha256": mat["sha256"],
+                "locator": {"line_start": ls, "line_end": le},
+                "quote": "星港订单口径",
+            },
+            lookup,
+            "test",
+        )
+
+
+def test_locatable_business_errors_include_field_paths(mcp_client):
+    session = create_session(mcp_client)
+    mat = mcp_client.post(
+        ROOT + "/materials",
+        params={"name": "短文本.txt"},
+        content="第一行\n第二行".encode(),
+    ).json()
+
+    cases = [
+        (
+            "read_material",
+            {"session_id": session["id"], "material_id": mat["id"], "start_line": 99},
+            "invalid_line_range",
+            "/start_line",
+        ),
+        (
+            "read_material",
+            {"session_id": session["id"], "material_id": mat["id"], "start_line": 2, "end_line": 1},
+            "invalid_line_range",
+            "/end_line",
+        ),
+        (
+            "read_material",
+            {"session_id": session["id"], "material_id": mat["id"], "json_pointer": "/a"},
+            "invalid_json",
+            "/json_pointer",
+        ),
+        (
+            "read_material",
+            {"session_id": session["id"], "material_id": str(uuid4())},
+            "material_not_found",
+            "/material_id",
+        ),
+        (
+            "get_element",
+            {"session_id": session["id"], "id": str(uuid4())},
+            "element_not_found",
+            "/id",
+        ),
+        (
+            "list_tables",
+            {"session_id": str(uuid4())},
+            "session_not_found",
+            "/session_id",
+        ),
+        (
+            "list_tables",
+            {"session_id": session["id"], "cursor": "tampered-cursor"},
+            "cursor_invalid",
+            "/cursor",
+        ),
+    ]
+    for tool_name, arguments, expected_code, expected_path in cases:
+        res = _call(mcp_client, tool_name, arguments)
+        assert res["isError"] is False, (tool_name, res)
+        sc = res["structuredContent"]
+        assert sc["ok"] is False
+        assert sc["code"] == expected_code
+        assert sc["errors"][0]["path"] == expected_path
+
+
+def test_two_modeling_sessions_are_isolated_for_staged_and_published_instance_changes(mcp_client):
+    session_a = create_session(mcp_client)
+    session_b = create_session(mcp_client)
+
+    # Session A edits a definition and creates/modifies instances.
+    draft_a = deepcopy(session_a["draft"])
+    obj_id = draft_a["object_types"][0]["id"]
+    draft_a["object_types"][0]["display_name"] = "会话A专属伙伴"
+    session_a = save(mcp_client, session_a, draft_a).json()
+
+    customer_fact = baseline(mcp_client, session_a)["items"][0]
+    original_label = customer_fact["element"]["values"]["label"]
+    order_type = next(t for t in session_a["draft"]["object_types"] if t["name"] == "order")
+    link_type = session_a["draft"]["link_types"][0]
+    modified_customer = deepcopy(customer_fact["element"])
+    modified_customer.pop("id", None)
+    modified_customer["values"]["label"] = "云帆商行独享名"
+
+    session_a, batch_a = accept_all(
+        mcp_client,
+        session_a,
+        [
+            {
+                "client_ref": "only-in-a",
+                "operation": "create",
+                "target_kind": "material_object",
+                "after": {"type_id": order_type["id"], "values": {"order_no": "ORD-ONLY-A-99"}},
+            },
+            {
+                "client_ref": "link-in-a",
+                "operation": "create",
+                "target_kind": "material_link",
+                "after": {
+                    "type_id": link_type["id"],
+                    "source_id": {"client_ref": "only-in-a"},
+                    "target_id": customer_fact["target_id"],
+                },
+            },
+            {
+                **instance_update(customer_fact),
+                "operation": "update",
+                "after": modified_customer,
+            },
+        ],
+    )
+    staged_a_id = next(i["target_id"] for i in batch_a["items"] if i["client_ref"] == "only-in-a")
+    link_a_id = next(i["target_id"] for i in batch_a["items"] if i["client_ref"] == "link-in-a")
+
+    # Session A sees its own edits, staged object, staged link, and modified published instance.
+    assert _call(
+        mcp_client, "get_element", {"session_id": session_a["id"], "id": obj_id}
+    )["structuredContent"]["definition"]["display_name"] == "会话A专属伙伴"
+    assert _call(
+        mcp_client, "get_element", {"session_id": session_a["id"], "id": staged_a_id}
+    )["structuredContent"]["definition"]["values"]["order_no"] == "ORD-ONLY-A-99"
+    assert _call(
+        mcp_client, "get_element", {"session_id": session_a["id"], "id": customer_fact["target_id"]}
+    )["structuredContent"]["definition"]["values"]["label"] == "云帆商行独享名"
+
+    # Session B does NOT see A's draft edit, staged object, staged link, or pending instance update.
+    assert _call(
+        mcp_client, "get_element", {"session_id": session_b["id"], "id": obj_id}
+    )["structuredContent"]["definition"]["display_name"] != "会话A专属伙伴"
+    assert _call(
+        mcp_client,
+        "search_elements",
+        {"session_id": session_b["id"], "query": "ORD-ONLY-A-99"},
+    )["structuredContent"]["items"] == []
+    assert _call(
+        mcp_client, "get_element", {"session_id": session_b["id"], "id": staged_a_id}
+    )["structuredContent"]["code"] == "element_not_found"
+    assert _call(
+        mcp_client, "get_element", {"session_id": session_b["id"], "id": link_a_id}
+    )["structuredContent"]["code"] == "element_not_found"
+
+    b_customer = _call(
+        mcp_client, "get_element", {"session_id": session_b["id"], "id": customer_fact["target_id"]}
+    )["structuredContent"]
+    assert b_customer["definition"]["values"]["label"] == original_label
+    assert _call(
+        mcp_client,
+        "search_elements",
+        {"session_id": session_b["id"], "query": "云帆商行独享名"},
+    )["structuredContent"]["items"] == []
+
+    # Session A deletes the published instance -> invisible in A, still original in B.
+    latest_a_customer = next(
+        i for i in baseline(mcp_client, session_a)["items"] if i["target_id"] == customer_fact["target_id"]
+    )
+    session_a, _ = accept_all(
+        mcp_client,
+        session_a,
+        [{**instance_update(latest_a_customer), "operation": "delete", "after": None}],
+    )
+    assert _call(
+        mcp_client, "get_element", {"session_id": session_a["id"], "id": customer_fact["target_id"]}
+    )["structuredContent"]["code"] == "element_not_found"
+
+    b_customer_after_a_del = _call(
+        mcp_client, "get_element", {"session_id": session_b["id"], "id": customer_fact["target_id"]}
+    )["structuredContent"]
+    assert b_customer_after_a_del["definition"]["values"]["label"] == original_label
+    assert any(
+        i["id"] == customer_fact["target_id"]
+        for i in _call(
+            mcp_client,
+            "search_elements",
+            {"session_id": session_b["id"], "query": original_label, "kinds": ["material_object"]},
+        )["structuredContent"]["items"]
+    )
+

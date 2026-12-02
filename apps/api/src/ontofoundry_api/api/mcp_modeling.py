@@ -42,7 +42,7 @@ TOOLS = {
     ),
     "read_material": ToolSpec(
         "读取材料",
-        "不带 material_id 时按名称搜索本空间材料列表；带 material_id 时按真实 1 起始行号读取内容，支持 outline 大纲与 json_pointer 精确读取",
+        "不带 material_id 时按名称搜索本空间材料列表；带 material_id 时按真实 1 起始行号流式分页读取内容；5 MB 以内支持 outline 大纲与 json_pointer 精确读取",
         read_only=True,
         destructive=False,
     ),
@@ -54,7 +54,7 @@ TOOLS = {
     ),
     "get_element": ToolSpec(
         "读取草稿元素",
-        "按 UUID 返回本会话当前草稿或暂存实例的完整定义与 referenced_by 反查列表，可通过 include_evidence 按需带证据",
+        "按 UUID 返回本会话当前草稿或暂存实例的完整定义与 referenced_by 反查列表（反查超限时返回 referenced_by_total 与 referenced_by_next_cursor，传入 cursor 续读），可通过 include_evidence 按需带证据",
         read_only=True,
         destructive=False,
     ),

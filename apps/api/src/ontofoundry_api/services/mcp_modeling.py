@@ -43,7 +43,10 @@ from ontofoundry_api.services.instance_store import baseline as instance_baselin
 from ontofoundry_api.services.instance_store import require_open_session
 from ontofoundry_api.services.material_source import (
     MaterialSourceMissing,
+    iter_material_lines,
+    line_start_offsets,
     material_source_path,
+    split_material_lines,
 )
 from ontofoundry_api.services.mcp_ontology import (
     read_element_in_content,
@@ -56,6 +59,9 @@ from ontofoundry_api.services.sessions import session_draft
 # Design §6: keep each read page within 12 KiB (under DataAgent's 16 KiB fold
 # threshold) while always returning a single oversized item in full.
 MODELING_PAGE_BYTES = 12 * 1024
+# Structured material views (outline / json_pointer) load the full file into memory
+# and are capped at 5 MiB; larger files must be read via streaming start_line/end_line.
+MAX_STRUCTURED_MATERIAL_BYTES = 5 * 1024 * 1024
 MODELING_SCOPES = frozenset({"ontology:read", "mappings:read", "instances:read"})
 
 ModelingElementKind = Literal[
@@ -131,6 +137,7 @@ class SearchElementsInput(_SessionToolInput):
 class GetElementInput(_SessionToolInput):
     id: UUID
     include_evidence: bool = False
+    cursor: str | None = None
 
 
 INPUTS = {
@@ -151,6 +158,87 @@ class ModelingSessionContext:
     mappings_readable: bool
     instances_readable: bool
     auth_fingerprint: str
+
+
+def _field_error(
+    message: str,
+    *,
+    code: str,
+    path: str,
+    status_code: int = 422,
+    **extra: Any,
+) -> ServiceError:
+    error_code = "cursor_invalid" if code == "INVALID_CURSOR" else code.lower()
+    return ServiceError(
+        message,
+        code=code,
+        status_code=status_code,
+        details={
+            **extra,
+            "errors": [{"path": path, "code": error_code, "message": message}],
+        },
+    )
+
+
+def _decode_cursor(settings, cursor: str | None, context: list[Any]):
+    try:
+        return decode_cursor(settings, cursor, context)
+    except ServiceError as exc:
+        if exc.code == "INVALID_CURSOR":
+            raise _field_error(
+                str(exc),
+                code="INVALID_CURSOR",
+                path="/cursor",
+                status_code=exc.status_code,
+            ) from exc
+        raise
+
+
+def _pack_tail_list(
+    base: dict[str, Any],
+    tail: Sequence[Any],
+    *,
+    key: str,
+    total_key: str,
+    cursor_key: str,
+    settings,
+    cursor_context: list[Any],
+    section: dict[str, Any],
+    budget: int = MODELING_PAGE_BYTES,
+    min_items: int = 0,
+) -> dict[str, Any]:
+    """Fit as many leading entries of `tail` as stay within `budget`, with total + cursor."""
+    total = len(tail)
+
+    def make(count: int) -> dict[str, Any]:
+        nxt = (
+            encode_cursor(settings, cursor_context, count, section)
+            if count < total
+            else None
+        )
+        return {
+            **base,
+            key: list(tail[:count]),
+            total_key: total,
+            cursor_key: nxt,
+        }
+
+    full = make(total)
+    if _json_bytes(full) <= budget:
+        return full
+    lo, hi = min(min_items, total), total - 1
+    best = make(lo)
+    if _json_bytes(best) > budget:
+        return best
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        cand = make(mid)
+        if _json_bytes(cand) <= budget:
+            lo = mid
+            best = cand
+        else:
+            hi = mid - 1
+    return best
 
 
 def _json_bytes(value: Any) -> int:
@@ -207,7 +295,12 @@ def resolve_modeling_session(
     """Resolve session -> workspace -> creator edit permission -> open session (MM-05)."""
     record = db.get(ModelingSessionRecord, session_id)
     if record is None or record.draft_json.get("schema_version") != "core-1":
-        raise NotFoundError("建模会话不存在", code="SESSION_NOT_FOUND")
+        raise _field_error(
+            "建模会话不存在",
+            code="SESSION_NOT_FOUND",
+            path="/session_id",
+            status_code=404,
+        )
     workspace = db.get(WorkspaceRecord, record.workspace_id)
     if workspace is None:
         raise NotFoundError("工作空间不存在", code="WORKSPACE_NOT_FOUND")
@@ -216,7 +309,17 @@ def resolve_modeling_session(
         raise ForbiddenError("会话创建人不存在", code="SESSION_CREATOR_NOT_FOUND")
     principal = build_principal(creator, record.workspace_id)
     require_edit(db, record.workspace_id, principal)
-    require_open_session(record)
+    try:
+        require_open_session(record)
+    except ServiceError as exc:
+        if exc.code == "SESSION_ABANDONED":
+            raise _field_error(
+                str(exc),
+                code="SESSION_ABANDONED",
+                path="/session_id",
+                status_code=exc.status_code,
+            ) from exc
+        raise
     return ModelingSessionContext(
         session=record,
         workspace_id=record.workspace_id,
@@ -306,7 +409,7 @@ def _list_changes(
         last_publish.id if last_publish is not None else None,
         rows[0].id if rows else None,
     ]
-    offset, _ = decode_cursor(settings, args.cursor, cursor_context)
+    offset, _ = _decode_cursor(settings, args.cursor, cursor_context)
 
     actor_ids = sorted({row.actor_id for row in rows})
     actor_names: dict[str, str] = {}
@@ -453,7 +556,15 @@ def _list_tables(
         args.model_dump(mode="json", exclude={"cursor"}),
         ctx.auth_fingerprint,
     ]
-    offset, _ = decode_cursor(settings, args.cursor, cursor_context)
+    missing_section = {"kind": "missing_names"}
+    offset, section = _decode_cursor(settings, args.cursor, cursor_context)
+    if section is not None and section != missing_section:
+        raise _field_error(
+            "游标分段无效",
+            code="INVALID_CURSOR",
+            path="/cursor",
+            status_code=422,
+        )
 
     all_tables = _workspace_synced_tables(db, ctx.workspace_id)
     filtered = [
@@ -531,6 +642,31 @@ def _list_tables(
     ranked.sort(key=lambda pair: (pair[0], pair[1], pair[2]))
     items = [item for _, _, _, item in ranked]
 
+    if section == missing_section:
+        return _paginate_items(
+            missing_names,
+            offset=offset,
+            limit=args.limit,
+            settings=settings,
+            cursor_context=cursor_context,
+            section=missing_section,
+            build_envelope=lambda page, next_missing_cursor: {
+                "session_id": ctx.session.id,
+                "workspace_id": ctx.workspace_id,
+                "total": len(items),
+                "items": [],
+                "next_cursor": None,
+                "missing_names": page,
+                "missing_names_total": len(missing_names),
+                "missing_names_next_cursor": next_missing_cursor,
+            },
+        )
+
+    has_missing = args.names is not None and bool(missing_names)
+    reserved_missing_cursor = (
+        encode_cursor(settings, cursor_context, 0, missing_section) if has_missing else None
+    )
+
     def envelope(page: list[Any], next_cursor: str | None) -> dict[str, Any]:
         result: dict[str, Any] = {
             "session_id": ctx.session.id,
@@ -539,17 +675,32 @@ def _list_tables(
             "items": page,
             "next_cursor": next_cursor,
         }
-        if args.names is not None and missing_names:
-            result["missing_names"] = missing_names
+        if has_missing:
+            result["missing_names"] = []
+            result["missing_names_total"] = len(missing_names)
+            result["missing_names_next_cursor"] = reserved_missing_cursor
         return result
 
-    return _paginate_items(
+    page_result = _paginate_items(
         items,
         offset=offset,
         limit=args.limit,
         settings=settings,
         cursor_context=cursor_context,
         build_envelope=envelope,
+    )
+    if not has_missing:
+        return page_result
+    return _pack_tail_list(
+        page_result,
+        missing_names,
+        key="missing_names",
+        total_key="missing_names_total",
+        cursor_key="missing_names_next_cursor",
+        settings=settings,
+        cursor_context=cursor_context,
+        section=missing_section,
+        min_items=1 if not page_result["items"] else 0,
     )
 
 
@@ -596,7 +747,15 @@ def _describe_tables(
         args.model_dump(mode="json", exclude={"cursor"}),
         ctx.auth_fingerprint,
     ]
-    offset, _ = decode_cursor(settings, args.cursor, cursor_context)
+    missing_section = {"kind": "missing"}
+    offset, section = _decode_cursor(settings, args.cursor, cursor_context)
+    if section is not None and section != missing_section:
+        raise _field_error(
+            "游标分段无效",
+            code="INVALID_CURSOR",
+            path="/cursor",
+            status_code=422,
+        )
 
     all_tables = _workspace_synced_tables(db, ctx.workspace_id)
     col_tokens = list(dict.fromkeys(args.column_query.casefold().split()))
@@ -651,20 +810,64 @@ def _describe_tables(
                 }
             )
 
-    return _paginate_items(
+    if section == missing_section:
+        return _paginate_items(
+            missing,
+            offset=offset,
+            limit=args.limit,
+            settings=settings,
+            cursor_context=cursor_context,
+            section=missing_section,
+            build_envelope=lambda page, next_missing_cursor: {
+                "session_id": ctx.session.id,
+                "workspace_id": ctx.workspace_id,
+                "total": len(selected),
+                "tables": [],
+                "missing": page,
+                "missing_total": len(missing),
+                "missing_next_cursor": next_missing_cursor,
+                "next_cursor": None,
+            },
+        )
+
+    reserved_missing_cursor = (
+        encode_cursor(settings, cursor_context, 0, missing_section) if missing else None
+    )
+
+    def build_desc_envelope(page: list[Any], next_cursor: str | None) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "session_id": ctx.session.id,
+            "workspace_id": ctx.workspace_id,
+            "total": len(selected),
+            "tables": page,
+            "missing": [],
+            "next_cursor": next_cursor,
+        }
+        if missing:
+            result["missing_total"] = len(missing)
+            result["missing_next_cursor"] = reserved_missing_cursor
+        return result
+
+    page_result = _paginate_items(
         selected,
         offset=offset,
         limit=args.limit,
         settings=settings,
         cursor_context=cursor_context,
-        build_envelope=lambda page, next_cursor: {
-            "session_id": ctx.session.id,
-            "workspace_id": ctx.workspace_id,
-            "total": len(selected),
-            "tables": page,
-            "missing": missing,
-            "next_cursor": next_cursor,
-        },
+        build_envelope=build_desc_envelope,
+    )
+    if not missing:
+        return page_result
+    return _pack_tail_list(
+        page_result,
+        missing,
+        key="missing",
+        total_key="missing_total",
+        cursor_key="missing_next_cursor",
+        settings=settings,
+        cursor_context=cursor_context,
+        section=missing_section,
+        min_items=1 if not page_result["tables"] else 0,
     )
 
 
@@ -679,13 +882,13 @@ _YAML_TOP_KEY_RE = re.compile(r"^([A-Za-z0-9_.\-\u4e00-\u9fff]+)\s*:")
 
 
 class _JsonSource:
-    """JSON parser that records 1-based source line spans for every JSON Pointer."""
+    """JSON parser that records 1-based source line spans using shared line boundaries."""
 
     def __init__(self, text: str):
         self.text = text
         self.value = json.loads(text)
         self.nodes: dict[str, tuple[Any, int, int]] = {}
-        self.newlines = [i for i, ch in enumerate(text) if ch == "\n"]
+        self.line_starts = line_start_offsets(text)
         self._decoder = json.JSONDecoder()
         self._scan(0, "")
 
@@ -714,8 +917,8 @@ class _JsonSource:
 
     def line_range(self, pointer: str) -> tuple[int, int]:
         _, start, end = self.nodes[pointer]
-        line_start = bisect.bisect_left(self.newlines, start) + 1
-        line_end = bisect.bisect_left(self.newlines, max(start, end - 1)) + 1
+        line_start = bisect.bisect_right(self.line_starts, start)
+        line_end = bisect.bisect_right(self.line_starts, max(start, end - 1))
         return line_start, line_end
 
     def select(self, pointer: str) -> list[str]:
@@ -730,9 +933,10 @@ class _JsonSource:
             and 0 <= int(match[1]) <= int(match[2]) < len(node)
         ):
             return [f"{parent}/{i}" for i in range(int(match[1]), int(match[2]) + 1)]
-        raise ServiceError(
+        raise _field_error(
             f"JSON Pointer {pointer} 不存在",
             code="POINTER_NOT_FOUND",
+            path="/json_pointer",
             status_code=422,
         )
 
@@ -806,7 +1010,7 @@ def _json_outline(source: _JsonSource) -> list[dict[str, Any]]:
 
 
 def _text_outline(name: str, text: str) -> list[dict[str, Any]]:
-    lines = text.splitlines()
+    lines = split_material_lines(text)
     if name.lower().endswith(".csv"):
         reader = csv.reader(io.StringIO(text, newline=""))
         header = next(reader, [])
@@ -873,7 +1077,7 @@ def _read_material(
         args.model_dump(mode="json", exclude={"cursor"}),
         ctx.auth_fingerprint,
     ]
-    offset, _ = decode_cursor(settings, args.cursor, cursor_context)
+    offset, _ = _decode_cursor(settings, args.cursor, cursor_context)
 
     if args.material_id is None:
         query = select(MaterialRecord).where(
@@ -918,113 +1122,149 @@ def _read_material(
 
     record = db.get(MaterialRecord, args.material_id)
     if record is None or record.workspace_id != ctx.workspace_id:
-        raise NotFoundError("材料不存在", code="MATERIAL_NOT_FOUND")
+        raise _field_error(
+            "材料不存在",
+            code="MATERIAL_NOT_FOUND",
+            path="/material_id",
+            status_code=404,
+        )
+    if (
+        args.json_pointer is None
+        and not args.outline
+        and args.start_line is not None
+        and args.end_line is not None
+        and args.end_line < args.start_line
+    ):
+        raise _field_error(
+            "结束行号不能小于起始行号",
+            code="INVALID_LINE_RANGE",
+            path="/end_line",
+            status_code=422,
+        )
     try:
         path = material_source_path(db, settings, record)
-        text = path.read_text(encoding="utf-8-sig")
     except MaterialSourceMissing as exc:
-        raise NotFoundError("材料源文件缺失", code="MATERIAL_SOURCE_MISSING") from exc
+        raise _field_error(
+            "材料源文件缺失",
+            code="MATERIAL_SOURCE_MISSING",
+            path="/material_id",
+            status_code=404,
+        ) from exc
 
-    lines = text.splitlines()
-    material_meta = {
+    file_size = path.stat().st_size
+    material_meta: dict[str, Any] = {
         "id": record.id,
         "name": record.name,
         "origin": record.origin,
         "sha256": record.sha256,
         "byte_size": record.byte_size,
-        "total_lines": len(lines),
     }
 
-    if args.json_pointer is not None:
-        try:
-            source = _JsonSource(text)
-        except json.JSONDecodeError as exc:
-            raise ServiceError(
-                f"材料不是合法 JSON（第 {exc.lineno} 行第 {exc.colno} 列）",
-                code="INVALID_JSON",
+    if args.json_pointer is not None or args.outline:
+        if file_size > MAX_STRUCTURED_MATERIAL_BYTES:
+            limit_mb = MAX_STRUCTURED_MATERIAL_BYTES // (1024 * 1024)
+            raise _field_error(
+                f"材料体积（{file_size} 字节）超过结构化读取上限（{limit_mb} MB），"
+                "请去掉 outline / json_pointer 改用 start_line / end_line 按行读取",
+                code="MATERIAL_TOO_LARGE_FOR_STRUCTURED_READ",
+                path="/json_pointer" if args.json_pointer is not None else "/outline",
                 status_code=422,
-            ) from exc
-        pointers = source.select(args.json_pointer)
-        nodes: list[dict[str, Any]] = []
-        if len(pointers) == 1:
-            root_ptr = pointers[0]
-            root_val = source.nodes[root_ptr][0]
-            if isinstance(root_val, list):
-                for i in range(len(root_val)):
-                    child_ptr = f"{root_ptr}/{i}"
-                    ls, le = source.line_range(child_ptr)
-                    nodes.append(
-                        {
-                            "pointer": child_ptr,
-                            "line_start": ls,
-                            "line_end": le,
-                            "value": source.nodes[child_ptr][0],
-                        }
-                    )
-            elif isinstance(root_val, dict):
-                ls, le = source.line_range(root_ptr)
-                single_node = {
-                    "pointer": root_ptr,
-                    "line_start": ls,
-                    "line_end": le,
-                    "value": root_val,
-                }
-                if _json_bytes(single_node) <= MODELING_PAGE_BYTES - 512:
-                    nodes.append(single_node)
-                else:
-                    for key in root_val:
-                        escaped = str(key).replace("~", "~0").replace("/", "~1")
-                        child_ptr = f"{root_ptr}/{escaped}"
-                        cls, cle = source.line_range(child_ptr)
+                max_bytes=MAX_STRUCTURED_MATERIAL_BYTES,
+                byte_size=file_size,
+            )
+        text = path.read_text(encoding="utf-8-sig")
+        material_meta["total_lines"] = len(split_material_lines(text))
+
+        if args.json_pointer is not None:
+            try:
+                source = _JsonSource(text)
+            except json.JSONDecodeError as exc:
+                raise _field_error(
+                    f"材料不是合法 JSON（第 {exc.lineno} 行第 {exc.colno} 列）",
+                    code="INVALID_JSON",
+                    path="/json_pointer",
+                    status_code=422,
+                ) from exc
+            pointers = source.select(args.json_pointer)
+            nodes: list[dict[str, Any]] = []
+            if len(pointers) == 1:
+                root_ptr = pointers[0]
+                root_val = source.nodes[root_ptr][0]
+                if isinstance(root_val, list):
+                    for i in range(len(root_val)):
+                        child_ptr = f"{root_ptr}/{i}"
+                        ls, le = source.line_range(child_ptr)
                         nodes.append(
                             {
-                                "key": key,
                                 "pointer": child_ptr,
-                                "line_start": cls,
-                                "line_end": cle,
+                                "line_start": ls,
+                                "line_end": le,
                                 "value": source.nodes[child_ptr][0],
                             }
                         )
-            else:
-                ls, le = source.line_range(root_ptr)
-                nodes.append(
-                    {
+                elif isinstance(root_val, dict):
+                    ls, le = source.line_range(root_ptr)
+                    single_node = {
                         "pointer": root_ptr,
                         "line_start": ls,
                         "line_end": le,
                         "value": root_val,
                     }
-                )
-        else:
-            for ptr in pointers:
-                ls, le = source.line_range(ptr)
-                nodes.append(
-                    {
-                        "pointer": ptr,
-                        "line_start": ls,
-                        "line_end": le,
-                        "value": source.nodes[ptr][0],
-                    }
-                )
-        return _paginate_items(
-            nodes,
-            offset=offset,
-            limit=args.limit,
-            settings=settings,
-            cursor_context=cursor_context,
-            build_envelope=lambda page, next_cursor: {
-                "session_id": ctx.session.id,
-                "workspace_id": ctx.workspace_id,
-                "mode": "json_pointer",
-                "material": material_meta,
-                "pointer": args.json_pointer,
-                "total": len(nodes),
-                "items": page,
-                "next_cursor": next_cursor,
-            },
-        )
+                    if _json_bytes(single_node) <= MODELING_PAGE_BYTES - 512:
+                        nodes.append(single_node)
+                    else:
+                        for key in root_val:
+                            escaped = str(key).replace("~", "~0").replace("/", "~1")
+                            child_ptr = f"{root_ptr}/{escaped}"
+                            cls, cle = source.line_range(child_ptr)
+                            nodes.append(
+                                {
+                                    "key": key,
+                                    "pointer": child_ptr,
+                                    "line_start": cls,
+                                    "line_end": cle,
+                                    "value": source.nodes[child_ptr][0],
+                                }
+                            )
+                else:
+                    ls, le = source.line_range(root_ptr)
+                    nodes.append(
+                        {
+                            "pointer": root_ptr,
+                            "line_start": ls,
+                            "line_end": le,
+                            "value": root_val,
+                        }
+                    )
+            else:
+                for ptr in pointers:
+                    ls, le = source.line_range(ptr)
+                    nodes.append(
+                        {
+                            "pointer": ptr,
+                            "line_start": ls,
+                            "line_end": le,
+                            "value": source.nodes[ptr][0],
+                        }
+                    )
+            return _paginate_items(
+                nodes,
+                offset=offset,
+                limit=args.limit,
+                settings=settings,
+                cursor_context=cursor_context,
+                build_envelope=lambda page, next_cursor: {
+                    "session_id": ctx.session.id,
+                    "workspace_id": ctx.workspace_id,
+                    "mode": "json_pointer",
+                    "material": material_meta,
+                    "pointer": args.json_pointer,
+                    "total": len(nodes),
+                    "items": page,
+                    "next_cursor": next_cursor,
+                },
+            )
 
-    if args.outline:
         outline_kind = "text"
         try:
             source = _JsonSource(text)
@@ -1051,42 +1291,10 @@ def _read_material(
             },
         )
 
-    # Default mode: read text lines with real 1-based line numbers for citations.
-    total_lines = len(lines)
-    if total_lines == 0:
-        return {
-            "session_id": ctx.session.id,
-            "workspace_id": ctx.workspace_id,
-            "mode": "lines",
-            "material": material_meta,
-            "line_start": 0,
-            "line_end": 0,
-            "content": "",
-            "next_cursor": None,
-        }
+    # Default mode: stream lines using shared line boundaries so large files never load in full.
     req_start = args.start_line or 1
-    req_end = min(args.end_line, total_lines) if args.end_line is not None else total_lines
-    if req_start > total_lines or req_end < req_start:
-        raise ServiceError(
-            f"行号范围无效（材料共 {total_lines} 行）",
-            code="INVALID_LINE_RANGE",
-            status_code=422,
-        )
+    req_end = args.end_line
     window_start = req_start + offset
-    if window_start > req_end:
-        return {
-            "session_id": ctx.session.id,
-            "workspace_id": ctx.workspace_id,
-            "mode": "lines",
-            "material": material_meta,
-            "line_start": req_end,
-            "line_end": req_end,
-            "content": "",
-            "next_cursor": None,
-        }
-
-    rendered: list[str] = []
-    last_lineno = window_start - 1
 
     def build_lines_envelope(
         chunk: list[str], start_no: int, end_no: int, next_cursor: str | None
@@ -1102,28 +1310,71 @@ def _read_material(
             "next_cursor": next_cursor,
         }
 
-    for lineno in range(window_start, req_end + 1):
-        rendered.append(f"{lineno}→{lines[lineno - 1]}")
+    rendered: list[str] = []
+    last_lineno = window_start - 1
+    seen_lines = 0
+    has_more = False
+    oversized_single = False
+    reached_eof = True
+
+    for lineno, line_text in iter_material_lines(path):
+        seen_lines = lineno
+        if lineno < window_start:
+            continue
+        if req_end is not None and lineno > req_end:
+            reached_eof = False
+            break
+        if oversized_single:
+            # Confirmed at least one more line exists after an oversized single line.
+            has_more = True
+            reached_eof = False
+            break
+        rendered.append(f"{lineno}→{line_text}")
         next_offset = (lineno + 1) - req_start
-        next_cursor = (
+        probe_cursor = (
             encode_cursor(settings, cursor_context, next_offset)
-            if lineno < req_end
+            if (req_end is None or lineno < req_end)
             else None
         )
-        candidate = build_lines_envelope(rendered, window_start, lineno, next_cursor)
+        candidate = build_lines_envelope(rendered, window_start, lineno, probe_cursor)
         if _json_bytes(candidate) > MODELING_PAGE_BYTES:
             if len(rendered) == 1:
-                # Single oversized line is returned in full without truncation.
-                return candidate
+                # Single oversized line is returned in full; peek one line to set next_cursor.
+                last_lineno = lineno
+                oversized_single = True
+                if req_end is not None and lineno >= req_end:
+                    reached_eof = False
+                    break
+                continue
             rendered.pop()
+            has_more = True
+            reached_eof = False
             break
         last_lineno = lineno
+        if req_end is not None and lineno >= req_end:
+            reached_eof = False
+            break
+
+    if reached_eof:
+        material_meta["total_lines"] = seen_lines
+
+    if not rendered:
+        if seen_lines == 0:
+            material_meta["total_lines"] = 0
+            return build_lines_envelope([], 0, 0, None)
+        if offset == 0 and req_start > seen_lines:
+            raise _field_error(
+                f"起始行号超出材料范围（材料共 {seen_lines} 行）",
+                code="INVALID_LINE_RANGE",
+                path="/start_line",
+                status_code=422,
+            )
+        end_marker = min(req_end, seen_lines) if req_end is not None else seen_lines
+        return build_lines_envelope([], end_marker, end_marker, None)
 
     next_offset = (last_lineno + 1) - req_start
     next_cursor = (
-        encode_cursor(settings, cursor_context, next_offset)
-        if last_lineno < req_end
-        else None
+        encode_cursor(settings, cursor_context, next_offset) if has_more else None
     )
     return build_lines_envelope(rendered, window_start, last_lineno, next_cursor)
 
@@ -1147,7 +1398,7 @@ def _search_elements(
         args.model_dump(mode="json", exclude={"cursor"}),
         ctx.auth_fingerprint,
     ]
-    offset, _ = decode_cursor(settings, args.cursor, cursor_context)
+    offset, _ = _decode_cursor(settings, args.cursor, cursor_context)
     items, retrieval, unmatched = search_elements_in_content(
         args.query,
         draft,
@@ -1180,8 +1431,27 @@ def _get_element(
     db: Session,
     ctx: ModelingSessionContext,
     args: GetElementInput,
+    settings,
 ) -> dict[str, Any]:
-    draft, instance_items, _ = _session_content(db, ctx)
+    draft, instance_items, change_seq = _session_content(db, ctx)
+    ref_section = {"kind": "referenced_by"}
+    cursor_context = [
+        ctx.session.id,
+        ctx.workspace_id,
+        ctx.session.draft_sha256,
+        change_seq,
+        "get_element",
+        str(args.id),
+        ctx.auth_fingerprint,
+    ]
+    offset, section = _decode_cursor(settings, args.cursor, cursor_context)
+    if section is not None and section != ref_section:
+        raise _field_error(
+            "游标分段无效",
+            code="INVALID_CURSOR",
+            path="/cursor",
+            status_code=422,
+        )
     found = read_element_in_content(
         draft,
         instance_items,
@@ -1191,12 +1461,47 @@ def _get_element(
         include_instances=ctx.instances_readable,
     )
     if found is None:
-        raise NotFoundError("元素不存在", code="ELEMENT_NOT_FOUND")
-    return {
+        raise _field_error(
+            "元素不存在",
+            code="ELEMENT_NOT_FOUND",
+            path="/id",
+            status_code=404,
+        )
+    all_refs = found["referenced_by"]
+    if section == ref_section:
+        return _paginate_items(
+            all_refs,
+            offset=offset,
+            limit=max(len(all_refs), 1),
+            settings=settings,
+            cursor_context=cursor_context,
+            section=ref_section,
+            build_envelope=lambda page, next_cursor: {
+                "session_id": ctx.session.id,
+                "workspace_id": ctx.workspace_id,
+                "id": found["id"],
+                "kind": found["kind"],
+                "referenced_by": page,
+                "referenced_by_total": len(all_refs),
+                "referenced_by_next_cursor": next_cursor,
+            },
+        )
+    base = {
         "session_id": ctx.session.id,
         "workspace_id": ctx.workspace_id,
-        **found,
+        **{k: v for k, v in found.items() if k != "referenced_by"},
     }
+    return _pack_tail_list(
+        base,
+        all_refs,
+        key="referenced_by",
+        total_key="referenced_by_total",
+        cursor_key="referenced_by_next_cursor",
+        settings=settings,
+        cursor_context=cursor_context,
+        section=ref_section,
+        min_items=0,
+    )
 
 
 def invoke(
@@ -1221,5 +1526,5 @@ def invoke(
     if name == "search_elements":
         return _search_elements(db, ctx, args, settings)
     if name == "get_element":
-        return _get_element(db, ctx, args)
+        return _get_element(db, ctx, args, settings)
     raise ServiceError(f"未知建模工具：{name}", code="UNKNOWN_TOOL", status_code=400)
