@@ -759,3 +759,15 @@ class ChangeEventRecord(Base):
     before: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     after: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     cause_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    atomic_group_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    undone_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ChangeLogCutoffRecord(Base):
+    """Persisted undo cutoff boundaries (global upgrade and per-session merge-resolve, MM-15)."""
+
+    __tablename__ = "change_log_cutoffs"
+
+    name: Mapped[str] = mapped_column(String(64), primary_key=True)
+    cutoff_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    cutoff_seq: Mapped[int | None] = mapped_column(Integer, nullable=True)

@@ -17,13 +17,7 @@ from ontofoundry_api.contracts.proposal_submit import (
     NoChangeResponse,
     ProposalSubmitResponse,
 )
-from ontofoundry_api.contracts.read_models import ElementSaveImpact
-from ontofoundry_api.contracts.session_writes import (
-    ChangeEventPageRead,
-    ElementSave,
-    ElementSavePreview,
-    SessionRead,
-)
+from ontofoundry_api.contracts.session_writes import ChangeEventPageRead
 from ontofoundry_api.database import get_db
 from ontofoundry_api.db_models import (
     MaterialRecord,
@@ -33,7 +27,7 @@ from ontofoundry_api.db_models import (
 )
 from ontofoundry_api.domain.core import MaterialObject, Strict
 from ontofoundry_api.domain.models import PROPOSAL_COLLECTIONS
-from ontofoundry_api.services import change_log, changes, instance_store
+from ontofoundry_api.services import change_log, instance_store
 from ontofoundry_api.services.access import can_edit_workspace, require_edit, require_read
 from ontofoundry_api.services.element_diff import element_label, field_changes, owner_label
 from ontofoundry_api.services.errors import ServiceError
@@ -406,32 +400,6 @@ def revise_dataset_source(
         request.app.state.settings,
         actor_id=user.id,
     )
-
-
-@router.post("/element-saves/preview", response_model=ElementSaveImpact)
-def preview_element(
-    workspace_id: str,
-    session_id: str,
-    body: ElementSavePreview,
-    request: Request,
-    db: Session = Depends(get_db),
-    user: Principal = Depends(current_principal),
-):
-    require_edit(db, str(workspace_id), user)
-    return changes.preview_element_save(db, workspace_id, session_id, body, request.app.state.settings, user.id)
-
-
-@router.post("/element-saves", response_model=SessionRead)
-def save_element(
-    workspace_id: str,
-    session_id: str,
-    body: ElementSave,
-    request: Request,
-    db: Session = Depends(get_db),
-    user: Principal = Depends(current_principal),
-):
-    require_edit(db, str(workspace_id), user)
-    return changes.save_element(db, workspace_id, session_id, body, request.app.state.settings, user.id)
 
 
 MAX_RESULT_BYTES = 8 * 1024 * 1024

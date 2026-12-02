@@ -123,60 +123,47 @@ def test_no_update_or_delete_path_exists_for_change_events(client):
     }
 
 
-def test_human_save_coalesce_revert_and_rollback_record_two_layers(client):
+def test_human_save_records_direct_draft_events_and_rolls_back(client):
     session = create_session(client)
     target = session["draft"]["object_types"][0]
     target_id = target["id"]
 
-    # 1. First human save -> proposal:created (accepted) + draft:updated (cause_id -> proposal event)
+    # 1. First human save -> single draft:updated event (MM-01, no proposal layer).
     d1 = deepcopy(session["draft"])
     d1["object_types"][0]["description"] = "第一次人工修改"
     s1 = submit_element_save(client, d1, session=session).json()
 
     page1 = events_for(client, s1["id"], target_id=target_id).json()
-    assert len(page1["items"]) == 2
-    draft_ev1, prop_ev1 = page1["items"]
-    assert prop_ev1["subject"] == "proposal"
-    assert prop_ev1["action"] == "created"
-    assert prop_ev1["actor_kind"] == "human"
-    assert prop_ev1["actor_id"] == DEV_USER_ID
-    assert prop_ev1["run_token"] is None
-    assert prop_ev1["before"] is None
-    assert prop_ev1["after"]["status"] == "accepted"
-    assert prop_ev1["after"]["after"]["description"] == "第一次人工修改"
-
+    assert len(page1["items"]) == 1
+    draft_ev1 = page1["items"][0]
     assert draft_ev1["subject"] == "draft"
     assert draft_ev1["action"] == "updated"
-    assert draft_ev1["cause_id"] == prop_ev1["id"]
-    assert draft_ev1["proposal_id"] == prop_ev1["proposal_id"]
+    assert draft_ev1["actor_kind"] == "human"
+    assert draft_ev1["actor_id"] == DEV_USER_ID
+    assert draft_ev1["run_token"] is None
+    assert draft_ev1["proposal_id"] is None
     assert draft_ev1["before"]["description"] == target["description"]
     assert draft_ev1["after"]["description"] == "第一次人工修改"
 
-    # 2. Repeated save folds -> proposal:revised + draft:updated
+    # 2. Repeated save appends another draft:updated event.
     d2 = deepcopy(s1["draft"])
     d2["object_types"][0]["description"] = "第二次人工修改"
     s2 = submit_element_save(client, d2, session=s1).json()
     page2 = events_for(client, s2["id"], target_id=target_id).json()
-    assert len(page2["items"]) == 4
-    draft_ev2, prop_ev2 = page2["items"][:2]
-    assert prop_ev2["subject"] == "proposal"
-    assert prop_ev2["action"] == "revised"
-    assert prop_ev2["before"]["after"]["description"] == "第一次人工修改"
-    assert prop_ev2["after"]["after"]["description"] == "第二次人工修改"
-    assert draft_ev2["cause_id"] == prop_ev2["id"]
+    assert len(page2["items"]) == 2
+    draft_ev2 = page2["items"][0]
+    assert draft_ev2["subject"] == "draft"
+    assert draft_ev2["action"] == "updated"
     assert draft_ev2["before"]["description"] == "第一次人工修改"
     assert draft_ev2["after"]["description"] == "第二次人工修改"
 
-    # 3. Saving back to original value -> proposal:rejected + draft:updated
+    # 3. Saving back to original value appends a draft:updated event back to original.
     s3 = submit_element_save(client, session["draft"], session=s2).json()
     page3 = events_for(client, s3["id"], target_id=target_id).json()
-    assert len(page3["items"]) == 6
-    draft_ev3, prop_ev3 = page3["items"][:2]
-    assert prop_ev3["subject"] == "proposal"
-    assert prop_ev3["action"] == "rejected"
-    assert prop_ev3["before"]["status"] == "accepted"
-    assert prop_ev3["after"]["status"] == "rejected"
-    assert draft_ev3["cause_id"] == prop_ev3["id"]
+    assert len(page3["items"]) == 3
+    draft_ev3 = page3["items"][0]
+    assert draft_ev3["subject"] == "draft"
+    assert draft_ev3["action"] == "updated"
     assert draft_ev3["before"]["description"] == "第二次人工修改"
     assert draft_ev3["after"]["description"] == target["description"]
 
@@ -413,11 +400,8 @@ def test_resolve_merge_and_publish_record_draft_and_version_events(client):
     b_events = events_for(client, s_b["id"], target_id=target_id).json()["items"]
     draft_row = next(e for e in b_events if e["subject"] == "draft" and e["after"] and e["after"].get("description") == "人工合并描述")
     assert draft_row["action"] == "updated"
+    assert draft_row["actor_kind"] == "human"
     assert draft_row["before"]["description"] == "会话B冲突描述"
-    # A value typed while resolving is the user's own edit: an accepted human proposal (§4.3).
-    proposal_row = next(e for e in b_events if e["id"] == draft_row["cause_id"])
-    assert proposal_row["subject"] == "proposal" and proposal_row["actor_kind"] == "human"
-    assert proposal_row["after"]["after"]["description"] == "人工合并描述"
 
 
 def test_resolving_with_the_latest_version_only_moves_the_base(client):
@@ -454,13 +438,13 @@ def test_change_events_pagination_and_cursor_validation(client):
         s = submit_element_save(client, d, session=s).json()
 
     full = events_for(client, s["id"], target_id=target_id, limit=50).json()
-    assert len(full["items"]) == 10
+    assert len(full["items"]) == 5
     assert full["next_cursor"] is None
 
     collected = []
     cursor = None
     while True:
-        page = events_for(client, s["id"], target_id=target_id, limit=3, cursor=cursor).json()
+        page = events_for(client, s["id"], target_id=target_id, limit=2, cursor=cursor).json()
         collected.extend(page["items"])
         cursor = page["next_cursor"]
         if cursor is None:

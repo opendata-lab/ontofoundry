@@ -49,6 +49,8 @@ READS = [
     ("GET", S + "/instances"), ("GET", S + "/instance-baseline"),
     ("GET", S + "/proposal-batches"), ("GET", S + "/proposal-batches/{batch_id}"),
     ("GET", S + "/change-events"),
+    ("GET", S + "/unpublished-changes"),
+    ("GET", S + "/publish-issues"),
     ("GET", A), ("GET", A + "/events"),
     ("GET", A + "/files/{rel_path:path}"), ("GET", W + "/instances"),
     ("GET", W + "/instances/{kind}/{instance_id}/history"),
@@ -161,7 +163,7 @@ def matrix(client, monkeypatch):
                session_id=session["id"], material_id=material["id"], import_id=imported["import_id"],
                adapter_id="ontofoundry-core-1", content_sha256=export["content_sha256"], batch_id=bid,
                job_id=job, type_id=draft["object_types"][0]["id"], instance_id=instance["target_id"],
-               kind="material_object", ref=ref, member_id=99999, user_id=uid, proposal_id=str(uuid4()))
+               kind="material_object", ref=ref, member_id=99999, user_id=uid, proposal_id=str(uuid4()), event_id=str(uuid4()))
     yield dict(client=client, ids=ids, draft=draft, session=session, uid=uid)
     source.dispose()
 
