@@ -18,6 +18,13 @@
       "registration": "由管理员在 DataAgent 管理后台登记并挂载到 agent_ontofoundry_qa；安装脚本不访问后台"
     },
     {
+      "name": "OpenDataWorks",
+      "url_template": "<ODW_BACKEND_BASE_URL>/api/mcp/",
+      "tools": ["odw_query_readonly"],
+      "authentication": "管理员配置只授只读角色的服务账号 Token（Authorization: Bearer <ODW_AGENT_SERVICE_TOKEN>）；禁止把真实令牌写进包",
+      "registration": "由管理员在 DataAgent 管理后台登记并保留挂载到 agent_ontofoundry_qa（升级时不要去掉）；安装脚本不访问后台"
+    },
+    {
       "name": "OntoFoundry Modeling",
       "url_template": "<ONTOFOUNDRY_BASE_URL>/api/v1/mcp/modeling",
       "tools": [
@@ -30,7 +37,7 @@
         "apply_changes",
         "add_objects_from_tables"
       ],
-      "authentication": "管理员在 DataAgent 建模 Agent 上一次性登记，使用平台部署配置的建模专用令牌（Bearer Token）；每个工具带 session_id 参数，禁止把真实令牌写进包",
+      "authentication": "管理员在 DataAgent 建模 Agent 上一次性登记，使用平台环境变量 ONTOFOUNDRY_MODELING_MCP_TOKEN（Bearer Token，至少 24 字符且必须与 ONTOFOUNDRY_MCP_TOKEN 不同）；每个工具带 session_id 参数，禁止把真实令牌写进包",
       "registration": "由管理员在 DataAgent 管理后台登记并挂载到 agent_ontofoundry；安装脚本不访问后台"
     }
   ],
@@ -47,7 +54,7 @@
       "name": "agent_ontofoundry_qa",
       "config": "agents/agent_ontofoundry_qa.md",
       "skills": ["semantic-grounding"],
-      "mcp_services": ["OntoFoundry"]
+      "mcp_services": ["OntoFoundry", "OpenDataWorks"]
     }
   ],
   "limitations": [

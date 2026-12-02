@@ -9,6 +9,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 BASE = Path(__file__).resolve().parent
 SKILLS = ("ontology-modeling", "semantic-grounding")
+RETIRED_ZIPS = ("ontology-discovery.zip", "entity-extraction.zip")
 EXCLUDED = shutil.ignore_patterns("__pycache__", "*.pyc", ".pytest_cache", ".DS_Store", "tests", "offline_budget.py")
 
 
@@ -46,6 +47,10 @@ def build(output):
         for filename in ("plugin.json", "install.sh", "迁移说明.md"):
             shutil.copy2(BASE / filename, plugin / filename)
         archive(plugin, output / "ontofoundry-dataagent-plugin.zip")
+    for retired in RETIRED_ZIPS:
+        retired_path = output / retired
+        if retired_path.exists():
+            retired_path.unlink()
     return [output / f"{name}.zip" for name in SKILLS] + [output / "ontofoundry-dataagent-plugin.zip"]
 
 

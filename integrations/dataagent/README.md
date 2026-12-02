@@ -33,13 +33,11 @@ make -C integrations/dataagent zip
 
 ## 发布步骤
 
-1. 升级前按 [迁移说明](迁移说明.md) 确认没有进行中的建模和未处理的待审批次，并提醒用户将已接受但未发布的修改先发布；备份数据库、文件卷与当前 DataAgent 技能和 Agent 配置。
-2. 平台与 DataAgent 侧同时升级；解压插件包执行 `SKILLS_ROOT_DIR=<技能根目录> sh install.sh`，或在后台分别上传两个独立技能 ZIP。安装脚本只复制并校验两个技能目录，不连接后台、不重启、不删除旧技能。
-3. 管理员按 `plugin.json` 在 DataAgent 管理后台登记：
-   - **建模 MCP**（`OntoFoundry Modeling`）：地址 `<ONTOFOUNDRY_BASE_URL>/api/v1/mcp/modeling`，使用平台部署配置的建模专用令牌，核对 6 读 2 写共 8 个工具，挂载到建模 Agent。
-   - **问数只读 MCP**（`OntoFoundry`）：地址 `<ONTOFOUNDRY_BASE_URL>/api/v1/workspaces/<workspace_id>/mcp`，使用只读令牌（`ONTOFOUNDRY_MCP_TOKEN`），核对 5 个工具（含 `resolve_entity`），挂载到问数 Agent（不接受建模令牌）。问数统计另通过 OpenDataWorks 只读 MCP。
-4. 更新已有 Agent 并发布：
-   - [建模 Agent](agents/agent_ontofoundry.md)：改为仅挂载 `ontology-modeling` 与建模 MCP，`max_turns=80`，高级设置“计划等待超时后”保持“继续等待用户确认”（关闭超时自动批准）；同步“系统提示词：”后的正文并发布。
-   - [问数 Agent](agents/agent_ontofoundry_qa.md)：保持挂载 `semantic-grounding` 与问数只读 MCP。
-5. 停用并备份移走旧技能目录（`ontology-discovery`、`entity-extraction`），按 [迁移说明](迁移说明.md) 对建模 Agent 的已有话题执行一次快照刷新 SQL，然后重启 DataAgent 并检查两个技能能力目录。
-6. 按 [迁移说明](迁移说明.md) 对升级前的旧会话与新会话分别冒烟验证。更新 `shared/`、`skills/` 或 `agents/` 后须重新打包安装并同步发布。
+1. 按 [迁移说明](迁移说明.md) 清空进行中建模与待审批次，提醒用户升级前先发布；停止两边服务并备份数据库、文件卷、旧技能目录与 Agent 后台配置。
+2. 升级平台（配置 `ONTOFOUNDRY_MODELING_MCP_TOKEN`，至少 24 字符且与 `ONTOFOUNDRY_MCP_TOKEN` 不同）并执行数据库迁移；DataAgent 侧移走旧技能目录（`ontology-discovery`、`entity-extraction`）后运行 `SKILLS_ROOT_DIR=<技能根目录> sh install.sh` 安装 `ontology-modeling` 与 `semantic-grounding`。
+3. 启动两边服务，用 `ONTOFOUNDRY_MODELING_MCP_TOKEN` 验证 `/api/v1/mcp/modeling` 的 `tools/list` 返回 8 个工具。
+4. 管理员在 DataAgent 后台完成配置并发布：
+   - 登记 **建模 MCP**（`OntoFoundry Modeling`）：`<ONTOFOUNDRY_BASE_URL>/api/v1/mcp/modeling`，鉴权用 `ONTOFOUNDRY_MODELING_MCP_TOKEN`，核对 8 个工具。
+   - 更新 [建模 Agent](agents/agent_ontofoundry.md)：改为仅挂载 `ontology-modeling` 与建模 MCP，`max_turns=80`，高级设置“计划等待超时后”保持“继续等待用户确认”（关闭超时自动批准）；同步“系统提示词：”后的正文并发布。
+   - 核对 [问数 Agent](agents/agent_ontofoundry_qa.md)：保留挂载 `semantic-grounding`、问数只读 MCP（`/api/v1/workspaces/<workspace_id>/mcp`）以及 **OpenDataWorks 只读 MCP（`odw_query_readonly`）**，升级时不要去掉。
+5. 按 [迁移说明](迁移说明.md) 对建模 Agent 已有普通话题（`is_agent_preview = 0`）执行一次快照刷新 SQL，然后用一个升级前的旧会话和新建会话分别冒烟验证。更新 `shared/`、`skills/` 或 `agents/` 后须重新打包安装并同步发布。

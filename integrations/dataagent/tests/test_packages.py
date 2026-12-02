@@ -9,7 +9,7 @@ from pathlib import Path
 from zipfile import ZipFile
 
 import pytest
-from build_packages import SKILLS, build
+from build_packages import RETIRED_ZIPS, SKILLS, build
 from jsonschema import Draft202012Validator, FormatChecker
 
 BASE = Path(__file__).resolve().parents[1]
@@ -58,6 +58,20 @@ def test_build_produces_two_skill_zips_and_plugin_archive(packages):
     assert {path.name for path in packages.glob("*.zip")} == expected
 
 
+def test_build_removes_retired_skill_zips(tmp_path):
+    for retired in RETIRED_ZIPS:
+        (tmp_path / retired).write_bytes(b"stale-zip")
+    build(tmp_path)
+    remaining = {path.name for path in tmp_path.glob("*.zip")}
+    assert remaining == {
+        "ontology-modeling.zip",
+        "semantic-grounding.zip",
+        "ontofoundry-dataagent-plugin.zip",
+    }
+    for retired in RETIRED_ZIPS:
+        assert not (tmp_path / retired).exists()
+
+
 def test_modeling_skill_package_is_pure_markdown_method(packages, tmp_path):
     with ZipFile(packages / "ontology-modeling.zip") as archive:
         names = archive.namelist()
@@ -84,11 +98,15 @@ def test_modeling_skill_package_is_pure_markdown_method(packages, tmp_path):
         for doc in [skill / "SKILL.md", *(skill / "references").rglob("*.md")]
     )
     for required in (
-        "计划",
+        "计划卡",
+        "AskUserQuestion",
         "list_changes",
         "人工担保证据",
         "snapshot_date_column",
         "显式导入",
+        "学生选课",
+        "many_to_many",
+        "mapping_table",
     ):
         assert required in combined_text, required
     for forbidden in FORBIDDEN_MODELING_TOKENS:
@@ -197,7 +215,9 @@ def test_plugin_manifest_and_install_script(packages, tmp_path):
         "get_object",
         "resolve_entity",
     ]
+    assert services["OpenDataWorks"]["tools"] == ["odw_query_readonly"]
     assert services["OntoFoundry Modeling"]["url_template"].endswith("/api/v1/mcp/modeling")
+    assert "ONTOFOUNDRY_MODELING_MCP_TOKEN" in services["OntoFoundry Modeling"]["authentication"]
     assert services["OntoFoundry Modeling"]["tools"] == [
         "list_changes",
         "list_tables",
@@ -214,6 +234,7 @@ def test_plugin_manifest_and_install_script(packages, tmp_path):
     assert agents["agent_ontofoundry"]["max_turns"] == 80
     assert agents["agent_ontofoundry"]["plan_timeout_action"] == "park"
     assert agents["agent_ontofoundry_qa"]["skills"] == ["semantic-grounding"]
+    assert agents["agent_ontofoundry_qa"]["mcp_services"] == ["OntoFoundry", "OpenDataWorks"]
 
     target = tmp_path / "installed with spaces"
     env = {**os.environ, "SKILLS_ROOT_DIR": str(target)}

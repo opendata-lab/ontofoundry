@@ -47,9 +47,9 @@ for skill in ontology-modeling semantic-grounding; do
 done
 cat <<'STEPS'
 管理员后续步骤（脚本不连接后台、不重启、不删除旧技能）：
-1. 按 plugin.json 在 DataAgent 管理后台登记建模 MCP（<ONTOFOUNDRY_BASE_URL>/api/v1/mcp/modeling，建模专用令牌）并核对 8 个工具；核对问数只读 MCP（<ONTOFOUNDRY_BASE_URL>/api/v1/workspaces/<workspace_id>/mcp，5 个工具）。
-2. 已有 agent_ontofoundry 改为仅挂载 ontology-modeling 技能和建模 MCP，max_turns=80，高级设置“计划等待超时后”保持“继续等待用户确认”（关闭超时自动批准）；已有 agent_ontofoundry_qa 挂载 semantic-grounding。
-3. 从 agents/*.md 复制“系统提示词：”后的正文，同步并发布两个已有 Agent。不要把配置说明粘入系统正文。
-4. 停用并备份移走旧 ontology-discovery、entity-extraction 目录；对建模 Agent 已有话题执行 迁移说明.md 中的快照刷新 SQL 后重启 DataAgent，检查两个技能能力目录。
-5. 按 迁移说明.md 的升级验收清单在新旧会话分别冒烟验收。
+1. 备份并移走旧 ontology-discovery、entity-extraction 目录；确认平台已配置 ONTOFOUNDRY_MODELING_MCP_TOKEN，启动两边服务。
+2. 按 plugin.json 在 DataAgent 管理后台登记建模 MCP（<ONTOFOUNDRY_BASE_URL>/api/v1/mcp/modeling，令牌为 ONTOFOUNDRY_MODELING_MCP_TOKEN）并核对 8 个工具。
+3. 已有 agent_ontofoundry 改为仅挂载 ontology-modeling 技能和建模 MCP，max_turns=80，高级设置“计划等待超时后”保持“继续等待用户确认”（关闭超时自动批准）；已有 agent_ontofoundry_qa 保留挂载 semantic-grounding、OntoFoundry 只读 MCP 与 OpenDataWorks 只读 MCP（odw_query_readonly，不要去掉）。
+4. 从 agents/*.md 复制“系统提示词：”后的正文，同步并发布两个已有 Agent。不要把配置说明粘入系统正文。
+5. 按 迁移说明.md 对建模 Agent 已有普通话题（is_agent_preview = 0）执行快照刷新 SQL，然后用一个旧会话与新会话冒烟验收。
 STEPS

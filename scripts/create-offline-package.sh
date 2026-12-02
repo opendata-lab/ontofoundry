@@ -98,6 +98,11 @@ ONTOFOUNDRY_DATAAGENT_API_PREFIX=/api/v1/nl2sql
 # MCP 地址为 http://<服务器IP>:8010/api/v1/workspaces/<工作空间ID>/mcp。
 # 只读：可读定义、数据绑定和实例。
 ONTOFOUNDRY_MCP_TOKEN=ontofoundry-mcp-default-token
+# DataAgent 建模 Agent 写入会话草稿用的建模专用 MCP 令牌（至少 24 个字符，必须与
+# ONTOFOUNDRY_MCP_TOKEN 不同，可用 openssl rand -hex 24 生成）；留空时 /api/v1/mcp/modeling 返回 503。
+# 在 DataAgent 的 OntoFoundry Modeling MCP 配置里填鉴权头 Authorization: Bearer <同一个值>，
+# MCP 地址为 http://<服务器IP>:8010/api/v1/mcp/modeling。
+ONTOFOUNDRY_MODELING_MCP_TOKEN=
 
 # DataAgent 回调本平台 MCP 用的地址。留空即用浏览器访问的地址
 # （http://<服务器IP>:8010），DataAgent 能访问到它就不用填。
