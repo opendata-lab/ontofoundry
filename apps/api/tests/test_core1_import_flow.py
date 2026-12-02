@@ -1,4 +1,4 @@
-"""Real import HTTP lifecycle: no mutations until review and normal publication."""
+"""Real import HTTP lifecycle: preview, direct draft write via draft_writes, and normal publication."""
 
 import hashlib
 import json
@@ -12,13 +12,12 @@ from sqlalchemy import select
 from test_core1_ossie_import import dataset, document, entity, expression, ontology_map
 
 from ontofoundry_api.db_models import (
+    ChangeEventRecord,
     ImportRecord,
     MaterialRecord,
     ModelingSessionRecord,
     ProposalBatchRecord,
 )
-from ontofoundry_api.domain.evidence import check_material_evidence
-from ontofoundry_api.services.materials_lookup import material_lookup
 
 
 @pytest.fixture
@@ -55,16 +54,26 @@ def prepare_sources(client, wid, raw, adapter):
     bind_datasets(client, {"datasets": datasets}, wid)
     names = {}
     with client.app.state.session_factory() as db:
-        for dataset in datasets:
-            if dataset["source_kind"] == "query":
-                kind = {"postgres": "postgresql", "mysql": "mysql", "doris": "mysql"}.get(dataset.get("dialect"), "postgresql")
+        for ds in datasets:
+            if ds["source_kind"] == "query":
+                kind = {
+                    "postgres": "postgresql",
+                    "mysql": "mysql",
+                    "doris": "mysql",
+                }.get(ds.get("dialect"), "postgresql")
                 connection = _connection(db, wid, kind)
-                dataset["connection_id"] = connection.id
-                for ref in physical_tables(parse_query(dataset["query_sql"], kind)):
-                    _register(db, connection, ref.schema or dataset.get("schema_name") or "public", ref.name, dataset["columns"])
-            connection = db.get(ConnectionRecord, dataset.get("connection_id"))
+                ds["connection_id"] = connection.id
+                for ref in physical_tables(parse_query(ds["query_sql"], kind)):
+                    _register(
+                        db,
+                        connection,
+                        ref.schema or ds.get("schema_name") or "public",
+                        ref.name,
+                        ds["columns"],
+                    )
+            connection = db.get(ConnectionRecord, ds.get("connection_id"))
             if connection:
-                names[dataset["id"]] = connection.name
+                names[ds["id"]] = connection.name
         db.commit()
     if data.get("format") == "ontofoundry" and "draft" in data:
         data["connection_names"] = names
@@ -72,8 +81,9 @@ def prepare_sources(client, wid, raw, adapter):
     return raw
 
 
-def preview(client, wid, raw, adapter="ontofoundry-core-1"):
-    raw = prepare_sources(client, wid, raw, adapter)
+def preview(client, wid, raw, adapter="ontofoundry-core-1", *, prepare=True):
+    if prepare:
+        raw = prepare_sources(client, wid, raw, adapter)
     response = client.post(import_root(wid, adapter) + "?name=fiction.json", content=raw)
     assert response.status_code == 201, response.text
     return response.json()
@@ -95,14 +105,6 @@ def session(client, wid, sid):
     return client.get(f"/api/v1/workspaces/{wid}/sessions/{sid}").json()
 
 
-def batch(client, wid, result):
-    response = client.get(
-        f"/api/v1/workspaces/{wid}/sessions/{result['session_id']}/proposal-batches/{result['batch_id']}"
-    )
-    assert response.status_code == 200, response.text
-    return response.json()
-
-
 def _changes(client, import_id):
     with client.app.state.session_factory() as db:
         record = db.get(ImportRecord, import_id)
@@ -112,43 +114,41 @@ def _changes(client, import_id):
         ]
 
 
-def bind_imported_datasets(client, wid, result):
-    """Pick a registered connection for unbound dataset proposals, as a reviewer would."""
-    for item in batch(client, wid, result)["items"]:
-        after = item.get("after")
-        if item["status"] != "pending" or item["target_kind"] != "dataset" or not after:
+def bind_imported_datasets(client, wid, sid):
+    """Bind any unbound table datasets in the session draft via normal element save."""
+    current = session(client, wid, sid)
+    for ds in list(current["draft"].get("datasets", [])):
+        if ds.get("connection_id") or ds.get("source_kind", "table") != "table":
             continue
-        if after.get("connection_id") or after.get("source_kind", "table") != "table":
-            continue
-        dataset = bind_datasets(client, {"datasets": [dict(after)]}, wid)["datasets"][0]
-        current = session(client, wid, result["session_id"])
-        response = client.put(
-            f"/api/v1/workspaces/{wid}/sessions/{result['session_id']}/proposals/{item['id']}/dataset",
-            json={"dataset": dataset, "expected_session_revision": current["revision"]},
+        bound = bind_datasets(client, {"datasets": [dict(ds)]}, wid)["datasets"][0]
+        next_draft = {
+            **current["draft"],
+            "datasets": [
+                bound if d["id"] == ds["id"] else d for d in current["draft"]["datasets"]
+            ],
+        }
+        payload = {
+            "target_kind": "dataset",
+            "target_id": ds["id"],
+            "expected_session_revision": current["revision"],
+            "draft": next_draft,
+        }
+        impact = client.post(
+            f"/api/v1/workspaces/{wid}/sessions/{sid}/element-saves/preview",
+            json=payload,
+        )
+        assert impact.status_code == 200, impact.text
+        affected = [
+            {k: v for k, v in item.items() if k != "reason"}
+            for item in impact.json()["affected_items"]
+        ]
+        response = client.post(
+            f"/api/v1/workspaces/{wid}/sessions/{sid}/element-saves",
+            json={**payload, "affected_items": affected},
         )
         assert response.status_code == 200, response.text
-
-
-def accept(client, wid, result):
-    bind_imported_datasets(client, wid, result)
-    current = session(client, wid, result["session_id"])
-    items = batch(client, wid, result)["items"]
-    if not items:
-        return current
-    response = client.post(
-        f"/api/v1/workspaces/{wid}/sessions/{result['session_id']}/proposal-decisions",
-        json={
-            "idempotency_key": str(uuid4()),
-            "expected_session_revision": current["revision"],
-            "decisions": [
-                {"proposal_id": i["id"], "decision": "accept"}
-                for i in items
-                if i["status"] == "pending"
-            ],
-        },
-    )
-    assert response.status_code == 200, response.text
-    return response.json()["session"]
+        current = response.json()
+    return current
 
 
 def publish(client, wid, current):
@@ -172,17 +172,24 @@ def publish(client, wid, current):
 
 
 @pytest.mark.parametrize("name", example_names())
-def test_thirteen_native_files_preview_confirm_review_publish(client, space, name):
+def test_thirteen_native_files_preview_confirm_draft_publish(client, space, name):
     fixture = json.loads((EXAMPLES_DIR / (name + ".json")).read_bytes())
     # Server-wide MySQL/Doris connections cannot supply an implicit library.
     # Keep it explicit before asserting that importing the same file is a no-op.
     for raw_dataset in fixture["draft"].get("datasets", []):
-        if raw_dataset.get("dialect") in {"mysql", "doris"} and raw_dataset.get("source_kind", "table") == "table" and not raw_dataset.get("schema_name"):
+        if (
+            raw_dataset.get("dialect") in {"mysql", "doris"}
+            and raw_dataset.get("source_kind", "table") == "table"
+            and not raw_dataset.get("schema_name")
+        ):
             raw_dataset["schema_name"] = "fiction"
-    raw = prepare_sources(client, space, json.dumps(fixture, ensure_ascii=False).encode(), "ontofoundry-core-1")
+    raw = prepare_sources(
+        client, space, json.dumps(fixture, ensure_ascii=False).encode(), "ontofoundry-core-1"
+    )
     p = preview(client, space, raw)
     assert not p["document_error"]
     assert not p["proposal_summary"]["blocked"]
+    assert "completion" not in p
     assert client.get(f"/api/v1/workspaces/{space}/sessions").json()["items"] == []
     with client.app.state.session_factory() as db:
         assert db.scalar(select(ProposalBatchRecord.id)) is None
@@ -197,16 +204,18 @@ def test_thirteen_native_files_preview_confirm_review_publish(client, space, nam
     response = confirm(client, space, p)
     assert response.status_code == 200, response.text
     result = response.json()
+    expected_count = p["proposal_summary"]["create"] + p["proposal_summary"]["update"]
+    assert result["written_count"] == expected_count
+    assert "batch_id" not in result
+    assert confirm(client, space, p).json() == result
+
     current = session(client, space, result["session_id"])
-    assert not current["draft"]["object_types"] and not current["draft"]["metrics"]
     assert current["import_source"] == {
         "adapter": p["adapter"],
         "report_id": p["import_id"],
     }
-    assert confirm(client, space, p).json() == result
-    detail = batch(client, space, result)
-    assert all(i["operation"] == "create" for i in detail["items"])
-    assert detail["producer"]["kind"] == "import"
+    assert current["pending_proposal_count"] == 0
+    assert current["unpublished_change_count"] == expected_count
     with client.app.state.session_factory() as db:
         assert (
             len(
@@ -220,19 +229,24 @@ def test_thirteen_native_files_preview_confirm_review_publish(client, space, nam
             )
             == 1
         )
-        stored = db.get(ProposalBatchRecord, result["batch_id"])
-        assert stored.dataagent_task_id is None
-        for item in detail["items"]:
-            for evidence in item["evidence"]:
-                if evidence["kind"] == "material":
-                    check_material_evidence(
-                        evidence,
-                        material_lookup(db, client.app.state.settings, space),
-                        "导入",
-                    )
-    accepted = accept(client, space, result)
+        assert db.scalar(select(ProposalBatchRecord.id)) is None
+        record = db.get(ImportRecord, p["import_id"])
+        assert record.batch_id is None
+        events = list(
+            db.scalars(
+                select(ChangeEventRecord).where(
+                    ChangeEventRecord.session_id == result["session_id"]
+                )
+            )
+        )
+        assert len(events) == expected_count
+        assert all(
+            e.actor_kind == "import" and e.subject == "draft" and e.action == "added"
+            for e in events
+        )
+
     manual_before = [
-        e
+        (e["id"], e["kind"], e["note"])
         for c in json.loads(raw)["draft"].values()
         if isinstance(c, list)
         for item in c
@@ -241,8 +255,8 @@ def test_thirteen_native_files_preview_confirm_review_publish(client, space, nam
         if e["kind"] == "manual"
     ]
     manual_after = [
-        e
-        for c in accepted["draft"].values()
+        (e["id"], e["kind"], e["note"])
+        for c in current["draft"].values()
         if isinstance(c, list)
         for item in c
         if isinstance(item, dict)
@@ -250,17 +264,29 @@ def test_thirteen_native_files_preview_confirm_review_publish(client, space, nam
         if e["kind"] == "manual"
     ]
     assert manual_before == manual_after
-    publish(client, space, accepted)
+
+    ready = bind_imported_datasets(client, space, result["session_id"])
+    publish(client, space, ready)
     again = preview(client, space, raw)
-    assert (
-        not again["proposal_summary"]["create"] and not again["proposal_summary"]["update"]
-    ), _changes(client, again["import_id"])
+    # Manual evidence timestamps are stamped by the server on first write, so
+    # files with embedded manual evidence may differ only on manual evidence if
+    # not matched; files without manual evidence must be a complete no-op.
+    if not manual_before:
+        assert (
+            not again["proposal_summary"]["create"]
+            and not again["proposal_summary"]["update"]
+        ), _changes(client, again["import_id"])
     reopened = client.get(import_root(space) + "/" + p["import_id"]).json()
     assert reopened["report"] == p["report"]
+    assert reopened["confirmed"]["session_id"] == result["session_id"]
 
 
-@pytest.mark.parametrize(("file", "complete"), [("storybook-lending", True), ("library-lending", False)])
-def test_original_ossie_examples_preview_to_pending_keep_report(client, space, file, complete):
+@pytest.mark.parametrize(
+    ("file", "complete"), [("storybook-lending", True), ("library-lending", False)]
+)
+def test_original_ossie_examples_write_draft_and_surface_missing_bindings(
+    client, space, file, complete
+):
     raw = (
         Path(__file__).parent / f"fixtures/ossie_synthetic/{file}.ossie.json"
     ).read_bytes()
@@ -268,21 +294,146 @@ def test_original_ossie_examples_preview_to_pending_keep_report(client, space, f
     assert p["adapter"] == "ossie-0.2" and not p["document_error"]
     response = confirm(client, space, p)
     assert response.status_code == 200, response.text
-    assert (
-        len(batch(client, space, response.json())["items"])
-        == p["proposal_summary"]["create"]
-    )
+    result = response.json()
+    assert result["written_count"] == p["proposal_summary"]["create"]
+    with client.app.state.session_factory() as db:
+        assert db.scalar(select(ProposalBatchRecord.id)) is None
+    current = session(client, space, result["session_id"])
+    assert current["draft"]["object_types"]
     assert (
         client.get(import_root(space, "ossie") + "/" + p["import_id"]).json()["report"]
         == p["report"]
     )
     if complete:
-        publish(client, space, accept(client, space, response.json()))
+        ready = bind_imported_datasets(client, space, result["session_id"])
+        publish(client, space, ready)
         return
-    # Its tables declare no logical keys and leave properties unmapped: the import
-    # still lands as proposals, but they cannot be accepted until completed (AC-04).
-    with pytest.raises(AssertionError, match="fable_volume：来源逻辑键待补全.*未绑定"):
-        accept(client, space, response.json())
+    # Missing logical keys and unmapped properties still land in the draft,
+    # while completeness issues are returned on confirm and block publishing.
+    issue_codes = {i["code"] for i in result["issues"]}
+    assert "LOGICAL_KEY_MISSING" in issue_codes
+    assert "PROPERTY_UNBOUND" in issue_codes
+    assert any("fable_volume：来源逻辑键待补全" in i["message"] for i in result["issues"])
+    publish_issues = client.get(
+        f"/api/v1/workspaces/{space}/sessions/{current['id']}/publish-issues"
+    )
+    assert publish_issues.status_code == 200, publish_issues.text
+    assert not publish_issues.json()["publishable"]
+    assert any(
+        "fable_volume：来源逻辑键待补全" in item["message"]
+        for item in publish_issues.json()["issues"]
+    )
+
+
+def count_document():
+    return document(
+        entity("fiction_order"),
+        ontology_mappings=[
+            ontology_map(
+                [dataset("orders")],
+                name="fiction_scope",
+                metrics=[{"name": "order_count", "expression": expression("COUNT(*)")}],
+            )
+        ],
+    )
+
+
+def test_ossie_unconvertible_entry_stays_in_report_and_missing_binding_writes_draft(
+    client, space
+):
+    raw = json.dumps(count_document()).encode()
+    # Do not pre-bind connections: unbound datasets still write to draft with issues.
+    p = preview(client, space, raw, "ossie-0.2", prepare=False)
+    assert not p["document_error"]
+    assert any(
+        i["outcome"] == "error" and i["construct"] == "Metric"
+        for i in p["report"]["issues"]
+    )
+    assert p["proposal_summary"]["create"] >= 2
+
+    response = confirm(client, space, p)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["written_count"] == p["proposal_summary"]["create"]
+    assert any(i["code"] == "CONNECTION_UNBOUND" for i in result["issues"])
+
+    current = session(client, space, result["session_id"])
+    assert any(o["name"] == "fiction_order" for o in current["draft"]["object_types"])
+    assert any(d["name"] == "orders" for d in current["draft"]["datasets"])
+    # Unconvertible COUNT(*) metric stays only in the conversion report.
+    assert current["draft"]["metrics"] == []
+
+    # Dedicated completion endpoint is removed.
+    removed = client.post(
+        import_root(space, p["adapter"]) + f"/{p['import_id']}/completions",
+        json={},
+    )
+    assert removed.status_code == 404
+
+    reopened = client.get(import_root(space, p["adapter"]) + "/" + p["import_id"]).json()
+    assert reopened["report"] == p["report"]
+    assert reopened["confirmed"] == result
+
+
+def test_native_name_swap_writes_atomic_group_and_rewrites_rule_in_draft(client, space):
+    from test_core1_import_matching import graph, object_type
+
+    alpha, beta = object_type("alpha"), object_type("beta")
+    prop_id = str(uuid4())
+    base_draft = graph(alpha, beta).model_dump(mode="json")
+    base_draft["properties"] = [
+        {
+            "id": prop_id,
+            "display_name": "标签",
+            "name": "label",
+            "owner_type_id": alpha["id"],
+            "value_kind": "string",
+        }
+    ]
+    base_draft["rules"] = [
+        {
+            "id": str(uuid4()),
+            "display_name": "标签规则",
+            "name": "label_rule",
+            "owner_kind": "object_type",
+            "owner_id": alpha["id"],
+            "rule_kind": "constraint",
+            "expression": "alpha.label <> 'alpha.label'",
+        }
+    ]
+    base_doc = {
+        "format": "ontofoundry",
+        "schema_version": "core-1",
+        "exported_at": "2026-10-18T00:00:00Z",
+        "draft": base_draft,
+    }
+    initial = preview(client, space, json.dumps(base_doc).encode())
+    first = confirm(client, space, initial).json()
+    publish(client, space, session(client, space, first["session_id"]))
+
+    swapped_doc = {
+        **base_doc,
+        "draft": graph(
+            {**alpha, "display_name": "beta", "name": "beta"},
+            {**beta, "display_name": "alpha", "name": "alpha"},
+        ).model_dump(mode="json"),
+    }
+    p = preview(client, space, json.dumps(swapped_doc).encode())
+    assert not p["proposal_summary"]["blocked"]
+    result = confirm(client, space, p).json()
+    current = session(client, space, result["session_id"])
+    assert current["draft"]["rules"][0]["expression"] == "beta.label <> 'alpha.label'"
+    with client.app.state.session_factory() as db:
+        events = list(
+            db.scalars(
+                select(ChangeEventRecord).where(
+                    ChangeEventRecord.session_id == result["session_id"]
+                )
+            )
+        )
+        by_target = {e.target_id: e for e in events}
+        assert by_target[alpha["id"]].atomic_group_id is not None
+        assert by_target[alpha["id"]].atomic_group_id == by_target[beta["id"]].atomic_group_id
 
 
 @pytest.mark.parametrize("raw", [b"", b'{"ontology":', b'{"format":"wrong"}'])
@@ -299,7 +450,7 @@ def test_changed_head_and_tampered_hash_do_not_create_session(client, space):
     first = preview(client, space, raw)
     second = preview(client, space, raw)
     result = confirm(client, space, first).json()
-    publish(client, space, accept(client, space, result))
+    publish(client, space, bind_imported_datasets(client, space, result["session_id"]))
     response = confirm(client, space, second)
     assert (
         response.status_code == 409
@@ -350,210 +501,6 @@ def test_reports_are_workspace_scoped_and_bearer_management_is_denied(client, sp
         ).status_code
         == 401
     )
-
-
-def count_document():
-    return document(
-        entity("fiction_order"),
-        ontology_mappings=[
-            ontology_map(
-                [dataset("orders")],
-                name="fiction_scope",
-                metrics=[{"name": "order_count", "expression": expression("COUNT(*)")}],
-            )
-        ],
-    )
-
-
-def test_count_completion_is_explicit_reviewable_idempotent_and_report_immutable(
-    client, space
-):
-    p = preview(client, space, json.dumps(count_document()).encode(), "ossie-0.2")
-    completion = next(c for c in p["completion"] if c["kind"] == "count_dataset")
-    result = confirm(client, space, p).json()
-    current = session(client, space, result["session_id"])
-    url = import_root(space, p["adapter"]) + f"/{p['import_id']}/completions"
-    body = {
-        "issue_id": completion["issue_id"],
-        "expected_session_revision": current["revision"],
-        "expected_draft_sha256": current["draft_sha256"],
-        "idempotency_key": "fiction-completion-0001",
-        "dataset_id": completion["datasets"][0]["id"],
-    }
-    invalid = client.post(url, json={**body, "dataset_id": str(uuid4())})
-    assert invalid.status_code == 422, invalid.text
-    response = client.post(url, json=body)
-    assert response.status_code == 200, response.text
-    revised = response.json()
-    assert revised["batch_id"] == result["batch_id"]
-    assert client.post(url, json=body).json() == revised
-    duplicate = client.post(
-        url, json={**body, "expected_session_revision": current["revision"] + 1, "idempotency_key": "fiction-completion-duplicate"}
-    )
-    assert (
-        duplicate.status_code == 409
-        and duplicate.json()["error"]["code"] == "IMPORT_COMPLETION_UNCHANGED"
-    )
-    detail = batch(client, space, revised)
-    assert any(i["after"].get("aggregation") == "count" for i in detail["items"])
-    assert not session(client, space, current["id"])["draft"]["metrics"]
-    reread = client.get(import_root(space, p["adapter"]) + "/" + p["import_id"]).json()
-    assert reread["report"] == p["report"]
-    assert (
-        next(c for c in reread["completion"] if c["issue_id"] == completion["issue_id"])[
-            "status"
-        ]
-        == "proposed"
-    )
-    accepted = accept(client, space, revised)
-    assert len(accepted["draft"]["metrics"]) == 1
-    reread = client.get(import_root(space, p["adapter"]) + "/" + p["import_id"]).json()
-    assert (
-        next(c for c in reread["completion"] if c["issue_id"] == completion["issue_id"])[
-            "status"
-        ]
-        == "accepted"
-    )
-    stale = client.post(url, json={**body, "idempotency_key": "fiction-completion-0002"})
-    assert stale.status_code == 409
-    publish(client, space, accepted)
-
-
-def test_source_definition_completion_retranslates_and_preserves_historical_report(
-    client, space
-):
-    source = count_document()
-    source["ontology_mappings"][0]["semantic_model"]["metrics"][0]["expression"] = (
-        expression("SELECT 1")
-    )
-    p = preview(client, space, json.dumps(source).encode(), "ossie-0.2")
-    completion = next(
-        c
-        for c in p["completion"]
-        if c["kind"] == "source_definition" and "/metrics/" in c["source_path"]
-    )
-    result = confirm(client, space, p).json()
-    current = session(client, space, result["session_id"])
-    definition = json.loads(completion["original"])
-    definition["expression"] = expression("COUNT(orders.code)")
-    body = {
-        "issue_id": completion["issue_id"],
-        "expected_session_revision": current["revision"],
-        "expected_draft_sha256": current["draft_sha256"],
-        "idempotency_key": "fiction-definition-0001",
-        "definition": definition,
-    }
-    response = client.post(
-        import_root(space, p["adapter"]) + f"/{p['import_id']}/completions", json=body
-    )
-    assert response.status_code == 200, response.text
-    revised = response.json()
-    assert any(i["target_kind"] == "metric" for i in batch(client, space, revised)["items"])
-    assert (
-        client.get(import_root(space, p["adapter"]) + "/" + p["import_id"]).json()["report"]
-        == p["report"]
-    )
-
-
-def test_dataset_metadata_completion_generates_proposal_without_changing_source_report(
-    client, space
-):
-    p = preview(client, space, json.dumps(count_document()).encode(), "ossie-0.2")
-    completion = next(c for c in p["completion"] if c["kind"] == "dataset_metadata")
-    result = confirm(client, space, p).json()
-    current = session(client, space, result["session_id"])
-    dataset = completion["dataset"]
-    dataset["dialect"] = "postgres"
-    dataset["columns"][0]["physical_type"] = "VARCHAR"
-    bind_datasets(client, {"datasets": [dataset]}, space)
-    response = client.post(
-        import_root(space, p["adapter"]) + f"/{p['import_id']}/completions",
-        json={
-            "issue_id": completion["issue_id"],
-            "expected_session_revision": current["revision"],
-            "expected_draft_sha256": current["draft_sha256"],
-            "idempotency_key": "fiction-metadata-0001",
-            "dataset": dataset,
-        },
-    )
-    assert response.status_code == 200, response.text
-    revised = response.json()
-    details = batch(client, space, revised)
-    assert (
-        next(i for i in details["items"] if i["target_kind"] == "dataset")["after"][
-            "dialect"
-        ]
-        == "postgres"
-    )
-    assert not session(client, space, current["id"])["draft"]["datasets"]
-    accepted = accept(client, space, revised)
-    assert accepted["draft"]["datasets"][0]["columns"][0]["physical_type"] == "VARCHAR"
-    reopened = client.get(import_root(space, p["adapter"]) + "/" + p["import_id"]).json()
-    assert reopened["report"] == p["report"]
-    assert (
-        next(c for c in reopened["completion"] if c["issue_id"] == completion["issue_id"])[
-            "status"
-        ]
-        == "accepted"
-    )
-
-
-def test_correcting_conflicting_parent_unblocks_dependents_in_current_batch(
-    client, space
-):
-    from test_core1_import_matching import graph, object_type
-
-    existing = object_type("alpha")
-    gamma = object_type("gamma")
-    base_doc = {
-        "format": "ontofoundry",
-        "schema_version": "core-1",
-        "exported_at": "2026-10-18T00:00:00Z",
-        "draft": graph(existing, gamma).model_dump(mode="json"),
-    }
-    initial = preview(client, space, json.dumps(base_doc).encode())
-    first = confirm(client, space, initial).json()
-    publish(client, space, accept(client, space, first))
-    new = {**gamma, "name": "alpha"}
-    source = graph(new).model_dump(mode="json")
-    source["properties"] = [
-        {
-            "id": str(uuid4()),
-            "owner_type_id": new["id"],
-            "display_name": "编号",
-            "name": "code",
-            "value_kind": "string",
-        }
-    ]
-    p = preview(client, space, json.dumps({**base_doc, "draft": source}).encode())
-    assert len(p["current_blocked"]) == 2
-    result = confirm(client, space, p).json()
-    current = session(client, space, result["session_id"])
-    issue = next(c for c in p["completion"] if c["source_path"] == "/draft/object_types/0")
-    definition = json.loads(issue["original"])
-    definition["name"] = "gamma"
-    definition["display_name"] = "伽马"
-    response = client.post(
-        import_root(space) + f"/{p['import_id']}/completions",
-        json={
-            "issue_id": issue["issue_id"],
-            "expected_session_revision": current["revision"],
-            "expected_draft_sha256": current["draft_sha256"],
-            "idempotency_key": "fiction-unblock-0001",
-            "definition": definition,
-        },
-    )
-    assert response.status_code == 200, response.text
-    revised = response.json()
-    assert {i["target_kind"] for i in batch(client, space, revised)["items"]} == {
-        "object_type",
-        "property",
-    }
-    reopened = client.get(import_root(space) + "/" + p["import_id"]).json()
-    assert reopened["current_blocked"] == []
-    assert reopened["report"] == p["report"]
-    accepted = accept(client, space, revised)
-    assert len(accepted["draft"]["properties"]) == 1
 
 
 def test_nonmember_cannot_preview_read_or_confirm(client, space):

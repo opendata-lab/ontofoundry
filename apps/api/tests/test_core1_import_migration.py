@@ -9,7 +9,12 @@ from core1_fixtures import EXAMPLES_DIR
 from fastapi.testclient import TestClient
 from sqlalchemy import inspect, select
 from test_core1_cutover import postgres_cutover_database as _postgres_cutover_database
-from test_core1_import_flow import accept, batch, confirm, preview, publish
+from test_core1_import_flow import (
+    bind_imported_datasets,
+    confirm,
+    preview,
+    publish,
+)
 
 from ontofoundry_api.config import Settings
 from ontofoundry_api.db_models import ImportRecord, OntologyVersionRecord, WorkspaceRecord
@@ -60,8 +65,10 @@ def test_postgres_import_upgrade_preserves_core_and_runs_http_lifecycle(
         assert all(r.status_code == 200 for r in responses), [r.text for r in responses]
         assert responses[0].json() == responses[1].json()
         result = responses[0].json()
-        assert batch(client, wid, result)["items"]
-        published = publish(client, wid, accept(client, wid, result))
+        assert result["written_count"] > 0
+        published = publish(
+            client, wid, bind_imported_datasets(client, wid, result["session_id"])
+        )
         with client.app.state.session_factory() as db:
             before = db.get(WorkspaceRecord, wid).current_version_id
             snapshot = db.get(OntologyVersionRecord, before).snapshot_json

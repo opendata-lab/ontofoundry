@@ -224,7 +224,7 @@ function DraftTypeCatalogPage({ kind: initialKind = "object_type" }: { kind?: "o
         </PageBody> }))} />
     {canEdit && <>
       <ImportDialog open={active && importOpen} workspaceId={workspace.id} maxFileMb={maxFileMb} onClose={() => setImportOpen(false)}
-        onConfirmed={(result) => { setImportOpen(false); navigate(`../builder?session=${result.session_id}&panel=proposals`); }} />
+        onConfirmed={(result) => { setImportOpen(false); navigate(`../builder?session=${result.session_id}`); }} />
       <ExportDialog open={active && exportOpen} workspaceId={workspace.id} versions={versions} initialVersionId={workspace.version_id ?? undefined} onClose={() => setExportOpen(false)} />
     </>}
   </div>;
