@@ -50,14 +50,20 @@ from ontofoundry_api.domain.accept_checks import (
     instance_accept_checks,
 )
 from ontofoundry_api.domain.canonical import canonical, element_sha256
-from ontofoundry_api.domain.core import CoreDraft, DatasetColumn
+from ontofoundry_api.domain.core import (
+    CoreDraft,
+    DatasetColumn,
+    MaterialLink,
+    MaterialObject,
+)
 from ontofoundry_api.domain.dependencies import reference_index
 from ontofoundry_api.domain.evidence import (
     EvidenceError,
     check_material_evidence,
     reconcile_draft_evidence,
 )
-from ontofoundry_api.domain.graph import read_only_index
+from ontofoundry_api.domain.graph import DraftIndex, read_only_index
+from ontofoundry_api.domain.instance_validation import valid_value
 from ontofoundry_api.domain.instances import (
     INSTANCE_KINDS,
     combined_snapshot,
@@ -74,7 +80,16 @@ from ontofoundry_api.domain.models import (
     OntologyDraft,
 )
 from ontofoundry_api.domain.snapshot import draft_sha256
-from ontofoundry_api.domain.validation import physical_value_kind, validate_core_graph
+from ontofoundry_api.domain.validation import (
+    _action,
+    _derived,
+    _join,
+    _mapping,
+    _names,
+    _rule,
+    physical_value_kind,
+    validate_core_graph,
+)
 from ontofoundry_api.services import change_log, instance_store
 from ontofoundry_api.services.dataset_sources import resolve_dataset
 from ontofoundry_api.services.dataset_sql import (
@@ -1411,7 +1426,11 @@ def _element_references_target(
 def _structural_change_affects_ref(
     ev: ChangeEventRecord, ref_path: str, ref_column: str | None
 ) -> bool:
-    """Whether reverting an ``updated`` event can break an element referencing it."""
+    """Whether reverting an ``updated`` event can break an element referencing it.
+
+    ``object_type.extends`` changes are validated against the candidate graph
+    instead of blanket-cascading every referrer to the type.
+    """
     before, after = ev.before or {}, ev.after or {}
     if before.get("name") != after.get("name") and (
         ref_path == "expression" or ref_path.startswith(("derived_by.", "fields.", "values."))
@@ -1429,8 +1448,6 @@ def _structural_change_affects_ref(
         and ref_path.startswith("values.")
     ):
         return True
-    if ev.target_kind == "object_type" and before.get("extends") != after.get("extends"):
-        return True
     return (
         ev.target_kind == "dataset"
         and before.get("columns") != after.get("columns")
@@ -1438,11 +1455,337 @@ def _structural_change_affects_ref(
     )
 
 
+def _descendants_inclusive(index: DraftIndex, type_id: UUID) -> list[UUID]:
+    """Return ``type_id`` and all its descendants without looping on cycles."""
+    seen: set[UUID] = set()
+    order: list[UUID] = []
+    stack = [type_id]
+    while stack:
+        current = stack.pop()
+        if current in seen or current not in index.objects:
+            continue
+        seen.add(current)
+        order.append(current)
+        for child in index.children(current):
+            if child.id not in seen:
+                stack.append(child.id)
+    return order
+
+
+def _candidate_after_undo(
+    current_combined: dict[str, Any],
+    selected_ids: set[str],
+    by_id: dict[str, ChangeEventRecord],
+) -> dict[str, Any]:
+    """Apply the oldest selected event's ``before`` snapshot per target onto a copy of the graph."""
+    by_target: dict[tuple[str, str], list[ChangeEventRecord]] = defaultdict(list)
+    for eid in selected_ids:
+        ev = by_id[eid]
+        by_target[(ev.target_kind or "", ev.target_id or "")].append(ev)
+    candidate = deepcopy(current_combined)
+    for (kind, tid), group in by_target.items():
+        oldest = min(group, key=lambda e: (e.seq, e.id))
+        _apply_element_state(candidate, kind, tid, oldest.before)
+    return candidate
+
+
+def _element_valid_in_candidate(
+    kind: str,
+    target_id: str,
+    candidate_draft: CoreDraft,
+    index: DraftIndex,
+    objects_by_id: dict[str, dict[str, Any]],
+    links_by_id: dict[str, dict[str, Any]],
+    *,
+    check_object_namespace: bool = False,
+) -> bool:
+    """Validate one element on a candidate graph without failing on unrelated broken elements."""
+    try:
+        uid = UUID(target_id)
+    except ValueError:
+        return False
+
+    try:
+        if kind == "object_type":
+            obj = index.objects.get(uid)
+            if obj is None:
+                return True
+            seen = {obj.id}
+            curr = obj
+            while curr.extends is not None:
+                if curr.extends not in index.objects or curr.extends in seen:
+                    return False
+                seen.add(curr.extends)
+                curr = index.objects[curr.extends]
+            props = index.effective_properties(obj.id)
+            if obj.title_property_id is not None and obj.title_property_id not in {
+                p.id for p in props
+            }:
+                return False
+            if obj.derived_by:
+                _derived(candidate_draft, index, obj)
+            if check_object_namespace:
+                _names([*props, *index.outgoing_links(obj.id)], "属性与关系共享命名空间")
+                identifiers = index.identifier(obj.id)
+                if len(identifiers) == 1 and not identifiers[0].unique:
+                    return False
+                if (
+                    obj.extends
+                    and index.identifier(obj.extends)
+                    and any(p.identifier and p.owner_type_id == obj.id for p in props)
+                ):
+                    return False
+            return True
+
+        if kind == "property":
+            prop = index.properties.get(uid)
+            if prop is None:
+                return True
+            if prop.owner_type_id not in index.objects:
+                return False
+            prop_key = prop.name.casefold()
+            for type_id in _descendants_inclusive(index, prop.owner_type_id):
+                eff_props = index.effective_properties(type_id)
+                out_links = index.outgoing_links(type_id)
+                if any(
+                    other.id != prop.id and other.name.casefold() == prop_key
+                    for other in eff_props
+                ):
+                    return False
+                if any(link.name.casefold() == prop_key for link in out_links):
+                    return False
+                if prop.identifier:
+                    owner = index.objects[type_id]
+                    identifiers = index.identifier(type_id)
+                    if len(identifiers) == 1 and not identifiers[0].unique:
+                        return False
+                    if (
+                        owner.extends
+                        and index.identifier(owner.extends)
+                        and any(p.identifier and p.owner_type_id == type_id for p in eff_props)
+                    ):
+                        return False
+            return True
+
+        if kind == "link_type":
+            link = index.links.get(uid)
+            if link is None:
+                return True
+            if (
+                link.source_type_id not in index.objects
+                or link.target_type_id not in index.objects
+            ):
+                return False
+            link_key = link.name.casefold()
+            for type_id in _descendants_inclusive(index, link.source_type_id):
+                if any(
+                    p.name.casefold() == link_key for p in index.effective_properties(type_id)
+                ):
+                    return False
+                if any(
+                    other.id != link.id and other.name.casefold() == link_key
+                    for other in index.outgoing_links(type_id)
+                ):
+                    return False
+            if link.data_join is not None:
+                _join(candidate_draft, index, link, link.data_join)
+            return True
+
+        if kind == "rule":
+            rule = next((r for r in candidate_draft.rules if r.id == uid), None)
+            if rule is None:
+                return True
+            _rule(candidate_draft, rule)
+            return True
+
+        if kind == "mapping":
+            mapping = next((m for m in candidate_draft.mappings if m.id == uid), None)
+            if mapping is None:
+                return True
+            obj = index.objects.get(mapping.type_id)
+            if obj is None:
+                return False
+            _mapping(candidate_draft, index, index.mappings_by_type, mapping, obj)
+            return True
+
+        if kind == "action":
+            action = index.actions.get(uid)
+            if action is None:
+                return True
+            _action(index, action)
+            return True
+
+        if kind == "material_object":
+            raw = objects_by_id.get(target_id)
+            if raw is None:
+                return True
+            inst = MaterialObject.model_validate(raw)
+            if inst.type_id not in index.objects:
+                return False
+            if index.children(inst.type_id) and inst.type_id not in index.mappings_by_type:
+                return False
+            eff_props = {p.name: p for p in index.effective_properties(inst.type_id)}
+            if set(inst.values) - set(eff_props):
+                return False
+            for name, val in inst.values.items():
+                if val is None or (isinstance(val, str) and not val.strip()):
+                    continue
+                if not valid_value(eff_props[name].value_kind, val, strict=False):
+                    return False
+            return True
+
+        if kind == "material_link":
+            raw = links_by_id.get(target_id)
+            if raw is None:
+                return True
+            link = MaterialLink.model_validate(raw)
+            definition = index.links.get(link.type_id)
+            if definition is None:
+                return False
+            src_raw = objects_by_id.get(str(link.source_id))
+            tgt_raw = objects_by_id.get(str(link.target_id))
+            if src_raw is None or tgt_raw is None:
+                return False
+            src_type = UUID(str(src_raw["type_id"]))
+            tgt_type = UUID(str(tgt_raw["type_id"]))
+            return index.is_a(src_type, definition.source_type_id) and index.is_a(
+                tgt_type, definition.target_type_id
+            )
+    except (ValidationError, ValueError, KeyError):
+        return False
+
+    return True
+
+
+def _extends_undo_cascade_events(
+    ev: ChangeEventRecord,
+    *,
+    selected: set[str],
+    by_id: dict[str, ChangeEventRecord],
+    events_by_target: dict[str, list[ChangeEventRecord]],
+    reverse_refs: dict[str, list[tuple[str, str, str | None]]],
+    current_combined: dict[str, Any] | None,
+) -> set[str]:
+    """Return later events whose elements actually become invalid after reverting ``ev``."""
+    target_id = ev.target_id or ""
+    if current_combined is None:
+        return {
+            owner_ev.id
+            for owner_id, _path, _col in reverse_refs.get(target_id, ())
+            for owner_ev in events_by_target.get(owner_id, ())
+            if owner_ev.seq > ev.seq and owner_ev.id not in selected
+        }
+
+    candidate_combined = _candidate_after_undo(current_combined, selected, by_id)
+    try:
+        candidate_draft = CoreDraft.model_validate(definitions(candidate_combined))
+    except ValidationError:
+        return {
+            owner_ev.id
+            for owner_id, _path, _col in reverse_refs.get(target_id, ())
+            for owner_ev in events_by_target.get(owner_id, ())
+            if owner_ev.seq > ev.seq and owner_ev.id not in selected
+        }
+
+    candidate_index = DraftIndex(candidate_draft)
+    objects_by_id = {o["id"]: o for o in candidate_combined.get("material_objects", [])}
+    links_by_id = {lk["id"]: lk for lk in candidate_combined.get("material_links", [])}
+
+    current_cache: tuple[CoreDraft, DraftIndex, dict[str, dict[str, Any]], dict[str, dict[str, Any]]] | None = None
+
+    def _valid_on_current(kind: str, oid: str) -> bool:
+        nonlocal current_cache
+        if current_cache is None:
+            try:
+                cur_draft = CoreDraft.model_validate(definitions(current_combined))
+            except ValidationError:
+                return True
+            current_cache = (
+                cur_draft,
+                DraftIndex(cur_draft),
+                {o["id"]: o for o in current_combined.get("material_objects", [])},
+                {lk["id"]: lk for lk in current_combined.get("material_links", [])},
+            )
+        cur_draft, cur_index, cur_objs, cur_links = current_cache
+        return _element_valid_in_candidate(
+            kind, oid, cur_draft, cur_index, cur_objs, cur_links
+        )
+
+    cascaded: set[str] = set()
+    for owner_id, owner_events in events_by_target.items():
+        if owner_id == target_id:
+            continue
+        later = [e for e in owner_events if e.seq > ev.seq and e.id not in selected]
+        if not later:
+            continue
+        kind = later[-1].target_kind or ""
+        if not kind:
+            continue
+        extends_changed = kind == "object_type" and any(
+            (e.before or {}).get("extends") != (e.after or {}).get("extends") for e in later
+        )
+        if _element_valid_in_candidate(
+            kind,
+            owner_id,
+            candidate_draft,
+            candidate_index,
+            objects_by_id,
+            links_by_id,
+            check_object_namespace=extends_changed,
+        ):
+            continue
+        if kind in INSTANCE_KINDS and not _valid_on_current(kind, owner_id):
+            continue
+
+        # Walk back newest-first only as far as needed to restore a valid snapshot.
+        for idx in range(len(later) - 1, -1, -1):
+            owner_ev = later[idx]
+            cascaded.add(owner_ev.id)
+            restored = owner_ev.before
+            if restored is None:
+                break
+            remaining_extends_changed = kind == "object_type" and any(
+                (e.before or {}).get("extends") != (e.after or {}).get("extends")
+                for e in later[:idx]
+            )
+            if kind == "material_object":
+                trial_objs = {**objects_by_id, owner_id: restored}
+                if _element_valid_in_candidate(
+                    kind, owner_id, candidate_draft, candidate_index, trial_objs, links_by_id
+                ):
+                    break
+            elif kind == "material_link":
+                trial_links = {**links_by_id, owner_id: restored}
+                if _element_valid_in_candidate(
+                    kind, owner_id, candidate_draft, candidate_index, objects_by_id, trial_links
+                ):
+                    break
+            else:
+                trial_combined = deepcopy(candidate_combined)
+                _apply_element_state(trial_combined, kind, owner_id, restored)
+                try:
+                    trial_draft = CoreDraft.model_validate(definitions(trial_combined))
+                except ValidationError:
+                    continue
+                if _element_valid_in_candidate(
+                    kind,
+                    owner_id,
+                    trial_draft,
+                    DraftIndex(trial_draft),
+                    objects_by_id,
+                    links_by_id,
+                    check_object_namespace=remaining_extends_changed,
+                ):
+                    break
+    return cascaded
+
+
 def _compute_undo_closure(
     root_event_id: str,
     active_events: list[ChangeEventRecord],
     current_elements: dict[str, tuple[str, dict[str, Any]]],
     reverse_refs: dict[str, list[tuple[str, str, str | None]]],
+    current_combined: dict[str, Any] | None = None,
 ) -> set[str]:
     """Compute the full set of active draft events that must be undone together (MM-03)."""
     by_id = {ev.id: ev for ev in active_events}
@@ -1513,6 +1856,20 @@ def _compute_undo_closure(
                     for owner_ev in events_by_target.get(owner_id, ()):
                         if owner_ev.seq > ev.seq and owner_ev.id not in selected:
                             selected.add(owner_ev.id)
+                            changed = True
+                if ev.target_kind == "object_type" and (ev.before or {}).get(
+                    "extends"
+                ) != (ev.after or {}).get("extends"):
+                    for extra_id in _extends_undo_cascade_events(
+                        ev,
+                        selected=selected,
+                        by_id=by_id,
+                        events_by_target=events_by_target,
+                        reverse_refs=reverse_refs,
+                        current_combined=current_combined,
+                    ):
+                        if extra_id not in selected:
+                            selected.add(extra_id)
                             changed = True
             elif ev.action == "removed":
                 # Restoring a deleted element also restores any deleted target it references.
@@ -1770,7 +2127,7 @@ def undo_change(
         reverse_refs = _live_reverse_refs(current_combined)
 
         selected_ids = _compute_undo_closure(
-            event_id, active_events, current_elements, reverse_refs
+            event_id, active_events, current_elements, reverse_refs, current_combined
         )
         by_id = {ev.id: ev for ev in active_events}
         selected_events = sorted(
@@ -2618,6 +2975,7 @@ def list_unpublished_changes(
     active_events: list[ChangeEventRecord] = []
     current_elements: dict[str, tuple[str, dict[str, Any]]] = {}
     reverse_refs: dict[str, list[tuple[str, str, str | None]]] = {}
+    current_combined: dict[str, Any] | None = None
     if has_undoable_on_page:
         active_events = _active_draft_events(
             db,
@@ -2644,7 +3002,7 @@ def list_unpublished_changes(
         dependents: list[str] = []
         if undo_event_id is not None and undo_event_id in active_ids:
             closure = _compute_undo_closure(
-                undo_event_id, active_events, current_elements, reverse_refs
+                undo_event_id, active_events, current_elements, reverse_refs, current_combined
             )
             dependents = sorted(closure - {undo_event_id})
         items.append(
