@@ -47,12 +47,9 @@ LINK_DATA_JOIN_PATCH_EXAMPLE = {
             "target_id": "44444444-4444-4444-8444-444444444444",
             "fields": {
                 "data_join": {
-                    "kind": "mapping_table",
                     "dataset_id": "11111111-1111-4111-8111-111111111111",
                     "source_columns": ["order_id"],
                     "target_columns": ["customer_code"],
-                    "source_key": {"kind": "mapping_key"},
-                    "target_key": {"kind": "mapping_key"},
                 }
             },
         }
@@ -68,7 +65,7 @@ METRIC_CREATE_EXAMPLES = {
                 "name": "fiction_order_amount_sum", "display_name": "虚构订单总额",
                 "kind": "simple", "dataset_id": "11111111-1111-4111-8111-111111111111",
                 "aggregation": "sum",
-                "measure": {"dataset_id": "11111111-1111-4111-8111-111111111111", "column": "order_amount"},
+                "measure": {"column": "order_amount"},
             },
         }],
     },
@@ -107,8 +104,9 @@ TOOLS = {
         "查看未发布修改",
         "默认 view=changes，列出当前草稿相对发布基线的未发布差异（含暂存实例、前后值、"
         "字段差异、最近修改人及撤销依赖），可按 element_id、actor_kind 或 actor_id 筛选。"
-        "view=review 返回本会话的 review_items（待核对项），包括未补全的导入物理关联、"
-        "关系绑定和同步表支持的快照日期候选，可按 element_id 筛选；每项带目标 UUID、类型、相关表列/关系 UUID 与依据。"
+        "view=review 返回本会话的 review_items（待核对项），对所有会话优先给出未配置 data_join 的已有关系连接候选"
+        "（link_join_candidate，含映射数据集 UUID、两端有序列、端点键、依据及缺项），以及未补全的导入物理关联、"
+        "关系绑定和同步表快照日期候选，可按 element_id 筛选；补全后自动消失，写入时重校验。"
         "两种视图均用 next_cursor 分页续读",
         read_only=True,
         destructive=False,
@@ -149,11 +147,14 @@ TOOLS = {
         "create 必填 fields，可省略 target_id；patch 必填 target_id（UUID）和 fields，只改传入字段；"
         "delete 必填 target_id，不传 fields。仅改一个对象的说明示例（使用自己的会话和对象 ID）："
         + json.dumps(PATCH_EXAMPLE, ensure_ascii=False)
-        + "。给已有关系补物理连接（多对一/一对一直接用源表数据集作 mapping_table，无需新增外键属性；"
-        "source_key/target_key 可选 mapping_key 或 {kind:'properties', property_ids:[...]}）最小示例："
+        + "。给关系配物理连接（data_join）只要求填判断部分：映射数据集（多对一/一对一直接复用源表数据集，无需新增外键属性）"
+        "只需 dataset_id、source_columns、target_columns；direct 只需 source_property_ids、target_property_ids；"
+        "kind、source_key、target_key 可省略由平台按同批最终草稿自动推断（歧义或失败时报错并列出可用键）。最小示例："
         + json.dumps(LINK_DATA_JOIN_PATCH_EXAMPLE, ensure_ascii=False)
-        + "。新建指标必须声明 kind（simple / ratio / expression），最小示例："
-        + "simple（aggregation='count' 时省略 measure）："
+        + "。新建指标必须声明 kind（simple / ratio / expression）；measure、time_field、filters[].column 为列引用对象"
+        ' {"column": "列名"}（与所属指标同数据集时可省略 dataset_id）；filters[].operator 合法值为 '
+        "eq/ne/gt/ge/lt/le/in/not_in/between/is_null/not_null；aggregation='count' 统计行数不填 measure（去重用 count_distinct，排空用 expression）。最小示例："
+        + "simple："
         + json.dumps(METRIC_CREATE_EXAMPLES["simple"], ensure_ascii=False)
         + "；ratio（仅填 numerator_id 与 denominator_id，不填 dataset_id）："
         + json.dumps(METRIC_CREATE_EXAMPLES["ratio"], ensure_ascii=False)
@@ -163,7 +164,7 @@ TOOLS = {
         "材料证据最小示例（quote 与 locator 同级，不在 locator 内）："
         + json.dumps(MATERIAL_EVIDENCE_EXAMPLE, ensure_ascii=False)
         + "。对话口述事实可附 {kind: 'manual', note: '...'} 人工担保证据，作者与时间由平台写入。"
-        "结构错误整次拒绝（isError=false 并附字段级 errors）；完整性问题随 issues 返回",
+        "结构错误整次拒绝（isError=false，errors[] 含 path、code、message、fix 与可选 candidates）；完整性问题随 issues 返回",
         read_only=False,
         destructive=False,
     ),
@@ -171,7 +172,8 @@ TOOLS = {
         "批量从数据表展开对象",
         "传入 session_id 和 objects；objects 每项至少填写 table（已同步表选择器）和 name（对象英文标识）。"
         "一次原子展开多张表的对象类型、属性、表数据集与单表映射，返回对象和列属性 UUID。"
-        "可选 value_types 与 objects 同级，每项填写 name、columns；省略 values 时从列注释解析枚举。"
+        "可选 value_types 与 objects 同级，每项填写 name、columns（裸列名在本批展开属性中唯一命中时自动补限定，歧义时改用 '对象名.列名'）；"
+        'values 传标量数组（如 ["active", "paused", "closed"]，不要传对象数组），省略时从首列注释解析枚举。'
         "业务键（key_columns）缺省取表 DDL 主键（剔除 snapshot_date_column）；"
         "无 DDL 主键时可显式传入业务键，或留空以完整性问题返回。"
         "objects 每项可指定 snapshot_date_column、exclude_columns、boolean_columns、properties 单列覆盖与 material/manual 证据",

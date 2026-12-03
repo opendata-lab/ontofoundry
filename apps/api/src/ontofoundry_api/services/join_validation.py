@@ -16,26 +16,42 @@ def validate_source_columns(draft):
     objects = {o["id"]: o for o in draft["object_types"]}
     mappings = {m["type_id"]: m for m in draft["mappings"]}
 
-    def columns(dataset_id, names, target_id):
+    def columns(dataset_id, names, target_id, path="", *, indexed=False):
         dataset = datasets.get(dataset_id)
         if dataset is None or not dataset.get("columns"):
             return
-        known = {c["name"] for c in dataset["columns"]}
-        if any(name not in known for name in names):
-            raise ServiceError(
-                "声明的来源列不存在",
-                code="JOIN_COLUMN_NOT_FOUND",
-                status_code=422,
-                details={"target_id": str(target_id)},
-            )
+        all_cols = [c["name"] for c in dataset["columns"]]
+        known = set(all_cols)
+        for idx, name in enumerate(names):
+            if name not in known:
+                msg = f"数据集 {dataset['name']} 不存在列 {name}"
+                err_path = f"{path}/{idx}" if indexed and path else path
+                raise ServiceError(
+                    f"声明的来源列不存在：{msg}",
+                    code="JOIN_COLUMN_NOT_FOUND",
+                    status_code=422,
+                    details={
+                        "target_id": str(target_id),
+                        "errors": [
+                            {
+                                "path": err_path,
+                                "code": "column_not_found",
+                                "message": msg,
+                                "fix": f"请改用数据集 {dataset['name']} 中的实际列名",
+                                "candidates": all_cols[:10],
+                            }
+                        ],
+                    },
+                )
 
-    def join(value, target_id):
+    def join(value, target_id, prefix="data_join"):
         if value and value["kind"] == "mapping_table":
-            columns(value["dataset_id"], value["source_columns"] + value["target_columns"], target_id)
+            columns(value["dataset_id"], value["source_columns"], target_id, f"{prefix}/source_columns", indexed=True)
+            columns(value["dataset_id"], value["target_columns"], target_id, f"{prefix}/target_columns", indexed=True)
 
     for dataset in datasets.values():
         if dataset.get("snapshot_date_column"):
-            columns(dataset["id"], [dataset["snapshot_date_column"]], dataset["id"])
+            columns(dataset["id"], [dataset["snapshot_date_column"]], dataset["id"], "snapshot_date_column")
     for mapping in draft["mappings"]:
         sources, visited, current = {}, set(), mapping["type_id"]
         chain = []
@@ -53,8 +69,8 @@ def validate_source_columns(draft):
         for field in mapping["fields"].values():
             if field["kind"] == "column" and field["source_id"] in sources:
                 columns(sources[field["source_id"]]["dataset_id"], [field["column"]], mapping["id"])
-        for value in mapping.get("inherited_link_bindings", {}).values():
-            join(value, mapping["id"])
+        for lid, value in mapping.get("inherited_link_bindings", {}).items():
+            join(value, mapping["id"], f"inherited_link_bindings/{lid}")
     for link in draft["link_types"]:
         join(link.get("data_join"), link["id"])
 

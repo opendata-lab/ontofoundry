@@ -6,6 +6,7 @@ import math
 import re
 import unicodedata
 from datetime import date, datetime
+from typing import Any
 from uuid import UUID
 
 from ontofoundry_api.domain.bindings import resolve_binding
@@ -55,10 +56,16 @@ class GraphValidationError(ValueError):
         path: str = "",
         code: str = "invalid_core_graph",
         target_ids: list[str] | None = None,
+        fix: str | None = None,
+        candidates: list[Any] | None = None,
+        errors: list[dict[str, Any]] | None = None,
     ):
         self.code = code
         self.path = path
         self.target_ids = list(target_ids or [])
+        self.fix = fix
+        self.candidates = list(candidates[:10]) if candidates else None
+        self.errors = list(errors) if errors else None
         super().__init__(f"{path}: {message}" if path else message)
 
 
@@ -116,13 +123,20 @@ def physical_value_kind(physical_type: str | None) -> ValueKind | None:
     return None
 
 
-def _column(index: DraftIndex, dataset_id: UUID, name: str) -> ValueKind | None:
+def _column(index: DraftIndex, dataset_id: UUID, name: str, *, path: str = "") -> ValueKind | None:
     dataset = index.datasets.get(dataset_id)
     _require(dataset is not None, "引用的数据集不存在")
     if not dataset.columns:
         return None
     column = next((column for column in dataset.columns if column.name == name), None)
-    _require(column is not None, f"数据集 {dataset.name} 不存在列 {name}")
+    if column is None:
+        raise GraphValidationError(
+            f"数据集 {dataset.name} 不存在列 {name}",
+            path=path,
+            code="column_not_found",
+            fix=f"请改用数据集 {dataset.name} 中的实际列名",
+            candidates=[c.name for c in dataset.columns[:10]],
+        )
     return physical_value_kind(column.physical_type)
 
 
@@ -202,7 +216,7 @@ def _unique_key(index: DraftIndex, type_id: UUID, ids: list[UUID]) -> bool:
     )
 
 
-def _join(draft, index, link, join: DataJoin, *, source_type_id=None):
+def _join(draft, index, link, join: DataJoin, *, source_type_id=None, path_prefix: str = "data_join"):
     source_type_id = source_type_id or link.source_type_id
     if isinstance(join, DirectJoin):
         _require(link.multiplicity != Multiplicity.MANY_TO_MANY, "多对多关系必须使用映射表")
@@ -234,35 +248,42 @@ def _join(draft, index, link, join: DataJoin, *, source_type_id=None):
             )
     else:
         _require(join.dataset_id in index.datasets, "关联映射表数据集不存在")
-        for type_id, columns, key in [
-            (source_type_id, join.source_columns, join.source_key),
-            (link.target_type_id, join.target_columns, join.target_key),
+        for side, type_id, columns, key in [
+            ("source", source_type_id, join.source_columns, join.source_key),
+            ("target", link.target_type_id, join.target_columns, join.target_key),
         ]:
             _require(len(set(columns)) == len(columns), "映射表键列不能重复")
             for column in columns:
                 _column(index, join.dataset_id, column)
+            bound_cols: list[str] | None = None
             if isinstance(key, MappingKey):
                 main = resolve_binding(draft, type_id).main
                 if main and main.key_columns:
-                    _require(
-                        len(columns) == len(main.key_columns),
-                        "映射表列数与来源逻辑键宽不符",
-                    )
+                    _require(len(columns) == len(main.key_columns), "映射表列数与来源逻辑键宽不符")
+                    bound_cols = list(main.key_columns)
             else:
                 _require(
                     _unique_key(index, type_id, key.property_ids),
                     "映射表端点必须引用唯一属性或完整标识",
                 )
                 fields = resolve_binding(draft, type_id).fields
-                _require(
-                    all(
-                        not isinstance(
-                            fields.get(index.properties[pid].name),
-                            ExpressionBinding,
-                        )
-                        for pid in key.property_ids
-                    ),
-                    "计算表达式不能作为关联键",
+                fbs = [fields.get(index.properties[pid].name) for pid in key.property_ids]
+                _require(all(not isinstance(fb, ExpressionBinding) for fb in fbs), "计算表达式不能作为关联键")
+                if all(isinstance(fb, ColumnBinding) for fb in fbs):
+                    bound_cols = [fb.column for fb in fbs]
+            if (
+                source_type_id != link.target_type_id
+                and link.source_type_id != link.target_type_id
+                and bound_cols
+                and len(columns) > 1
+                and columns != bound_cols
+                and set(columns) == set(bound_cols)
+            ):
+                raise GraphValidationError(
+                    f"映射表 {side}_columns {columns} 与端点键绑定列序不一致，期望顺序为 {bound_cols}",
+                    path=f"{path_prefix}/{side}_columns",
+                    code="data_join_key_order_mismatch",
+                    fix=f"请将 {path_prefix}.{side}_columns 调整为与端点键一致的顺序：{bound_cols}",
                 )
 
 
@@ -274,14 +295,32 @@ class _Problems:
     def __init__(self) -> None:
         self.found: list[str] = []
         self.target_ids: list[str] = []
+        self.entries: list[dict[str, Any]] = []
 
     def check(self, label: str, check, *args, target_id=None, **kwargs) -> None:
         try:
             check(*args, **kwargs)
         except ValueError as exc:
-            self.found.append(f"{label}：{exc}")
-            if target_id is not None:
-                self.target_ids.append(str(target_id))
+            msg = f"{label}：{exc}"
+            self.found.append(msg)
+            tids = list(exc.target_ids) if isinstance(exc, GraphValidationError) else []
+            if target_id is not None and str(target_id) not in tids:
+                tids.insert(0, str(target_id))
+            for tid in tids:
+                if tid not in self.target_ids:
+                    self.target_ids.append(tid)
+            is_g = isinstance(exc, GraphValidationError)
+            entry: dict[str, Any] = {
+                "path": exc.path if is_g else "",
+                "code": exc.code if is_g and exc.code != "invalid_core_graph" else "validation_failed",
+                "message": msg,
+                "target_ids": tids,
+            }
+            if is_g and exc.fix:
+                entry["fix"] = exc.fix
+            if is_g and exc.candidates:
+                entry["candidates"] = exc.candidates[:10]
+            self.entries.append(entry)
 
     def raise_any(self) -> None:
         if self.found:
@@ -290,6 +329,7 @@ class _Problems:
             raise GraphValidationError(
                 "；".join(shown) + (f"；另有 {more} 处" if more else ""),
                 target_ids=self.target_ids[: self.LIMIT],
+                errors=self.entries[: self.LIMIT],
             )
 
 
@@ -363,7 +403,7 @@ def _mapping(draft, index, by_type, mapping, obj):
             link is not None and link.source_type_id in index.ancestors(obj.id),
             "只能绑定从虚拟祖先继承的关系",
         )
-        _join(draft, index, link, join, source_type_id=obj.id)
+        _join(draft, index, link, join, source_type_id=obj.id, path_prefix=f"inherited_link_bindings/{link_id}")
 
 
 def _value_types(draft: CoreDraft, index: DraftIndex) -> None:
@@ -448,10 +488,15 @@ def _metric(draft, index, metrics, metric):
         _require(
             all(isinstance(m, SimpleMetric) for m in components),
             "比率分量必须是 simple 指标",
+            metric.id,
+            *(m.id for m in components if m is not None),
         )
         _require(
             components[0].dataset_id == components[1].dataset_id,
             "比率分量必须属于同一数据集",
+            metric.id,
+            components[0].id,
+            components[1].id,
         )
         _require(
             all(
@@ -459,11 +504,14 @@ def _metric(draft, index, metrics, metric):
                 for m in components
             ),
             "比率分量必须是数值型",
+            metric.id,
+            components[0].id,
+            components[1].id,
         )
         return
     _require(metric.dataset_id in index.datasets, "指标数据集不存在")
     if metric.time_field:
-        kind = _column(index, metric.dataset_id, metric.time_field.column)
+        kind = _column(index, metric.dataset_id, metric.time_field.column, path="time_field/column")
         _require(
             kind is None or kind in {ValueKind.DATE, ValueKind.DATETIME},
             "指标时间字段必须是日期类",
@@ -472,7 +520,7 @@ def _metric(draft, index, metrics, metric):
         resolve_metric_expression(draft, metric)
     else:
         if metric.measure:
-            kind = _column(index, metric.dataset_id, metric.measure.column)
+            kind = _column(index, metric.dataset_id, metric.measure.column, path="measure/column")
             if metric.aggregation in {
                 Aggregation.SUM,
                 Aggregation.AVG,
@@ -481,8 +529,8 @@ def _metric(draft, index, metrics, metric):
                 _require(kind is None or kind in NUMERIC_KINDS, "该聚合要求数值列")
             if metric.aggregation in {Aggregation.MIN, Aggregation.MAX}:
                 _require(kind != ValueKind.BOOLEAN, "min/max 不接受布尔列")
-        for condition in metric.filters:
-            kind = _column(index, metric.dataset_id, condition.column.column)
+        for idx, condition in enumerate(metric.filters):
+            kind = _column(index, metric.dataset_id, condition.column.column, path=f"filters/{idx}/column/column")
             _condition(condition.operator, condition.values, kind)
 
 

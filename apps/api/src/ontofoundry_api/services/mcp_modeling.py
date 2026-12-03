@@ -38,6 +38,7 @@ from ontofoundry_api.services.access import (
     require_edit,
 )
 from ontofoundry_api.services.cursors import decode_cursor, encode_cursor
+from ontofoundry_api.services.data_join_inference import MAX_CANDIDATES
 from ontofoundry_api.services.draft_writes import DraftChangeOp, DraftChangeTarget
 from ontofoundry_api.services.errors import ForbiddenError, NotFoundError, ServiceError
 from ontofoundry_api.services.instance_store import baseline as instance_baseline
@@ -300,13 +301,13 @@ class TableValueTypeSpec(Strict):
     columns: list[str | TableColumnRef] = Field(
         min_length=1,
         max_length=100,
-        description="绑定该值域的列，支持 '对象名.列名'、'表名.列名'、'schema.表名.列名' 或 {object/table, column}",
+        description="绑定该值域的列，支持 '对象名.列名'、'表名.列名'、'schema.表名.列名'、{object/table, column}；列名在本次展开对象中唯一时也可直接写裸列名",
     )
     values: list[bool | int | float | str] | None = Field(
         default=None,
         min_length=1,
         max_length=200,
-        description="允许取值列表；省略时从首列注释中的枚举自动提取（如 '状态：营业/装修/闭店'）",
+        description="允许取值标量数组（字符串/数字/布尔，不能传对象数组）；省略时从首列注释中的枚举自动提取（如 '状态：营业/装修/闭店'）",
     )
     evidence: list[dict[str, Any]] = Field(
         default_factory=list,
@@ -356,17 +357,21 @@ def _field_error(
     code: str,
     path: str,
     status_code: int = 422,
+    fix: str | None = None,
+    candidates: Sequence[Any] | None = None,
     **extra: Any,
 ) -> ServiceError:
     error_code = "cursor_invalid" if code == "INVALID_CURSOR" else code.lower()
+    entry: dict[str, Any] = {"path": path, "code": error_code, "message": message}
+    if fix:
+        entry["fix"] = fix
+    if candidates:
+        entry["candidates"] = list(candidates)[:MAX_CANDIDATES]
     return ServiceError(
         message,
         code=code,
         status_code=status_code,
-        details={
-            **extra,
-            "errors": [{"path": path, "code": error_code, "message": message}],
-        },
+        details={**extra, "errors": [entry]},
     )
 
 
@@ -658,6 +663,10 @@ def _list_review_items(db, ctx, args, settings, cursor_context):
             or any(
                 dataset["id"] == args.element_id
                 for dataset in item["basis"].get("datasets", {}).values()
+            )
+            or any(
+                cand.get("dataset_id") == args.element_id
+                for cand in item.get("candidates", ())
             )
         ]
     return _paginate_items(
@@ -1860,7 +1869,7 @@ def _infer_op_error_path(
 
 
 _BRACKET_INDEX_RE = re.compile(r"\[(\d+)\]")
-_INTERNAL_ERROR_KEYS = frozenset({"op_index", "target_id", "target_ids"})
+_INTERNAL_ERROR_KEYS = frozenset({"op_index", "target_id", "target_ids", "_graph_error"})
 
 
 def _normalize_write_error(
@@ -1899,22 +1908,25 @@ def _normalize_write_error(
             return f"{default_path}/{rel}"
         return _infer_op_error_path(exc, default_path=default_path, ops=ops)
 
-    normalized_errors: list[dict[str, str]] = []
+    normalized_errors: list[dict[str, Any]] = []
     if isinstance(raw_errors, list) and raw_errors:
         for entry in raw_errors:
             if not isinstance(entry, dict):
                 continue
             entry_op = entry.get("op_index")
             op_idx = entry_op if isinstance(entry_op, int) and not isinstance(entry_op, bool) else default_op
-            normalized_errors.append(
-                {
-                    "path": _build_path(
-                        str(entry.get("path") or ""), op_idx, str(entry.get("scope") or "fields")
-                    ),
-                    "code": str(entry.get("code") or err_code),
-                    "message": str(entry.get("message") or str(exc)),
-                }
-            )
+            norm: dict[str, Any] = {
+                "path": _build_path(
+                    str(entry.get("path") or ""), op_idx, str(entry.get("scope") or "fields")
+                ),
+                "code": str(entry.get("code") or err_code),
+                "message": str(entry.get("message") or str(exc)),
+            }
+            if entry.get("fix"):
+                norm["fix"] = str(entry["fix"])
+            if isinstance(entry.get("candidates"), list) and entry["candidates"]:
+                norm["candidates"] = entry["candidates"][:MAX_CANDIDATES]
+            normalized_errors.append(norm)
     if not normalized_errors:
         normalized_errors = [
             {"path": _build_path("", default_op, "fields"), "code": err_code, "message": str(exc)}
@@ -2005,6 +2017,29 @@ def _apply_arguments_error(exc: ValidationError) -> ServiceError:
     )
 
 
+def _add_objects_arguments_error(exc: ValidationError) -> ServiceError:
+    errors: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
+    for entry in exc.errors():
+        loc = entry["loc"]
+        parts = [p for p in loc if p not in ("bool", "int", "float", "str", "TableColumnRef")]
+        path = "".join("/" + str(p).replace("~", "~0").replace("/", "~1") for p in parts)
+        if path in seen_paths:
+            continue
+        seen_paths.add(path)
+        item: dict[str, Any] = {"path": path, "code": entry["type"], "message": entry["msg"]}
+        if len(parts) >= 3 and parts[0] == "value_types" and parts[2] == "values":
+            item["message"] = "values 必须是标量数组（字符串/数字/布尔），不能传入对象数组"
+            item["fix"] = '请改为标量数组，例如 ["营业", "闭店"] 或 [1, 2]'
+        errors.append(item)
+    return ServiceError(
+        "请按字段提示修正批量展开参数",
+        code="OPERATION_SHAPE",
+        status_code=422,
+        details={"errors": errors[:MAX_CANDIDATES]},
+    )
+
+
 def _apply_changes(
     db: Session,
     ctx: ModelingSessionContext,
@@ -2043,6 +2078,7 @@ def _resolve_vt_column_targets(
     obj_by_name_lower: dict[str, tuple[int, TableObjectSpec, dict[str, Any]]],
     unique_tables: list[dict[str, Any]],
     objs_by_table_key: dict[tuple[str, str, str], list[int]],
+    expanded_cols_by_obj: dict[int, tuple[str, dict[str, dict[str, Any]]]],
 ) -> tuple[list[tuple[int, str]], dict[str, Any]]:
     """Resolve one value-type column reference to [(obj_idx, col_name), ...] and column meta."""
     err_path = f"/value_types/{vt_idx}/columns/{col_idx}"
@@ -2054,7 +2090,8 @@ def _resolve_vt_column_targets(
                 f"表 {table['table_name']} 中不存在列 {col_name}",
                 code="COLUMN_NOT_FOUND",
                 path=err_path,
-                status_code=422,
+                fix="请改用表中实际存在的列名",
+                candidates=[c["name"] for c in table["columns"]],
             )
         return col_meta
 
@@ -2091,13 +2128,41 @@ def _resolve_vt_column_targets(
         return [(oi, col_ref.column) for oi in objs_by_table_key[tkey]], col_meta
 
     raw = col_ref.strip()
+    if "." not in raw:
+        if not raw:
+            raise _field_error("列引用不能为空", code="INVALID_COLUMN_REF", path=err_path)
+        hits = [
+            (oi, obj_name, cols[raw])
+            for oi, (obj_name, cols) in expanded_cols_by_obj.items()
+            if raw in cols
+        ]
+        if len(hits) == 1:
+            return [(hits[0][0], raw)], hits[0][2]
+        if len(hits) > 1:
+            raise _field_error(
+                f"裸列名 {raw!r} 同时存在于多个展开对象中，请补充对象限定",
+                code="VALUE_TYPE_COLUMN_AMBIGUOUS",
+                path=err_path,
+                fix="请改用 '对象名.列名' 指定目标列",
+                candidates=[f"{obj_name}.{raw}" for _, obj_name, _ in hits],
+            )
+        raise _field_error(
+            f"列 {raw!r} 不在本次展开的任何对象属性中",
+            code="COLUMN_NOT_FOUND",
+            path=err_path,
+            fix="请改用本次展开对象的 '对象名.列名'",
+            candidates=[
+                f"{obj_name}.{c}"
+                for _, (obj_name, cols) in expanded_cols_by_obj.items()
+                for c in cols
+            ],
+        )
     prefix, sep, col_name = raw.rpartition(".")
     if not sep or not prefix or not col_name:
         raise _field_error(
             f"列引用 {col_ref!r} 格式无效，应为 '对象名.列名' 或 '表名.列名'",
             code="INVALID_COLUMN_REF",
             path=err_path,
-            status_code=422,
         )
     hit = obj_by_name_lower.get(prefix.casefold())
     if hit is not None:
@@ -2285,6 +2350,17 @@ def _add_objects_from_tables(
 
     # 2. Expand value_types and their IN (...) constraint rules.
     unique_tables = list(unique_tables_map.values())
+    expanded_cols_by_obj = {
+        oi: (
+            spec.name,
+            {
+                c["name"]: c
+                for c in resolved_tables_by_obj[oi]["columns"]
+                if c["name"] not in spec.exclude_columns and c["name"] != spec.snapshot_date_column
+            },
+        )
+        for oi, spec in enumerate(args.objects)
+    }
     ops: list[DraftChangeOp] = []
     op_prefixes: list[str] = []
     bound_vt_by_obj_col: dict[tuple[int, str], tuple[str, str]] = {}
@@ -2306,6 +2382,7 @@ def _add_objects_from_tables(
                 obj_by_name_lower=obj_by_name_lower,
                 unique_tables=unique_tables,
                 objs_by_table_key=objs_by_table_key,
+                expanded_cols_by_obj=expanded_cols_by_obj,
             )
             for pair in resolved_pairs:
                 if pair in bound_vt_by_obj_col:
@@ -2846,6 +2923,8 @@ def invoke(
     except ValidationError as exc:
         if name == "apply_changes":
             raise _apply_arguments_error(exc) from exc
+        if name == "add_objects_from_tables":
+            raise _add_objects_arguments_error(exc) from exc
         raise
     ctx = resolve_modeling_session(db, args.session_id, build_principal)
     if name == "list_changes":

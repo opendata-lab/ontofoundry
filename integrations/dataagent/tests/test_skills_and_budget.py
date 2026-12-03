@@ -35,21 +35,23 @@ def test_modeling_skill_guides_review_after_import_or_handoff():
     skill = (BASE / "skills/ontology-modeling/SKILL.md").read_text(encoding="utf-8")
     method = skill.split("导入或接手已有草稿后：", 1)[1].split("专题方法：", 1)[0]
     assert method.index("list_changes") < method.index("分页读表结构")
-    assert "data_join" in method
-    assert "不新增属性" in method and "不发提问卡" in method
-    assert "源表" in method and "mapping_table" in method
+    assert "连接候选" in method
+    assert "不为连表新增外键属性" in method and "不发提问卡" in method
     assert "关系重化" in method and "新观测映射" in method
     assert "只放这部分" in method
     assert "recommended:true" in skill and "先不执行" in skill
     assert "新外键属性" not in skill
+    assert "mapping_table" not in skill
 
     principles = (BASE / "skills/ontology-modeling/references/principles.md").read_text(encoding="utf-8")
     assert "本体建模不需要外键属性" in principles
-    assert "补物理连接从不新增属性、不发提问卡" in principles
+    assert "不发提问卡" in principles
     assert "describe_tables" in principles
-    assert "源表本身" in principles and "mapping_table" in principles
+    assert "list_changes(view=\"review\")" in principles
     assert "新外键属性" not in principles
     assert "新建观测映射" in principles
+    for param_spelling in ("source_key", "target_key", "mapping_table", "source_columns", "target_columns"):
+        assert param_spelling not in principles, param_spelling
     option_match = re.search(r'`(\{"label":"先不执行"[^`]+\})`', principles)
     assert option_match, "Expected AskUserQuestion recommended option JSON example in principles.md"
     option_example = json.loads(option_match.group(1))
@@ -57,13 +59,11 @@ def test_modeling_skill_guides_review_after_import_or_handoff():
     assert option_example["recommended"] is True
 
     tables = (BASE / "skills/ontology-modeling/references/tables-and-mappings.md").read_text(encoding="utf-8")
-    assert "本体建模不需要外键属性" in tables
-    assert "describe_tables" in tables
-    assert "源表本身" in tables and "mapping_table" in tables
-    assert "source_columns" in tables and "target_columns" in tables
+    for duplicated in ("本体建模不需要外键属性", "source_columns", "target_columns", "source_key", "target_key"):
+        assert duplicated not in tables, duplicated
 
     types_and_links = (BASE / "skills/ontology-modeling/references/types-and-links.md").read_text(encoding="utf-8")
-    assert "本体建模不需要外键属性" in types_and_links
+    assert "本体建模不需要外键属性" not in types_and_links
 
 
 def test_migration_guide_covers_upgrade_order_token_odw_and_non_preview_snapshot_sql():
