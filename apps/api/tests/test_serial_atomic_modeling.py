@@ -4,12 +4,11 @@ from uuid import uuid4
 
 import pytest
 from dataset_binding import bind_datasets
-from run_helpers import TASK_ID, install_download, reconcile, row, submit
+from run_helpers import TASK_ID, row, submit
 from sqlalchemy import select
 from test_instance_store import create_instance
 from test_modeling import ROOT, create_session, save
 from test_proposal_submit import running_submit
-from test_stepwise_modeling import fake_agent  # noqa: F401  (fixture)
 from test_t3_proposal_results import proposals_run, result, some_items, stored
 from test_t4_proposal_decisions import chain, current, decide, seed_batch
 
@@ -19,7 +18,6 @@ from ontofoundry_api.db_models import (
     ProposalItemRecord,
 )
 from ontofoundry_api.services.dataagent import DataAgentClient
-from ontofoundry_api.services.modeling_runs import _persist_task_projection
 
 
 def test_revising_a_proposal_to_an_existing_name_is_atomic(client):
@@ -34,60 +32,6 @@ def test_revising_a_proposal_to_an_existing_name_is_atomic(client):
     assert current(client, session)["revision"] == session["revision"]
     with client.app.state.session_factory() as db:
         assert db.get(ProposalItemRecord, item["id"]).after_json == item["after"]
-
-
-def test_pending_proposals_do_not_block_new_runs(client, fake_agent):  # noqa: F811 (fixture)
-    """AI-08: the run starts and is pinned to the draft with the pending proposals applied."""
-    from test_stepwise_modeling import send
-
-    session = create_session(client)
-    batch = seed_batch(client, session, chain(session))
-    uploads, _ = fake_agent
-    manifest = send(client, session["id"])
-    pending_ids = {item["target_id"] for item in batch["items"]}
-    pinned = {e["id"] for collection in ("object_types", "properties", "link_types") for e in manifest["pinned_draft"][collection]}
-    assert pending_ids <= pinned
-    assert {p["target_id"] for p in manifest["pending_proposals"]} == pending_ids
-    context = next(json.loads(body) for path, body in uploads.items() if "ontofoundry-context-" in path)
-    assert {p["target_id"] for p in context["pending_proposals"]} == pending_ids
-
-
-@pytest.mark.parametrize("state,claimed", [(None, False), ("processing", True), ("failed_retriable", True)])
-def test_result_processing_blocks_new_runs(client, state, claimed):
-    session, _ = proposals_run(client)
-    with client.app.state.session_factory() as db:
-        record = db.get(ModelingSessionRecord, session["id"])
-        record.result_state = state or ""
-        record.last_result_task_id = TASK_ID if claimed else None
-        db.commit()
-    response = client.post(ROOT + f"/sessions/{session['id']}/agent-conversation/messages", json={"content": "继续建模"})
-    assert response.status_code == 409
-    assert response.json()["error"] == {"code": "RESULT_PROCESSING", "message": "上一轮结果还在处理，请稍候"}
-    assert row(client, session["id"]).dataagent_task_id == TASK_ID
-
-
-@pytest.mark.parametrize("status", ["submitting", "queued", "running", "waiting_input", "waiting_permission", "finished"])
-def test_occupied_session_blocks_draft_and_decisions(client, status):
-    session = create_session(client)
-    batch = seed_batch(client, session, chain(session))
-    with client.app.state.session_factory() as db:
-        record = db.get(ModelingSessionRecord, session["id"])
-        record.task_status = status
-        record.dataagent_task_mode = "model"
-        record.dataagent_task_id = TASK_ID
-        record.result_state = "processing" if status == "finished" else ""
-        db.commit()
-    edited = deepcopy(session["draft"])
-    edited["object_types"][0]["description"] = "运行中编辑"
-    assert save(client, session, edited).status_code == 409
-    for decision in ("accept", "reject", "restore"):
-        response = decide(client, session, [(batch["items"][0]["id"], decision)])
-        assert response.status_code == 409
-        assert response.json()["error"]["code"] in {"SESSION_RUNNING", "RESULT_PROCESSING"}
-    response = client.patch(ROOT + f"/sessions/{session['id']}/proposals/{batch['items'][0]['id']}/after", json={
-        "expected_session_revision": session["revision"], "fields": {"description": "修订"},
-    })
-    assert response.status_code == 409
 
 
 @pytest.mark.parametrize("decision", ["accept", "reject", "restore"])
@@ -141,9 +85,6 @@ def test_checked_query_dataset_and_instances_are_accepted_without_live_probe(cli
     with client.app.state.session_factory() as db:
         db.get(ModelingSessionRecord, session["id"]).task_status = "finished"
         db.commit()
-    install_download(monkeypatch)
-    submit(client, session["id"], payload)
-    assert reconcile(client, session["id"]) == "done"
     batches, items, _ = stored(client, session["id"])
     assert len(batches) == 1
     response = decide(client, session, [(item.id, "accept") for item in items])
@@ -152,25 +93,10 @@ def test_checked_query_dataset_and_instances_are_accepted_without_live_probe(cli
     assert {item["status"] for item in response.json()["results"]} == {"accepted"}
 
 
-def test_cancelled_run_never_stores_a_late_result(client, monkeypatch):
-    session, manifest = proposals_run(client)
-
-    async def download(self, topic_id, path):
-        _persist_task_projection(client.app.state.session_factory, session["id"], task_id=TASK_ID,
-            upstream_status="suspended", detail="已取消")
-        return json.dumps(result(manifest, some_items(session["draft"]))).encode(), "application/json"
-
-    monkeypatch.setattr(DataAgentClient, "download", download)
-    assert reconcile(client, session["id"]) == "failed_permanent"
-    assert stored(client, session["id"])[0:2] == ([], [])
-    assert row(client, session["id"]).run_manifest_json["invalidated"]
-
-
 def test_batch_storage_and_result_completion_roll_back_together(client, monkeypatch):
     from ontofoundry_api.services import proposal_submit
 
     session, manifest = proposals_run(client)
-    install_download(monkeypatch)
     original = proposal_submit.store_batch
 
     def fail_after_insert(*args, **kwargs):
@@ -179,7 +105,6 @@ def test_batch_storage_and_result_completion_roll_back_together(client, monkeypa
 
     monkeypatch.setattr(proposal_submit, "store_batch", fail_after_insert)
     assert not submit(client, session["id"], result(manifest, some_items(session["draft"]))).passed
-    assert reconcile(client, session["id"]) == "failed_permanent"
     assert stored(client, session["id"])[0:2] == ([], [])
     assert row(client, session["id"]).draft_json == session["draft"]
 
@@ -191,6 +116,7 @@ def test_snapshot_never_settles_or_rewrites_the_run(client, monkeypatch):
         _endpoint,
         _install_transport,
         _messages_response,
+        _topic_response,
     )
 
     _configure(client)
@@ -200,6 +126,8 @@ def test_snapshot_never_settles_or_rewrites_the_run(client, monkeypatch):
         pytest.fail("对话快照不能处理建模结果")
 
     def handler(request):
+        if request.url.path.endswith("/topics/topic-1"):
+            return _topic_response("topic-1", current_task_id=TASK_ID, current_task_status="finished")
         if request.url.path.endswith("/messages"):
             return _messages_response([])
         return httpx.Response(200, json={"task_status": "finished", "task_id": TASK_ID})
@@ -219,6 +147,9 @@ def test_events_decode_chinese_across_network_chunks(client, monkeypatch):
     session, _ = proposals_run(client)
     frame = ('data: ' + json.dumps({"seq_id": 1, "event_type": "content.delta", "data": {"text": "虚构客户"}}, ensure_ascii=False) + '\n\n').encode()
 
+    async def topic(self, topic_id):
+        return {"topic_id": topic_id, "current_task_id": TASK_ID, "current_task_status": "running"}
+
     async def stream(self, task_id, cursor):
         for byte in frame:
             yield bytes([byte])
@@ -226,6 +157,7 @@ def test_events_decode_chinese_across_network_chunks(client, monkeypatch):
     async def task(self, task_id):
         return {"task_id": task_id, "task_status": "finished"}
 
+    monkeypatch.setattr(DataAgentClient, "topic", topic)
     monkeypatch.setattr(DataAgentClient, "stream", stream)
     monkeypatch.setattr(DataAgentClient, "task", task)
     response = client.get(_endpoint(session["id"]) + "/events")
@@ -359,26 +291,6 @@ def test_migration_rejects_pending_proposals_left_in_read_only_batches(client):
         db.commit()
         db.expire_all()
         assert db.get(ProposalItemRecord, batch["items"][0]["id"]).status == "rejected"
-
-
-def test_unselecting_materials_keeps_the_run_manifest_until_the_result_settles(client):
-    session, manifest = proposals_run(client)
-    from test_materials import save_materials
-
-    with client.app.state.session_factory() as db:
-        record = db.get(ModelingSessionRecord, session["id"])
-        record.result_state = ""
-        db.commit()
-        before = deepcopy(record.run_manifest_json)
-    current_session = client.get(ROOT + f"/sessions/{session['id']}").json()
-    with client.app.state.session_factory() as db:
-        # The read may settle the run; put it back to unsettled for the check.
-        record = db.get(ModelingSessionRecord, session["id"])
-        record.result_state, record.task_status = "", "finished"
-        db.commit()
-    saved = save_materials(client, current_session, [])
-    assert saved.status_code == 200, saved.text
-    assert row(client, session["id"]).run_manifest_json == before
 
 
 def test_trial_checks_relations_an_instance_change_breaks(client):

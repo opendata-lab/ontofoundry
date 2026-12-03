@@ -1946,3 +1946,59 @@ def test_unpublished_changes_cursor_pagination_across_definitions_and_instances(
     )
     assert bad.status_code == 422
     assert bad.json()["error"]["code"] == "INVALID_CURSOR"
+
+
+def test_unpublished_changes_reports_session_revision_and_stale_undo_returns_409(client):
+    """C2 fix1 #4: unpublished-changes returns session_revision; undoing with a stale
+    revision is rejected with 409 SESSION_REVISION_CHANGED so unseen later edits are
+    never silently cascade-undone."""
+    session = create_session(client)
+    first = _apply(
+        client,
+        session["id"],
+        [
+            {
+                "operation": "create",
+                "target_kind": "object_type",
+                "client_ref": "vendor",
+                "fields": {"name": "fiction_vendor", "display_name": "虚构供应商", "description": "初版"},
+            }
+        ],
+    )
+    vendor_id = first["written"][0]["target_id"]
+
+    initial_page = _unpublished(client, session["id"])
+    cur_after_first = _current(client, session["id"])
+    assert initial_page["session_revision"] == cur_after_first["revision"]
+    vendor_item = next(i for i in initial_page["items"] if i["target_id"] == vendor_id)
+    assert vendor_item["undo_event_id"] is not None
+
+    # Another edit modifies the same object, advancing session revision.
+    _apply(
+        client,
+        session["id"],
+        [
+            {
+                "operation": "patch",
+                "target_kind": "object_type",
+                "target_id": vendor_id,
+                "fields": {"description": "他人补充后的描述"},
+            }
+        ],
+        actor_kind="human",
+    )
+
+    # Undoing using the revision captured when the stale card was loaded returns 409.
+    stale_resp = _undo(
+        client,
+        session["id"],
+        vendor_item["undo_event_id"],
+        expected_revision=initial_page["session_revision"],
+    )
+    assert stale_resp.status_code == 409
+    assert stale_resp.json()["error"]["code"] == "SESSION_REVISION_CHANGED"
+
+    # The later edit remains intact in the draft.
+    after_cur = _current(client, session["id"])
+    vendor = next(o for o in after_cur["draft"]["object_types"] if o["id"] == vendor_id)
+    assert vendor["description"] == "他人补充后的描述"

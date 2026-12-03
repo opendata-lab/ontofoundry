@@ -139,7 +139,7 @@ it("promotes only the originating tab via replaceHref and records createdSession
   });
 
   await act(async () => {
-    await result.current.ensure("model");
+    await result.current.ensure();
   });
   expect(replaceHref).toHaveBeenCalledWith("/workspaces/w-create/builder?session=s-created");
   expect(result.current.createdSessionId).toBe("s-created");

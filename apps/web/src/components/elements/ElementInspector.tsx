@@ -10,6 +10,7 @@ import {
   type AffectedItem,
   type Dataset,
   type Draft,
+  type DraftIssue,
   type LinkType,
   type Metric,
   type ModelingSession,
@@ -333,6 +334,7 @@ export function ElementView({
   const [showErrors, setShowErrors] = useState(false);
   const [impactPreview, setImpactPreview] = useState<ImpactPreview | null>(null);
   const [notice, setNotice] = useState("");
+  const [writeIssues, setWriteIssues] = useState<DraftIssue[]>([]);
   const [expanded, setExpanded] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [versionChanged, setVersionChanged] = useState(false);
@@ -491,6 +493,7 @@ export function ElementView({
       setError(null);
       setShowErrors(false);
       setImpactPreview(null);
+      setWriteIssues([]);
       setDraft(nextDraft);
     });
     reportElement?.({ dirty: false, busy: false });
@@ -583,6 +586,7 @@ export function ElementView({
       setDirty(false);
       setEditing(false);
       setShowErrors(false);
+      setWriteIssues(result.write_issues ?? []);
       setBusy(false);
     });
     reportElement?.({ dirty: false, busy: false });
@@ -723,6 +727,7 @@ export function ElementView({
       setDraft(copy);
       setEditing(true);
       setNotice("");
+      setWriteIssues([]);
     } catch (problem) { if (revision === editRead.current.revision) setError(errorText(problem)); }
     finally { if (revision === editRead.current.revision) { editRead.current.pending = false; setBusy(false); } }
   };
@@ -746,6 +751,7 @@ export function ElementView({
     setDraft(next);
     setDirty(true);
     setNotice("");
+    setWriteIssues([]);
     setImpactPreview(null);
   };
   const activeSessionId = previewHash ? null : (loaded?.session?.id ?? sessionId);
@@ -926,6 +932,22 @@ export function ElementView({
                   重新读取
                 </Button>
               ) : undefined
+            }
+          />
+        )}
+        {writeIssues.length > 0 && (
+          <Alert
+            type="warning"
+            showIcon
+            closable
+            onClose={() => setWriteIssues([])}
+            message={`已保存到草稿，以下 ${writeIssues.length} 项在发布前仍需完善`}
+            description={
+              <ul className="m-0 pl-5 text-xs">
+                {writeIssues.map((issue, idx) => (
+                  <li key={`${issue.code}:${issue.target_id ?? idx}`}>{issue.message}</li>
+                ))}
+              </ul>
             }
           />
         )}

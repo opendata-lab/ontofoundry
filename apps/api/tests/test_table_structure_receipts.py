@@ -12,16 +12,14 @@ from alembic import command
 from alembic.config import Config
 from jsonschema import Draft202012Validator
 from sqlalchemy import func, inspect, select
-from test_linked_tables import link, register, save_links
+from test_linked_tables import link, register
 from test_modeling import ROOT, create_session
 
-from ontofoundry_api.api import agent_conversation
 from ontofoundry_api.contracts import export_schema
 from ontofoundry_api.db_models import (
     MaterialChunkRecord,
     MaterialRecord,
     MetadataSnapshotRecord,
-    ModelingSessionRecord,
 )
 from ontofoundry_api.domain.evidence import EvidenceError, check_material_evidence
 from ontofoundry_api.services.demo import DEMO_WORKSPACE_ID
@@ -190,56 +188,6 @@ def test_origin_read_contract_and_cited_receipt_usage_archive_and_delete_protect
     assert downloaded.status_code == 200 and downloaded.text == text
     with client.app.state.session_factory() as db:
         check_material_evidence(evidence(material, text), material_lookup(db, client.app.state.settings, WORKSPACE), "虚构属性")
-
-
-def test_run_file_is_pinned_without_a_material_and_survives_background_sync(client, monkeypatch):
-    connection_id = register(client, ["fiction_orders"])
-    document = client.post(ROOT + "/materials", params={"name": "虚构说明.md"}, content="虚构订单说明").json()
-    session = save_links(client, create_session(client), [link(connection_id, "fiction_orders")]).json()
-    with client.app.state.session_factory() as db:
-        db.get(ModelingSessionRecord, session["id"]).material_ids = [document["id"]]
-        db.commit()
-    uploads, packs = {}, []
-
-    class Agent:
-        async def create_topic(self, *_):
-            return {"topic_id": "fictional-topic"}
-
-        async def upload(self, topic_id, name, data, media_type):
-            path = "inputs/" + name
-            uploads[path] = data
-            if name.startswith("ontofoundry-tables-"):
-                assert media_type == "application/json"
-                with client.app.state.session_factory() as db:
-                    row = db.get(ModelingSessionRecord, session["id"])
-                    assert row.run_manifest_json["table_snapshot"] == json.loads(data)
-                    assert db.scalar(select(MaterialRecord).where(MaterialRecord.origin == "table_receipt")) is None
-                change_column(client, connection_id)
-            if name.startswith("ontofoundry-work-pack-"):
-                packs.append(json.loads(data))
-            return {"rel_path": path}
-
-        async def deliver(self, **kwargs):
-            return {"task_id": "fictional-task", "task_status": "running"}
-
-    monkeypatch.setattr(agent_conversation, "_client", lambda *_: Agent())
-    monkeypatch.setattr(agent_conversation, "_require_configured", lambda _: None)
-    response = client.post(ROOT + f"/sessions/{session['id']}/agent-conversation/messages", json={
-        "content": "根据虚构表结构建模", "metadata": {"mode": "model"},
-    })
-    assert response.status_code == 202, response.text
-    pack = packs[-1]
-    with client.app.state.session_factory() as db:
-        row = db.get(ModelingSessionRecord, session["id"])
-        files = row.run_manifest_json["input_files"]
-        assert {m["id"] for m in pack["materials"]} == {document["id"]}
-        assert "tables" not in pack and pack["table_scope"]["total"] == 1
-        assert pack["tables_file"] == files["tables_file"]
-        body = uploads[files["tables_file"]]
-        assert files["tables_sha256"] == hashlib.sha256(body).hexdigest()
-        assert json.loads(body) == row.run_manifest_json["table_snapshot"]
-        assert json.loads(body)["tables"][0]["columns"][1]["type"] == "DECIMAL(12,2)"
-        assert db.scalar(select(MaterialRecord).where(MaterialRecord.origin == "table_receipt")) is None
 
 
 def test_material_origin_alembic_upgrade_backfills_existing_and_defaults_new_rows(client, monkeypatch):

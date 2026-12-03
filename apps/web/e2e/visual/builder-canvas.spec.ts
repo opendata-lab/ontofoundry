@@ -21,13 +21,14 @@ test("builder empty session aligns conversation guidance and results in two colu
   await page.goto(`${base}/builder`);
   await expect(page.getByRole("heading", { name: "开始本体构建", exact: true })).toBeVisible();
   await expect(page.getByRole("heading", { name: "构建配置", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "选择会话模式", exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "发送", exact: true })).toBeDisabled();
   await expect(page.getByRole("button", { name: "发布本体", exact: true })).toBeDisabled();
   await page.evaluate(() => document.fonts.ready);
   await expect(page).toHaveScreenshot("builder-empty-session.png", { fullPage: true });
 });
 
-test("builder proposals retain session history and new session clears without creating", async ({ page }) => {
+test("builder unpublished changes retain session history and new session clears without creating", async ({ page }) => {
   await mockCanvasApi(page);
   let sessionCreates = 0;
   page.on("request", (req) => {
@@ -35,8 +36,8 @@ test("builder proposals retain session history and new session clears without cr
       sessionCreates += 1;
     }
   });
-  await page.goto(`${base}/builder?session=${REVIEW_SESSION_ID}&panel=proposals`);
-  const review = page.getByLabel("提案审核面板", { exact: true });
+  await page.goto(`${base}/builder?session=${REVIEW_SESSION_ID}&panel=changes`);
+  const review = page.getByLabel("未发布修改面板", { exact: true });
   await expect(review.getByRole("article")).toHaveCount(2);
   await expect(review.getByRole("button", { name: "展开 供应商 的属性（1）", exact: true })).toHaveAttribute("aria-expanded", "false");
   await expect(page.getByRole("heading", { name: "供应商范围修订", exact: true })).toBeVisible();
@@ -47,7 +48,7 @@ test("builder proposals retain session history and new session clears without cr
   await expect(history).not.toBeVisible();
   await expect(page.getByRole("tablist", { name: "已打开的页面" }).locator("[role=tab][aria-selected]")).toHaveCount(1);
   await page.evaluate(() => document.fonts.ready);
-  await expect(page).toHaveScreenshot("builder-with-proposals.png", { fullPage: true });
+  await expect(page).toHaveScreenshot("builder-with-changes.png", { fullPage: true });
 
   await page.getByRole("button", { name: "新建会话", exact: true }).click();
   await expect(page.getByRole("heading", { name: "开始本体构建", exact: true })).toBeVisible();
@@ -56,7 +57,7 @@ test("builder proposals retain session history and new session clears without cr
 
 test("builder draft opens element modal from model results", async ({ page }) => {
   await mockCanvasApi(page);
-  await page.goto(`${base}/builder?session=${REVIEW_SESSION_ID}&panel=proposals`);
+  await page.goto(`${base}/builder?session=${REVIEW_SESSION_ID}&panel=changes`);
   await expect(page.getByRole("heading", { name: "供应商范围修订", exact: true })).toBeVisible();
   await page.getByRole("tab", { name: /^本体草稿/ }).click();
   await expect(page.getByRole("button", { name: "发布本体", exact: true })).toBeEnabled();
@@ -107,7 +108,7 @@ test("builder keeps plan cards in conversation and persists splitter width", asy
         },
       }),
   );
-  await page.goto(`${base}/builder?session=${REVIEW_SESSION_ID}&panel=proposals`);
+  await page.goto(`${base}/builder?session=${REVIEW_SESSION_ID}&panel=changes`);
   const conversation = page.locator("dataagent-conversation");
   const planCard = conversation.locator(".dac-plan-doc");
   const planBody = conversation.locator(".dac-plan-body");
@@ -121,7 +122,7 @@ test("builder keeps plan cards in conversation and persists splitter width", asy
   await planCard.hover();
   await viewBtn.click();
   await expect(page.getByRole("toolbar", { name: "计划", exact: true })).toHaveCount(0);
-  await expect(page.getByLabel("提案审核面板", { exact: true })).toBeVisible();
+  await expect(page.getByLabel("未发布修改面板", { exact: true })).toBeVisible();
   await expect(planBody).toHaveClass(/is-full/);
 
   // Dragging the splitter divider resizes the results column and persists across reloads.
@@ -145,7 +146,7 @@ test("builder keeps plan cards in conversation and persists splitter width", asy
   expect((await leftPanel.boundingBox())!.width).toBeGreaterThanOrEqual(360);
 
   await page.reload();
-  await expect(page.getByLabel("提案审核面板", { exact: true })).toBeVisible();
+  await expect(page.getByLabel("未发布修改面板", { exact: true })).toBeVisible();
   expectNear((await rightPanel.boundingBox())!.width, widenedRightBox.width);
 
   // Dragging beyond bounds clamps without collapsing either panel.
@@ -255,13 +256,16 @@ test("instance browser aligns filters, table and detail sections", async ({ page
   await expect(page.getByRole("heading", { name: "全部属性", exact: true })).toBeVisible();
 });
 
-test("builder shows a rejected result without creating a batch", async ({ page }) => {
-  await mockCanvasApi(page, { proposalIssue: "failed" });
-  await page.goto(`${base}/builder?session=${REVIEW_SESSION_ID}&panel=proposals`);
-  await expect(page.getByText("提案结果被拒收：候选图校验未通过，请修正后重新建模")).toBeVisible();
-  await expect(page.getByRole("tab", { name: /不可接受|冲突/ })).toHaveCount(0);
+test("builder shows pre-publish issues in the unpublished changes panel", async ({ page }) => {
+  await mockCanvasApi(page);
+  await page.goto(`${base}/builder?session=${REVIEW_SESSION_ID}&panel=changes`);
+  const review = page.getByLabel("未发布修改面板", { exact: true });
+  await review.getByRole("tab", { name: /发布前问题/ }).click();
+  await expect(review.getByText("1 项发布前问题待处理", { exact: true })).toBeVisible();
+  await expect(review.getByText("对象 供应商 未指定逻辑键", { exact: true })).toBeVisible();
+  await expect(review.getByText("供应商名称尚未绑定数据来源", { exact: true })).toBeVisible();
   await page.evaluate(() => document.fonts.ready);
-  await expect(page).toHaveScreenshot("builder-result-failed.png", { fullPage: true });
+  await expect(page).toHaveScreenshot("builder-publish-issues.png", { fullPage: true });
 });
 
 test("builder keeps blank session across reload and promotes only the originating tab when switching mid-create", async ({ page }) => {
@@ -300,8 +304,10 @@ test("builder keeps blank session across reload and promotes only the originatin
     (url) => url.pathname.startsWith(`/api/v1/workspaces/${WORKSPACE_ID}/sessions/${createdId}`),
     async (route) => {
       const { pathname } = new URL(route.request().url());
-      if (pathname.endsWith("/proposal-batches")) {
-        await route.fulfill({ json: { items: [], next_cursor: null } });
+      if (pathname.endsWith("/unpublished-changes")) {
+        await route.fulfill({ json: { items: [], next_cursor: null, total: 0 } });
+      } else if (pathname.endsWith("/publish-issues")) {
+        await route.fulfill({ json: { publishable: true, issues: [], warnings: [] } });
       } else if (pathname.endsWith("/agent-conversation/messages")) {
         const body = route.request().postDataJSON() as { content: string };
         sentMessages.push({ path: pathname, content: body.content });
@@ -328,7 +334,7 @@ test("builder keeps blank session across reload and promotes only the originatin
   const tabStrip = page.getByRole("tablist", { name: "已打开的页面" });
   const tabs = tabStrip.locator("[role=tab][aria-selected]");
 
-  await page.goto(`${base}/builder?session=${REVIEW_SESSION_ID}&panel=proposals`);
+  await page.goto(`${base}/builder?session=${REVIEW_SESSION_ID}&panel=changes`);
   await expect(page.getByRole("heading", { name: "供应商范围修订", exact: true })).toBeVisible();
   await page.getByRole("button", { name: "新建会话", exact: true }).click();
   await expect(page).toHaveURL(new RegExp(`/builder\\?session=new$`));
@@ -462,7 +468,7 @@ test("builder expands and approves a waiting_permission plan card inside the con
     },
   );
 
-  await page.goto(`${base}/builder?session=${REVIEW_SESSION_ID}&panel=proposals`);
+  await page.goto(`${base}/builder?session=${REVIEW_SESSION_ID}&panel=changes`);
   const conversation = page.locator("dataagent-conversation");
   const planCard = conversation.locator(".dac-plan-doc");
   const planBody = conversation.locator(".dac-plan-body");
@@ -472,7 +478,7 @@ test("builder expands and approves a waiting_permission plan card inside the con
   await conversation.getByRole("button", { name: "查看完整计划", exact: true }).click();
   await expect(planBody).toHaveClass(/is-full/);
   await expect(page.getByRole("toolbar", { name: "计划", exact: true })).toHaveCount(0);
-  await expect(page.getByLabel("提案审核面板", { exact: true })).toBeVisible();
+  await expect(page.getByLabel("未发布修改面板", { exact: true })).toBeVisible();
 
   await conversation.getByRole("button", { name: /是，开始执行/ }).click();
   await expect.poll(() => interactions.length).toBe(1);
