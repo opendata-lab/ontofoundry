@@ -559,9 +559,13 @@ def count_turns_per_user_prompt(messages: Any) -> list[int]:
     return groups
 
 
+_QA_TOTAL_LABEL = r"(?:星帆西湖店\s*(?:的\s*)?)?有效订单总额"
+_QA_JOINED_BOLD_TOTAL_RE = re.compile(
+    rf"(?<=[。！？.!?])[ \t]*(?=\*\*{_QA_TOTAL_LABEL})"
+)
 _QA_TOTAL_RE = re.compile(
     r"(?:^[ \t]*(?:[>\-][ \t]*)*|(?<!#)#{1,6}[ \t]+)"
-    r"(?:星帆西湖店\s*(?:的\s*)?)?有效订单总额\s*"
+    rf"{_QA_TOTAL_LABEL}\s*"
     r"(?:[:：=]|为|是)\s*[¥￥]?([+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*元(?![角分])"
     r"(?!\s*[零〇一二两三四五六七八九十\d]+\s*[角分])",
     re.MULTILINE,
@@ -671,7 +675,9 @@ def verify_read_material_called(
 def verify_exact_qa_amount(answer_text: str, expected: Decimal | int | str) -> dict[str, Any]:
     """Parse the reported total on the requested result line as a decimal."""
     target = Decimal(str(expected))
-    plain = answer_text.translate(str.maketrans("", "", "*`")).replace("−", "-")
+    # DataAgent can concatenate a tool preamble and a bold answer without a newline.
+    separated = _QA_JOINED_BOLD_TOTAL_RE.sub("\n", answer_text)
+    plain = separated.translate(str.maketrans("", "", "*`")).replace("−", "-")
     totals = [Decimal(value.replace(",", "")) for value in _QA_TOTAL_RE.findall(plain)]
     return {
         "matched": bool(totals) and all(total == target for total in totals),
