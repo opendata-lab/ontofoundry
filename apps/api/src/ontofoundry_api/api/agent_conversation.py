@@ -15,7 +15,6 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select, update
-from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from ontofoundry_api.api.auth import Principal, current_principal
@@ -34,7 +33,7 @@ from ontofoundry_api.services.dataagent import (
     session_client,
     split_turn_prompt,
 )
-from ontofoundry_api.services.errors import ConflictError, NotFoundError
+from ontofoundry_api.services.errors import ConflictError
 from ontofoundry_api.services.instance_store import require_open_session
 from ontofoundry_api.services.material_source import (
     MaterialSourceMissing,
@@ -397,54 +396,6 @@ def _release_send_slot(app: Any, session_id: str) -> None:
         sends.discard(session_id)
 
 
-def _open_locked_session(
-    session_factory: Any,
-    workspace_id: str,
-    session_id: str,
-) -> tuple[Session, ModelingSessionRecord]:
-    """Acquire a cross-process database lock on the session row before topic
-    creation, idle check, and message delivery.
-
-    PostgreSQL locks the single session row via `SELECT ... FOR UPDATE`.
-    SQLite ignores `FOR UPDATE`, so a no-op `UPDATE` upgrades the connection to
-    a cross-process write lock before reading the latest committed state.
-    """
-    lock_db = session_factory()
-    try:
-        if lock_db.get_bind().dialect.name == "sqlite":
-            lock_db.execute(
-                update(ModelingSessionRecord)
-                .where(
-                    ModelingSessionRecord.id == session_id,
-                    ModelingSessionRecord.workspace_id == workspace_id,
-                )
-                .values(updated_at=ModelingSessionRecord.updated_at)
-            )
-        locked = lock_db.scalar(
-            select(ModelingSessionRecord)
-            .where(
-                ModelingSessionRecord.id == session_id,
-                ModelingSessionRecord.workspace_id == workspace_id,
-            )
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
-        if locked is None:
-            raise NotFoundError("会话不存在")
-        require_open_session(locked)
-        return lock_db, locked
-    except OperationalError as exc:
-        lock_db.rollback()
-        lock_db.close()
-        raise ConflictError(
-            "当前会话正在运行，请等待完成或取消后重试", code="SESSION_RUNNING"
-        ) from exc
-    except Exception:
-        lock_db.rollback()
-        lock_db.close()
-        raise
-
-
 @router.get("")
 async def snapshot(
     workspace_id: str,
@@ -512,90 +463,96 @@ async def send_message(
         {"id": material.id, "name": material.name}
         for material in attached_materials
     ]
-    dataagent = _client(request, workspace_id, session_id)
-    # Release any implicit read transaction on the request-scoped DB session
-    # before opening the dedicated row-locking transaction (avoids SQLite
-    # read-lock interference).
+    session_pk = item.id
+    fallback_topic_id = item.dataagent_topic_id
+    fallback_title = item.title
+    computed_title = _session_title(body.content, attached_materials)
+    # End the request-scoped read transaction before awaiting DataAgent HTTP
+    # calls so no DB connection or transaction is held across upstream I/O.
     db.rollback()
 
-    _acquire_send_slot(request.app, item.id)
+    _acquire_send_slot(request.app, session_pk)
     try:
-        lock_db, locked = await asyncio.to_thread(
-            _open_locked_session,
-            request.app.state.session_factory,
-            workspace_id,
-            item.id,
-        )
-        committed = False
-        created_topic = False
-        topic_id = locked.dataagent_topic_id
-        current_title = locked.title
+        with request.app.state.session_factory() as fresh_db:
+            fresh = fresh_db.get(ModelingSessionRecord, session_pk)
+            topic_id = fresh.dataagent_topic_id if fresh is not None else fallback_topic_id
+            current_title = fresh.title if fresh is not None else fallback_title
         title = (
-            _session_title(body.content, attached_materials)
+            computed_title
             if current_title in {"新的建模会话", "未命名建模会话"}
             else current_title
         )
-        try:
-            if topic_id:
-                topic = await dataagent.topic(topic_id)
-                if str(topic.get("current_task_status") or "") in ACTIVE_TASK_STATUSES:
-                    raise ConflictError(
-                        "当前会话正在运行，请等待完成或取消后重试", code="SESSION_RUNNING"
-                    )
-            else:
-                topic = await dataagent.create_topic(
-                    title, request.app.state.settings.dataagent_agent_id
+        dataagent = _client(request, workspace_id, session_id)
+        created_topic = False
+        if topic_id:
+            topic = await dataagent.topic(topic_id)
+            if str(topic.get("current_task_status") or "") in ACTIVE_TASK_STATUSES:
+                raise ConflictError(
+                    "当前会话正在运行，请等待完成或取消后重试", code="SESSION_RUNNING"
                 )
-                topic_id = str(topic.get("topic_id") or "")
-                if not topic_id:
-                    raise DataAgentError("DataAgent 未返回 topic_id")
-                created_topic = True
-                locked.dataagent_topic_id = topic_id
-                locked.title = title
-                locked.updated_at = utc_now()
-                await asyncio.to_thread(lock_db.flush)
-
-            if not created_topic and title != current_title:
-                locked.title = title
-                locked.updated_at = utc_now()
-                await asyncio.to_thread(lock_db.flush)
-
-            prompt = build_turn_prompt(
-                body.content,
-                session_id=session_id,
-                attachments=attachment_refs,
+        else:
+            topic = await dataagent.create_topic(
+                title, request.app.state.settings.dataagent_agent_id
             )
-            permission_mode = body.settings.permission_mode or "plan"
-            try:
-                submitted = await dataagent.deliver(
-                    topic_id=topic_id,
-                    content=prompt,
-                    agent_id=request.app.state.settings.dataagent_agent_id,
-                    permission_mode=permission_mode,
+            topic_id = str(topic.get("topic_id") or "")
+            if not topic_id:
+                raise DataAgentError("DataAgent 未返回 topic_id")
+            created_topic = True
+            with request.app.state.session_factory() as topic_db:
+                topic_db.execute(
+                    update(ModelingSessionRecord)
+                    .where(ModelingSessionRecord.id == session_pk)
+                    .values(
+                        dataagent_topic_id=topic_id,
+                        title=title,
+                        updated_at=utc_now(),
+                    )
                 )
-                task_id = str(submitted.get("task_id") or "")
-                if not task_id:
-                    raise DataAgentError("DataAgent 未返回 task_id")
-                upstream_status = str(submitted.get("task_status") or "waiting")
-            except DataAgentError as exc:
-                if created_topic and _delivery_outcome_is_unknown(exc):
-                    await asyncio.to_thread(lock_db.commit)
-                    committed = True
-                else:
-                    await asyncio.to_thread(lock_db.rollback)
-                    if created_topic:
-                        with suppress(DataAgentError):
-                            await dataagent.delete_topic(topic_id)
-                _raise_dataagent(exc)
+                topic_db.commit()
 
-            await asyncio.to_thread(lock_db.commit)
-            committed = True
-        finally:
-            if not committed:
-                await asyncio.to_thread(lock_db.rollback)
-            await asyncio.to_thread(lock_db.close)
+        if not created_topic and title != current_title:
+            with request.app.state.session_factory() as title_db:
+                title_db.execute(
+                    update(ModelingSessionRecord)
+                    .where(ModelingSessionRecord.id == session_pk)
+                    .values(title=title, updated_at=utc_now())
+                )
+                title_db.commit()
+
+        prompt = build_turn_prompt(
+            body.content,
+            session_id=session_id,
+            attachments=attachment_refs,
+        )
+        permission_mode = body.settings.permission_mode or "plan"
+        try:
+            submitted = await dataagent.deliver(
+                topic_id=topic_id,
+                content=prompt,
+                agent_id=request.app.state.settings.dataagent_agent_id,
+                permission_mode=permission_mode,
+            )
+            task_id = str(submitted.get("task_id") or "")
+            if not task_id:
+                raise DataAgentError("DataAgent 未返回 task_id")
+            upstream_status = str(submitted.get("task_status") or "waiting")
+        except DataAgentError as exc:
+            if created_topic and not _delivery_outcome_is_unknown(exc):
+                with request.app.state.session_factory() as cleanup_db:
+                    cleanup_db.execute(
+                        update(ModelingSessionRecord)
+                        .where(
+                            ModelingSessionRecord.id == session_pk,
+                            ModelingSessionRecord.dataagent_topic_id == topic_id,
+                        )
+                        .values(dataagent_topic_id=None, updated_at=utc_now())
+                    )
+                    cleanup_db.commit()
+                with suppress(DataAgentError):
+                    await dataagent.delete_topic(topic_id)
+            _raise_dataagent(exc)
     finally:
-        _release_send_slot(request.app, item.id)
+        _release_send_slot(request.app, session_pk)
 
     return _run_ref(
         task_id,
