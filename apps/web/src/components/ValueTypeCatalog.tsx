@@ -6,6 +6,7 @@ import { ApiError, modelingApi } from "../api/client";
 import type {
   AffectedItem,
   Draft,
+  DraftIssue,
   ModelingSession,
   Rule,
   SessionElementSave,
@@ -67,6 +68,7 @@ export function ValueTypeCatalog({ workspace, draft, sessionId, query, createReq
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [loadError, setLoadError] = useState("");
+  const [writeIssues, setWriteIssues] = useState<DraftIssue[]>([]);
   const openSeq = useRef(0);
   const pendingSave = useRef<PendingSave | null>(null);
   const words = query.trim().toLowerCase();
@@ -205,6 +207,7 @@ export function ValueTypeCatalog({ workspace, draft, sessionId, query, createReq
     try {
       const result = await modelingApi.saveElement(workspace.id, targetSessionId, requestPayload);
       pendingSave.current = null;
+      setWriteIssues(result.write_issues ?? []);
       notifyOntologySaved({ workspaceId: workspace.id, session: result });
       onSaved(result);
       editingRef.current = null;
@@ -337,6 +340,23 @@ export function ValueTypeCatalog({ workspace, draft, sessionId, query, createReq
   return (
     <>
       {loadError && <Alert type="error" showIcon message={loadError} className="mb-3" />}
+      {writeIssues.length > 0 && (
+        <Alert
+          type="warning"
+          showIcon
+          closable
+          onClose={() => setWriteIssues([])}
+          className="mb-3"
+          message={`已保存到草稿，以下 ${writeIssues.length} 项在发布前仍需完善`}
+          description={
+            <ul className="m-0 pl-5 text-xs">
+              {writeIssues.map((issue, idx) => (
+                <li key={`${issue.code}:${issue.target_id ?? idx}`}>{issue.message}</li>
+              ))}
+            </ul>
+          }
+        />
+      )}
       <Table<ValueType>
         size="middle"
         rowKey="id"

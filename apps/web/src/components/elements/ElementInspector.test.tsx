@@ -924,3 +924,29 @@ it("uses the personal session mapping preview in ElementInstances after saving a
   });
   expect(instancesApi.list).toHaveBeenCalledTimes(1);
 });
+
+it("displays non-blocking write_issues returned by human element save", async () => {
+  const draft = example("01-basic-sales");
+  const customer = draft.object_types.find((o) => o.name === "customer")!;
+  vi.mocked(modelingApi.saveElement).mockImplementation(async (_, sid, payload) => ({
+    ...saved(payload.draft, sid),
+    write_issues: [
+      {
+        target_kind: "object_type",
+        target_id: customer.id,
+        code: "MISSING_LOGICAL_KEY",
+        message: "对象 客户 未指定逻辑键",
+        category: "completeness",
+      },
+    ],
+  }));
+
+  show(draft, `inspect=object_type:${customer.id}&inspectMode=edit`);
+  const dialog = await screen.findByRole("dialog");
+  const name = await within(dialog).findByRole("textbox", { name: "名称" });
+  fireEvent.change(name, { target: { value: "星河客户" } });
+  fireEvent.click(within(dialog).getByRole("button", { name: "保存" }));
+
+  expect(await within(dialog).findByText("已保存到草稿，以下 1 项在发布前仍需完善")).toBeInTheDocument();
+  expect(within(dialog).getByText("对象 客户 未指定逻辑键")).toBeInTheDocument();
+});
