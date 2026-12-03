@@ -9,18 +9,19 @@ from ontofoundry_api.db_models import ModelingSessionRecord
 @pytest.mark.parametrize(
     "status", ["submitting", "queued", "running", "waiting_input", "waiting_permission"]
 )
-def test_active_run_blocks_publish_and_draft_edits(client, status):
+def test_legacy_run_status_columns_do_not_block_draft_edits_or_publish(client, status):
+    """Phase 2 ignores stale task_status columns left by pre-upgrade runs."""
     s = create_session(client)
     with client.app.state.session_factory() as db:
         row = db.get(ModelingSessionRecord, s["id"])
         row.task_status = status
         row.run_manifest_json = {"result_contract": "proposals"}
         db.commit()
-    s["draft"]["object_types"][0]["description"] = "运行中编辑"
-    response = save(client, s, s["draft"])
-    assert response.status_code == 409, response.text
-    assert response.json()["error"]["code"] == "SESSION_RUNNING"
-    assert publish(client, s).status_code == 409
+    s["draft"]["object_types"][0]["description"] = "旧运行列不阻塞编辑"
+    saved = save(client, s, s["draft"])
+    assert saved.status_code == 200, saved.text
+    published = publish(client, saved.json())
+    assert published.status_code == 200, published.text
 
 
 def test_old_publish_envelope_rejected(client):

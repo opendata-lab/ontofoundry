@@ -151,26 +151,3 @@ def test_publish_rechecks_datasets_saved_directly_into_the_session(client):
     )
     assert published.status_code == 422, published.text
     assert published.json()["error"]["code"] == "DATASET_SOURCE_INVALID"
-
-
-def test_a_large_linked_table_catalog_is_paged_not_rejected():
-    from ontofoundry_api.services.modeling_input import (
-        PACK_LIMIT,
-        build_work_pack,
-        encode,
-    )
-
-    context = {
-        "run": {"run_token": "fiction", "workspace_id": str(uuid4())},
-        "draft": {"object_types": []},
-    }
-    tables = [
-        {"table": f"retail.table_{i:03d}", "connection": "虚构零售库", "kind": "table", "comment": "虚构说明" * 20, "column_count": 5}
-        for i in range(200)
-    ]
-    pack, pages = build_work_pack(context, [], context_file="c.json", schema_file="s.json", tables=tables, tables_file="t.json")
-    assert len(encode(pack)) <= PACK_LIMIT
-    assert pack["tables_file"] == "t.json" and "tables" not in pack
-    assert pages == []
-    assert pack["table_scope"] == {"mode": "selected", "total": 200,
-                                  "connections": [{"name": "虚构零售库", "count": 200}], "skipped": 0}

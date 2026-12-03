@@ -34,7 +34,6 @@ from ontofoundry_api.services.publish_preview import (
     three_way,
 )
 from ontofoundry_api.services.read_cache import session_reads, version_snapshots
-from ontofoundry_api.services.run_status import ACTIVE_RUN_STATUSES
 from ontofoundry_api.services.session_gate import lock_session, require_draft_edit
 from ontofoundry_api.services.workspaces import get_workspace, publish_draft
 
@@ -706,18 +705,17 @@ def publish_session(
         raise ServiceError(
             "发布需要最新预览的版本和内容哈希", code="PREVIEW_OUTDATED", status_code=409
         )
-    # All five active states, not just the two obvious ones: a run parked on
-    # waiting_input or waiting_permission is still live, and publishing a draft
-    # the agent is mid-way through rewriting would capture a half-applied model.
-    if item.revision != body.session_revision or item.task_status in ACTIVE_RUN_STATUSES:
+    # Legacy task_status is no longer updated in Phase 2 (dropped in Phase 3);
+    # only revision mismatch invalidates the preview.
+    if item.revision != body.session_revision:
         if body.strict:
             raise ServiceError(
-                "会话已变化或仍在生成，请重新预览",
+                "会话已变化，请重新预览",
                 code="PREVIEW_OUTDATED",
                 status_code=409,
                 details={"current_version_id": space.current_version_id},
             )
-        raise SessionRequestError(409, "会话已变化或仍在生成，请刷新后发布")
+        raise SessionRequestError(409, "会话已变化，请刷新后发布")
     from ontofoundry_api.services.instance_store import change_sequence
 
     if body.expected_instance_change_sequence != change_sequence(db, workspace_id):

@@ -1,20 +1,17 @@
 """Session table scopes retain selections while resolving current run inputs."""
 
 import importlib.util
-import json
 from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
 
-import pytest
 import sqlalchemy as sa
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from test_linked_tables import link, register, save_links
 from test_modeling import ROOT, create_session
 
-from ontofoundry_api.api import agent_conversation
-from ontofoundry_api.db_models import MetadataSnapshotRecord, ModelingSessionRecord
+from ontofoundry_api.db_models import MetadataSnapshotRecord
 
 
 def test_table_scope_migration_maps_existing_links_and_downgrades():
@@ -110,56 +107,3 @@ def test_registered_tables_observed_at_prefers_table_then_snapshot_then_null(cli
         db.commit()
     items = {i["table_name"]: i for i in client.get(ROOT + "/registered-tables").json()["items"]}
     assert items["fiction_stores"]["observed_at"] is None
-
-
-@pytest.mark.parametrize("scope", ["all", "selected", "document_only"])
-def test_run_resolves_current_tables_and_records_skipped_selections(client, monkeypatch, scope):
-    session = create_session(client)
-    assert session["table_scope"] == "all"
-    initial_tables = {
-        f"{table['schema_name']}.{table['table_name']}"
-        for table in client.get(ROOT + "/registered-tables").json()["items"]
-    }
-    connection = register(client, ["fiction_orders", "fiction_gone", "fiction_removed"])
-    selected = [link(connection, name) for name in ["fiction_orders", "fiction_gone", "fiction_removed"]]
-    if scope != "all":
-        response = save_links(client, session, selected if scope == "selected" else [])
-        assert response.status_code == 200, response.text
-    with client.app.state.session_factory() as db:
-        snapshot = db.get(MetadataSnapshotRecord, (connection, "retail"))
-        tables = deepcopy(snapshot.snapshot_json["tables"])
-        tables[1]["missing"] = True
-        snapshot.snapshot_json = {"tables": tables[:2] + [{"name": "fiction_new", "columns": []}]}
-        db.commit()
-    uploads = {}
-
-    class Agent:
-        async def create_topic(self, *_):
-            return {"topic_id": "fiction-topic"}
-
-        async def upload(self, topic_id, name, data, media_type):
-            uploads[name] = data
-            return {"rel_path": "inputs/" + name}
-
-        async def deliver(self, **kwargs):
-            return {"task_id": "fiction-task", "task_status": "running"}
-
-    monkeypatch.setattr(agent_conversation, "_client", lambda *_: Agent())
-    monkeypatch.setattr(agent_conversation, "_require_configured", lambda _: None)
-    response = client.post(ROOT + f"/sessions/{session['id']}/agent-conversation/messages", json={
-        "content": "根据虚构表建模",
-    })
-    assert response.status_code == 202, response.text
-    with client.app.state.session_factory() as db:
-        row = db.get(ModelingSessionRecord, session["id"])
-        assert row.run_manifest_json["skipped_tables"] == (selected[1:] if scope == "selected" else [])
-        assert row.linked_tables == (selected if scope == "selected" else [])
-        catalog = row.run_manifest_json["input_files"].get("tables") or []
-    receipts = [json.loads(data)["tables"] for name, data in uploads.items() if name.startswith("ontofoundry-tables-")]
-    expected = initial_tables | {"retail.fiction_orders", "retail.fiction_new"} if scope == "all" else {"retail.fiction_orders"}
-    if scope == "document_only":
-        assert receipts == [[]] and catalog == []
-    else:
-        assert len(receipts) == 1
-        assert {t["table_name"] for t in receipts[0]} == {name.split(".")[1] for name in expected}
-        assert {t["table"] for t in catalog} == expected

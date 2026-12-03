@@ -90,28 +90,6 @@ def test_abstract_parents_are_not_flagged(client):
     assert "故事页柜" not in flagged and "虚构阅览柜" in flagged
 
 
-def test_follows_the_task_dataagent_started_to_replace_a_suspended_one():
-    from ontofoundry_api.services.modeling_runs import replacement_task_id
-
-    messages = [
-        {"sender_type": "user", "task_id": "t1"},
-        {"sender_type": "assistant", "task_id": "t1", "status": "suspended"},
-        {"sender_type": "assistant", "task_id": "t2", "status": "running"},
-    ]
-    assert replacement_task_id(messages, "t1") == "t2"
-    # An earlier turn is not a replacement, and no later task means none.
-    assert replacement_task_id(messages, "t2") is None
-    assert (
-        replacement_task_id(
-            [{"sender_type": "assistant", "task_id": "t0"}, *messages[:2]], "t1"
-        )
-        is None
-    )
-
-
-
-
-
 def test_tool_path_presentation_preserves_relative_paths_and_urls():
     from ontofoundry_api.services.tool_presentation import present_tool_value
 

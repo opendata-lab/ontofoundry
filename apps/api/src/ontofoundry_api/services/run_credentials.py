@@ -1,9 +1,8 @@
-"""Run-scoped, read-only MCP credentials for a modeling run (design §6.3).
+"""Legacy run-scoped credentials retained until Phase 3 removes proposal submit.
 
-A run may read exactly one thing: the ontology version its session was based
-on, in its own workspace. The credential is signed, names that workspace,
-session, run token and version, and is honoured only while the session still
-holds the same run token — a new run or a finished one revokes it.
+Conversation turns no longer issue `ofrun.` credentials (design 2026-12-01,
+MM-05). `verify` and `RunGrant` stay available while `api/proposals.py` and
+`api/auth.py._run_principal` await Phase 3 deletion.
 """
 
 from __future__ import annotations
@@ -49,19 +48,3 @@ def verify(secret: str, credential: str) -> RunGrant | None:
     except (BadSignature, SignatureExpired):
         return None
     return RunGrant(data["w"], data["s"], data["r"], data.get("v"), data["u"])
-
-
-def access_file(access: dict) -> dict:
-    """The credential appears only in this uploaded file, never the turn text."""
-    return {
-        "url": access["url"],
-        "submit_url": access["submit_url"],
-        **({"no_change_url": access["no_change_url"]} if access.get("no_change_url") else {}),
-        "version_id": access["version_id"],
-        "headers": {
-            "Authorization": "Bearer " + access["credential"],
-            "Content-Type": "application/json",
-            "Accept": "application/json, text/event-stream",
-            "MCP-Protocol-Version": "2025-11-25",
-        },
-    }

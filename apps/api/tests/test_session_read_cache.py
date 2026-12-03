@@ -67,14 +67,12 @@ def test_a_new_revision_recomputes_every_derived_part(client, monkeypatch):
     assert (views[0], diffs[0]) == (0, 0)
 
 
-def test_a_decision_without_a_draft_change_recomputes_the_summary(client, monkeypatch):
-    from run_helpers import install_download, reconcile, submit
+def test_a_decision_without_a_draft_change_recomputes_the_summary(client):
+    from run_helpers import submit
     from test_t3_proposal_results import proposals_run, result, some_items
 
     session, manifest = proposals_run(client)
-    install_download(monkeypatch)
-    submit(client, session["id"], result(manifest, some_items(session["draft"])))
-    assert reconcile(client, session["id"]) == "done"
+    assert submit(client, session["id"], result(manifest, some_items(session["draft"]))).passed
     assert _read(client, session["id"])["pending_proposal_count"] == 3
 
     # A rejection changes no draft and no revision, only an item's status.
