@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -25,6 +26,7 @@ from ontofoundry_api.domain.evidence import (
     MaterialLookup,
     check_material_evidence,
 )
+from ontofoundry_api.domain.graph import read_only_index
 from ontofoundry_api.domain.instances import (
     INSTANCE_KINDS,
     baseline_elements,
@@ -404,27 +406,46 @@ def apply_items(draft, items):
     """The draft with each item applied: updates stay where the element was,
     creates are appended, deletes are removed."""
     candidate = deepcopy(draft)
+    positions: dict[str, dict[str, int]] = {}
+    dirty_deletes: set[str] = set()
     for item in items:
         collection = PROPOSAL_COLLECTIONS[ElementKind(item.target_kind)]
-        elements = candidate.get(collection, [])
-        at = next((i for i, e in enumerate(elements) if e["id"] == item.target_id), None)
+        elements = candidate.get(collection)
+        if elements is None:
+            elements = []
+            candidate[collection] = elements
+        pos = positions.get(collection)
+        if pos is None:
+            pos = {e["id"]: idx for idx, e in enumerate(elements)}
+            positions[collection] = pos
+        at = pos.get(item.target_id)
         if at is None:
             if item.after is not None:
-                elements = [*elements, deepcopy(item.after)]
+                pos[item.target_id] = len(elements)
+                elements.append(deepcopy(item.after))
         elif item.after is None:
-            elements = elements[:at] + elements[at + 1 :]
+            elements[at] = None
+            del pos[item.target_id]
+            dirty_deletes.add(collection)
         else:
-            elements = [*elements[:at], deepcopy(item.after), *elements[at + 1 :]]
-        candidate[collection] = elements
+            elements[at] = deepcopy(item.after)
+    for collection in dirty_deletes:
+        candidate[collection] = [e for e in candidate[collection] if e is not None]
     return candidate
 
 
-def group_items(draft, items, *, references_resolved=False):
+def group_items(
+    draft,
+    items,
+    *,
+    references_resolved=False,
+    validate_per_group: bool | Literal["mutations"] = True,
+):
     """Group cyclic references and edits requiring simultaneous final-graph validation."""
     proposed = _validate_group(draft, items, references_resolved=references_resolved)
     references_resolved = True
-    before = CoreDraft.model_validate(definitions(draft))
-    candidate = CoreDraft.model_validate(definitions(proposed))
+    before = read_only_index(CoreDraft.model_validate(definitions(draft)))
+    candidate = read_only_index(CoreDraft.model_validate(definitions(proposed)))
     objects = proposed.get("material_objects", [])
     links = proposed.get("material_links", [])
     final = {e["id"]: e for c in PROPOSAL_COLLECTIONS.values() for e in proposed.get(c, [])}
@@ -446,18 +467,21 @@ def group_items(draft, items, *, references_resolved=False):
     # Structural references remain available when expression resolution fails.
     refs = {}
     for element in objects:
-        try:
+        with suppress(ValueError, KeyError):
             refs.update(instance_references(candidate, [element], []))
-        except (ValueError, KeyError):
-            pass
     refs.update(instance_references(candidate, [], links))
-    for item in items:
-        if item.after is None or item.target_kind in INSTANCE_KINDS:
-            continue
+    def_owner_ids = {
+        UUID(item.target_id)
+        for item in items
+        if item.after is not None and item.target_kind not in INSTANCE_KINDS
+    }
+    if def_owner_ids:
         try:
-            refs.update(reference_index(candidate, owner_ids={UUID(item.target_id)}))
+            refs.update(reference_index(candidate, owner_ids=def_owner_ids))
         except (ValueError, KeyError):
-            pass
+            for owner_id in def_owner_ids:
+                with suppress(ValueError, KeyError):
+                    refs.update(reference_index(candidate, owner_ids={owner_id}))
     deps = {i.id: set(i.depends_on) for i in items}
     for item in items:
         if item.after is not None:
@@ -465,19 +489,18 @@ def group_items(draft, items, *, references_resolved=False):
             item.fingerprint = item_fingerprint(
                 item.operation, item.target_kind, item.target_id, item.after
             )
-        if item.after is not None:
 
-            def dependency(value):
+            def dependency(value, _item_id=item.id):
                 proposed_item = by_target.get(str(value))
-                if proposed_item and proposed_item.id != item.id:
-                    deps[item.id].add(proposed_item.id)
+                if proposed_item and proposed_item.id != _item_id:
+                    deps[_item_id].add(proposed_item.id)
                 return value
 
             walk_references(item.target_kind, item.after, dependency)
         for ref in refs.get(UUID(item.target_id), ()):
-            dependency = by_target.get(str(ref.target_id))
-            if dependency and dependency.id != item.id:
-                deps[item.id].add(dependency.id)
+            dependency_item = by_target.get(str(ref.target_id))
+            if dependency_item and dependency_item.id != item.id:
+                deps[item.id].add(dependency_item.id)
     original = {e["id"]: e for c in PROPOSAL_COLLECTIONS.values() for e in draft.get(c, [])}
     # Renames and deletions must include the changed reverse references. A
     # partial accept must never leave an old textual name dangling.
@@ -531,6 +554,7 @@ def group_items(draft, items, *, references_resolved=False):
 
     def root(x):
         while parent[x] != x:
+            parent[x] = parent[parent[x]]
             x = parent[x]
         return x
 
@@ -553,58 +577,67 @@ def group_items(draft, items, *, references_resolved=False):
             return (kind, element["owner_kind"], owner)
         return (kind, owner)
 
-    for item in items:
-        if item.after is None or item.target_kind not in NAMED_PROPOSAL_KINDS:
+    old_by_ns_name: dict[tuple[Any, str], list[ParsedItem]] = {}
+    for other in items:
+        previous = original.get(other.target_id)
+        if previous is None or "name" not in previous:
             continue
-        for other in items:
-            previous = original.get(other.target_id)
-            if (
-                item.id == other.id
-                or previous is None
-                or namespace(item, item.after) != namespace(other, previous)
-            ):
-                continue
-            fields = ("name",)
-            names = item.after
-            old_names = previous
-            if any(
-                k in names
-                and k in old_names
-                and str(names[k]).casefold() == str(old_names[k]).casefold()
-                for k in fields
-            ):
+        key = (namespace(other, previous), str(previous["name"]).casefold())
+        old_by_ns_name.setdefault(key, []).append(other)
+    for item in items:
+        if (
+            item.after is None
+            or item.target_kind not in NAMED_PROPOSAL_KINDS
+            or "name" not in item.after
+        ):
+            continue
+        key = (namespace(item, item.after), str(item.after["name"]).casefold())
+        for other in old_by_ns_name.get(key, ()):
+            if item.id != other.id:
                 deps[item.id].add(other.id)
                 deps[other.id].add(item.id)
-    # Tarjan SCCs compress true dependency cycles into atomic decisions.
+
+    # Iterative Tarjan SCCs compress true dependency cycles into atomic decisions
+    # without hitting Python's recursion limit on large batches.
     next_index = 0
     indices, low, stack, active = {}, {}, [], set()
-
-    def visit(node):
-        nonlocal next_index
-        indices[node] = low[node] = next_index
+    for start in deps:
+        if start in indices:
+            continue
+        call_stack = [(start, iter(deps[start]))]
+        indices[start] = low[start] = next_index
         next_index += 1
-        stack.append(node)
-        active.add(node)
-        for dep in deps[node]:
+        stack.append(start)
+        active.add(start)
+        while call_stack:
+            node, neighbors = call_stack[-1]
+            try:
+                dep = next(neighbors)
+            except StopIteration:
+                call_stack.pop()
+                if call_stack:
+                    parent_node = call_stack[-1][0]
+                    low[parent_node] = min(low[parent_node], low[node])
+                if low[node] == indices[node]:
+                    members = []
+                    while True:
+                        member = stack.pop()
+                        active.remove(member)
+                        members.append(member)
+                        if member == node:
+                            break
+                    for member in members[1:]:
+                        union(members[0], member)
+                continue
             if dep not in indices:
-                visit(dep)
-                low[node] = min(low[node], low[dep])
+                indices[dep] = low[dep] = next_index
+                next_index += 1
+                stack.append(dep)
+                active.add(dep)
+                call_stack.append((dep, iter(deps[dep])))
             elif dep in active:
                 low[node] = min(low[node], indices[dep])
-        if low[node] == indices[node]:
-            members = []
-            while True:
-                member = stack.pop()
-                active.remove(member)
-                members.append(member)
-                if member == node:
-                    break
-            for member in members[1:]:
-                union(members[0], member)
 
-    for node in deps:
-        if node not in indices:
-            visit(node)
     groups = {}
     for item in items:
         groups.setdefault(root(item.id), []).append(item)
@@ -615,6 +648,193 @@ def group_items(draft, items, *, references_resolved=False):
         for item in members:
             item.atomic_group_id = group_id
             item.depends_on = sorted(d for d in deps[item.id] if root(d) != root(item.id))
+
+    if validate_per_group is False:
+        if getattr(candidate, "_published_index", None) is not None:
+            object.__delattr__(candidate, "_published_index")
+        return candidate
+
+    if validate_per_group == "mutations":
+        has_mutations = any(item.operation != "create" for item in items)
+        if not has_mutations:
+            if getattr(candidate, "_published_index", None) is not None:
+                object.__delattr__(candidate, "_published_index")
+            return candidate
+
+        def _is_pure_create(group_root: str) -> bool:
+            return all(item.operation == "create" for item in groups[group_root])
+
+        def _deps_satisfied(group_root: str, finished: set[str]) -> bool:
+            return all(
+                root(dep_id) in finished
+                for item in groups[group_root]
+                for dep_id in item.depends_on
+            )
+
+        def _pending_closure(target_roots: list[str], finished: set[str]) -> list[str]:
+            order: list[str] = []
+            seen: set[str] = set()
+
+            def _visit_dep(gr: str) -> None:
+                if gr in finished or gr in seen:
+                    return
+                seen.add(gr)
+                for item in groups[gr]:
+                    for dep_id in item.depends_on:
+                        _visit_dep(root(dep_id))
+                order.append(gr)
+
+            for gr in target_roots:
+                _visit_dep(gr)
+            return order
+
+        applied = deepcopy(draft)
+        done: set[str] = set()
+        merged_any = False
+        ordered_roots = list(groups)
+
+        def _apply_ready_creates() -> None:
+            nonlocal applied
+            progressed = True
+            while progressed:
+                progressed = False
+                for gr in ordered_roots:
+                    if gr in done or not _is_pure_create(gr) or not _deps_satisfied(gr, done):
+                        continue
+                    applied = apply_items(applied, groups[gr])
+                    done.add(gr)
+                    progressed = True
+
+        _apply_ready_creates()
+        while len(done) < len(ordered_roots):
+            ready_mutations = [
+                gr
+                for gr in ordered_roots
+                if gr not in done and not _is_pure_create(gr) and _deps_satisfied(gr, done)
+            ]
+            if not ready_mutations:
+                # Fallback if any cyclic dependency remains after SCC compression.
+                remaining = [gr for gr in ordered_roots if gr not in done]
+                remaining_items = [item for gr in remaining for item in groups[gr]]
+                applied = _validate_group(applied, remaining_items, references_resolved=True)
+                for gr in remaining[1:]:
+                    union(groups[remaining[0]][0].id, groups[gr][0].id)
+                merged_any = merged_any or len(remaining) > 1
+                done.update(remaining)
+                break
+
+            g = ready_mutations[0]
+            try:
+                applied = _validate_group(applied, groups[g], references_resolved=True)
+                done.add(g)
+                _apply_ready_creates()
+                continue
+            except ValueError:
+                pass
+
+            # Mutation group `g` failed on its own (e.g., migrating numerator and
+            # denominator of a ratio metric together): find coupled peer group(s)
+            # that make the intermediate draft valid and merge them into one atomic group.
+            coupled_roots: list[str] | None = None
+            checked_state = None
+            for peer in ready_mutations[1:]:
+                trial_items = [*groups[g], *groups[peer]]
+                try:
+                    checked_state = _validate_group(
+                        applied, trial_items, references_resolved=True
+                    )
+                    coupled_roots = [g, peer]
+                    break
+                except ValueError:
+                    continue
+
+            if coupled_roots is None:
+                # Grow a bundle over remaining mutation groups (and any remaining creates
+                # if needed); guaranteed to succeed since the full batch already passed.
+                pending_mutations = [
+                    gr
+                    for gr in ordered_roots
+                    if gr not in done and gr != g and not _is_pure_create(gr)
+                ]
+                pending_creates = [
+                    gr for gr in ordered_roots if gr not in done and _is_pure_create(gr)
+                ]
+                bundle = [g]
+                for candidate_root in [*pending_mutations, *pending_creates]:
+                    if candidate_root in bundle:
+                        continue
+                    bundle = _pending_closure([*bundle, candidate_root], done)
+                    bundle_items = [item for gr in bundle for item in groups[gr]]
+                    try:
+                        checked_state = _validate_group(
+                            applied, bundle_items, references_resolved=True
+                        )
+                        coupled_roots = bundle
+                        break
+                    except ValueError:
+                        continue
+
+                # Prune unrelated groups from multi-group bundles so only genuinely
+                # coupled groups share an atomic_group_id.
+                if coupled_roots is not None and len(coupled_roots) > 2:
+                    pruned = list(coupled_roots)
+                    for candidate_root in list(pruned):
+                        if candidate_root == g:
+                            continue
+                        without = [gr for gr in pruned if gr != candidate_root]
+                        # Ensure remaining groups don't depend on candidate_root.
+                        without_set = set(without)
+                        if any(
+                            root(dep_id) == candidate_root
+                            for gr in without
+                            for item in groups[gr]
+                            for dep_id in item.depends_on
+                        ):
+                            continue
+                        if not all(
+                            root(dep_id) in done or root(dep_id) in without_set
+                            for gr in without
+                            for item in groups[gr]
+                            for dep_id in item.depends_on
+                        ):
+                            continue
+                        try:
+                            pruned_state = _validate_group(
+                                applied,
+                                [item for gr in without for item in groups[gr]],
+                                references_resolved=True,
+                            )
+                            pruned = without
+                            checked_state = pruned_state
+                        except ValueError:
+                            continue
+                    coupled_roots = pruned
+
+            assert coupled_roots is not None and checked_state is not None
+            applied = checked_state
+            for gr in coupled_roots[1:]:
+                union(groups[coupled_roots[0]][0].id, groups[gr][0].id)
+            merged_any = True
+            done.update(coupled_roots)
+            _apply_ready_creates()
+
+        if merged_any:
+            final_groups: dict[str, list[ParsedItem]] = {}
+            for item in items:
+                final_groups.setdefault(root(item.id), []).append(item)
+            for members in final_groups.values():
+                group_id = (
+                    str(uuid5(UUID(members[0].id), "atomic-group"))
+                    if len(members) > 1
+                    else None
+                )
+                for item in members:
+                    item.atomic_group_id = group_id
+                    item.depends_on = sorted(
+                        d for d in deps[item.id] if root(d) != root(item.id)
+                    )
+        return CoreDraft.model_validate(definitions(applied))
+
     by_id = {item.id: item for item in items}
     applied = deepcopy(draft)
     done = set()

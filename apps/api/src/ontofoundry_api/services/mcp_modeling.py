@@ -1,4 +1,4 @@
-"""Session-scoped modeling MCP read tools (MM-05, MM-07, MM-09, MM-14)."""
+"""Session-scoped modeling MCP read & write tools (MM-01, MM-02, MM-05, MM-07, MM-08, MM-09, MM-14)."""
 
 from __future__ import annotations
 
@@ -14,13 +14,12 @@ from typing import Any, Literal
 from uuid import UUID
 
 from fastapi.encoders import jsonable_encoder
-from pydantic import Field
-from sqlalchemy import and_, or_, select
+from pydantic import Field, model_validator
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ontofoundry_api.api.auth import Principal
 from ontofoundry_api.db_models import (
-    ChangeEventRecord,
     ConnectionRecord,
     MaterialRecord,
     MetadataSnapshotRecord,
@@ -28,9 +27,10 @@ from ontofoundry_api.db_models import (
     UserRecord,
     WorkspaceRecord,
 )
-from ontofoundry_api.domain.core import CoreDraft, Strict
+from ontofoundry_api.domain.core import IDENTIFIER_RE, CoreDraft, Strict, ValueKind
 from ontofoundry_api.domain.graph import read_only_index
 from ontofoundry_api.domain.validation import physical_value_kind
+from ontofoundry_api.services import draft_writes
 from ontofoundry_api.services.access import (
     authorization_fingerprint,
     can_read_instances,
@@ -38,7 +38,7 @@ from ontofoundry_api.services.access import (
     require_edit,
 )
 from ontofoundry_api.services.cursors import decode_cursor, encode_cursor
-from ontofoundry_api.services.element_diff import field_changes
+from ontofoundry_api.services.draft_writes import DraftChangeOp
 from ontofoundry_api.services.errors import ForbiddenError, NotFoundError, ServiceError
 from ontofoundry_api.services.instance_store import baseline as instance_baseline
 from ontofoundry_api.services.instance_store import require_open_session
@@ -50,10 +50,7 @@ from ontofoundry_api.services.material_source import (
     material_source_path,
     split_material_lines,
 )
-from ontofoundry_api.services.mcp_ontology import (
-    read_element_in_content,
-    reverse_references_in_content,
-)
+from ontofoundry_api.services.mcp_ontology import read_element_in_content
 from ontofoundry_api.services.metadata_catalog import schema_allowed
 from ontofoundry_api.services.ontology_search import search_elements_in_content
 from ontofoundry_api.services.sessions import session_draft
@@ -145,6 +142,152 @@ class GetElementInput(_SessionToolInput):
     cursor: str | None = None
 
 
+class ApplyChangesInput(_SessionToolInput):
+    ops: list[DraftChangeOp] = Field(
+        min_length=1,
+        max_length=1000,
+        description="有序的类型化草稿变更列表（create / patch / delete），整次调用原子提交；client_ref 仅在本次调用内有效",
+    )
+
+
+class ColumnPropertyOverride(Strict):
+    name: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=240,
+        description="属性英文标识，省略时取物理列名",
+    )
+    display_name: str | None = Field(
+        default=None,
+        max_length=240,
+        description="属性中文展示名，省略时取列注释首段或列名",
+    )
+    description: str | None = Field(default=None, max_length=8000, description="属性说明")
+    value_kind: ValueKind | None = Field(default=None, description="覆盖推导的基础类型")
+    value_type_id: UUID | None = Field(
+        default=None, description="复用当前草稿中已有值类型的 UUID"
+    )
+    required: bool | None = None
+    unique: bool | None = None
+    synonyms: list[str] | None = Field(default=None, max_length=50)
+
+
+class TableObjectSpec(Strict):
+    table: str | TableSelector = Field(
+        description="已同步表选择器：表名、schema.表名、连接名.schema.表名，或 {table_name, schema_name?, connection_id?}"
+    )
+    name: str = Field(
+        min_length=1,
+        max_length=240,
+        description="对象类型英文标识（ASCII 字母/下划线开头，仅含字母数字下划线）",
+    )
+    display_name: str | None = Field(
+        default=None,
+        max_length=240,
+        description="对象类型展示名，省略时取表注释首段",
+    )
+    description: str = Field(default="", max_length=8000, description="对象类型说明")
+    synonyms: list[str] = Field(default_factory=list, max_length=50)
+    tags: list[str] = Field(default_factory=list, max_length=50)
+    key_columns: list[str] | None = Field(
+        default=None,
+        max_length=16,
+        description="业务键列名列表；省略时默认取表 DDL 主键（剔除 snapshot_date_column）；无 DDL 主键时可显式给出业务键，或省略/传空数组留待补全（以完整性问题返回）",
+    )
+    title_property: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=240,
+        description="标题属性（填物理列名或 properties 中重命名后的属性英文标识）",
+    )
+    snapshot_date_column: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=240,
+        description="每日全量快照表的快照日期列；声明到数据集，不展开为业务属性",
+    )
+    exclude_columns: list[str] = Field(
+        default_factory=list,
+        description="不展开为属性的物理列名列表",
+    )
+    boolean_columns: list[str] = Field(
+        default_factory=list,
+        description="按 boolean 展开的布尔标记列名列表",
+    )
+    properties: dict[str, ColumnPropertyOverride] = Field(
+        default_factory=dict,
+        description="按物理列名覆盖单个属性的 name / display_name / description / value_kind / value_type_id / required / unique / synonyms",
+    )
+    evidence: list[dict[str, Any]] = Field(
+        default_factory=list,
+        max_length=50,
+        description="可选证据列表（material 材料证据或 manual 人工担保证据；人工证据作者与时间由平台写入）",
+    )
+
+
+class TableColumnRef(Strict):
+    object: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=240,
+        description="本次 objects 中声明的对象英文标识",
+    )
+    table: str | TableSelector | None = Field(
+        default=None,
+        description="本次 objects 对应的已同步表选择器",
+    )
+    column: str = Field(min_length=1, max_length=240, description="物理列名")
+
+    @model_validator(mode="after")
+    def _one_target(self) -> TableColumnRef:
+        if (self.object is None) == (self.table is None):
+            raise ValueError("列引用必须且只能指定 object 或 table 之一")
+        return self
+
+
+class TableValueTypeSpec(Strict):
+    name: str = Field(
+        min_length=1,
+        max_length=240,
+        description="值类型英文标识（与对象类型共用大小写不敏感命名空间）",
+    )
+    display_name: str | None = Field(
+        default=None,
+        max_length=240,
+        description="值类型展示名，省略时取首列注释首段",
+    )
+    description: str = Field(default="", max_length=8000, description="值类型说明")
+    columns: list[str | TableColumnRef] = Field(
+        min_length=1,
+        max_length=100,
+        description="绑定该值域的列，支持 '对象名.列名'、'表名.列名'、'schema.表名.列名' 或 {object/table, column}",
+    )
+    values: list[bool | int | float | str] | None = Field(
+        default=None,
+        min_length=1,
+        max_length=200,
+        description="允许取值列表；省略时从首列注释中的枚举自动提取（如 '状态：营业/装修/闭店'）",
+    )
+    evidence: list[dict[str, Any]] = Field(
+        default_factory=list,
+        max_length=50,
+        description="可选证据列表（material 或 manual）",
+    )
+
+
+class AddObjectsFromTablesInput(_SessionToolInput):
+    objects: list[TableObjectSpec] = Field(
+        min_length=1,
+        max_length=300,
+        description="本次要从已同步表展开的对象清单（每项展开对象类型、属性、表数据集与单表映射）",
+    )
+    value_types: list[TableValueTypeSpec] = Field(
+        default_factory=list,
+        max_length=200,
+        description="可选值域清单；每项展开值类型与取值约束规则并自动绑定对应属性",
+    )
+
+
 INPUTS = {
     "list_changes": ListChangesInput,
     "list_tables": ListTablesInput,
@@ -152,6 +295,8 @@ INPUTS = {
     "read_material": ReadMaterialInput,
     "search_elements": SearchElementsInput,
     "get_element": GetElementInput,
+    "apply_changes": ApplyChangesInput,
+    "add_objects_from_tables": AddObjectsFromTablesInput,
 }
 
 
@@ -367,127 +512,86 @@ def _list_changes(
     args: ListChangesInput,
     settings,
 ) -> dict[str, Any]:
-    last_publish = db.scalar(
-        select(ChangeEventRecord)
-        .where(
-            ChangeEventRecord.workspace_id == ctx.workspace_id,
-            ChangeEventRecord.session_id == ctx.session.id,
-            ChangeEventRecord.subject == "version",
-            ChangeEventRecord.action == "published",
-        )
-        .order_by(
-            ChangeEventRecord.at.desc(),
-            ChangeEventRecord.seq.desc(),
-            ChangeEventRecord.id.desc(),
-        )
-        .limit(1)
-    )
-    query = select(ChangeEventRecord).where(
-        ChangeEventRecord.workspace_id == ctx.workspace_id,
-        ChangeEventRecord.session_id == ctx.session.id,
-        ChangeEventRecord.subject == "draft",
-    )
-    if last_publish is not None:
-        query = query.where(
-            or_(
-                ChangeEventRecord.at > last_publish.at,
-                and_(
-                    ChangeEventRecord.at == last_publish.at,
-                    ChangeEventRecord.seq > last_publish.seq,
-                ),
-                and_(
-                    ChangeEventRecord.at == last_publish.at,
-                    ChangeEventRecord.seq == last_publish.seq,
-                    ChangeEventRecord.id > last_publish.id,
-                ),
-            )
-        )
-    if args.element_id is not None:
-        query = query.where(ChangeEventRecord.target_id == str(args.element_id))
-    if args.actor_kind is not None:
-        query = query.where(ChangeEventRecord.actor_kind == args.actor_kind)
-    if args.actor_id is not None:
-        query = query.where(ChangeEventRecord.actor_id == args.actor_id)
-
-    rows = list(
-        db.scalars(
-            query.order_by(
-                ChangeEventRecord.at.desc(),
-                ChangeEventRecord.seq.desc(),
-                ChangeEventRecord.id.desc(),
-            )
-        ).all()
-    )
     cursor_context = [
         ctx.session.id,
         ctx.workspace_id,
         "list_changes",
         _args_digest(args),
         ctx.auth_fingerprint,
-        last_publish.id if last_publish is not None else None,
-        rows[0].id if rows else None,
     ]
-    offset, _ = _decode_cursor(settings, args.cursor, cursor_context)
+    after_id: str | None = None
+    if args.cursor is not None:
+        _, section = _decode_cursor(settings, args.cursor, cursor_context)
+        if not isinstance(section, dict) or not isinstance(section.get("after_id"), str):
+            raise _field_error(
+                "游标分段无效",
+                code="INVALID_CURSOR",
+                path="/cursor",
+                status_code=422,
+            )
+        after_id = section["after_id"]
 
-    actor_ids = sorted({row.actor_id for row in rows})
-    actor_names: dict[str, str] = {}
-    if actor_ids:
-        for user in db.scalars(select(UserRecord).where(UserRecord.id.in_(actor_ids))):
-            actor_names[user.id] = user.display_name or user.username
-
-    draft, instance_items, _ = _session_content(db, ctx)
-    reverse_refs = reverse_references_in_content(
-        draft,
-        instance_items,
-        include_mappings=ctx.mappings_readable,
-        include_instances=ctx.instances_readable,
-    )
-
-    items = []
-    for row in rows:
-        diffs = (
-            field_changes(row.before, row.after)
-            if isinstance(row.before, dict) and isinstance(row.after, dict)
-            else []
+    try:
+        page_data = draft_writes.list_unpublished_changes(
+            db,
+            ctx.workspace_id,
+            ctx.session.id,
+            target_id=str(args.element_id) if args.element_id is not None else None,
+            actor_id=args.actor_id,
+            actor_kind=args.actor_kind,
+            limit=args.limit,
+            cursor=after_id,
         )
-        dependents = (
-            [ref["id"] for ref in reverse_refs.get(row.target_id, [])]
-            if row.target_id
-            else []
-        )
-        items.append(
-            {
-                "id": row.id,
-                "seq": row.seq,
-                "at": row.at,
-                "actor_id": row.actor_id,
-                "actor_display_name": actor_names.get(row.actor_id),
-                "actor_kind": row.actor_kind,
-                "action": row.action,
-                "target_kind": row.target_kind,
-                "target_id": row.target_id,
-                "before": row.before,
-                "after": row.after,
-                "field_changes": diffs,
-                "cause_id": row.cause_id,
-                "dependent_ids": dependents,
-            }
-        )
+    except ServiceError as exc:
+        if exc.code == "INVALID_CURSOR":
+            raise _field_error(
+                str(exc),
+                code="INVALID_CURSOR",
+                path="/cursor",
+                status_code=exc.status_code,
+            ) from exc
+        raise
 
-    return _paginate_items(
-        items,
-        offset=offset,
-        limit=args.limit,
-        settings=settings,
-        cursor_context=cursor_context,
-        build_envelope=lambda page, next_cursor: {
+    raw_items: list[dict[str, Any]] = page_data["items"]
+    total: int = page_data["total"]
+    service_has_more = page_data["next_cursor"] is not None
+
+    page: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_items):
+        page.append(item)
+        has_more = (idx + 1 < len(raw_items)) or service_has_more
+        probe_cursor = (
+            encode_cursor(settings, cursor_context, 0, {"after_id": item["target_id"]})
+            if has_more
+            else None
+        )
+        candidate = {
             "session_id": ctx.session.id,
             "workspace_id": ctx.workspace_id,
-            "total": len(items),
+            "total": total,
             "items": page,
-            "next_cursor": next_cursor,
-        },
+            "next_cursor": probe_cursor,
+        }
+        if _json_bytes(candidate) > MODELING_PAGE_BYTES:
+            if len(page) == 1:
+                # Single oversized item is returned in full without truncation (design §6).
+                return candidate
+            page.pop()
+            break
+
+    has_more = (len(page) < len(raw_items)) or service_has_more
+    next_cursor = (
+        encode_cursor(settings, cursor_context, 0, {"after_id": page[-1]["target_id"]})
+        if has_more and page
+        else None
     )
+    return {
+        "session_id": ctx.session.id,
+        "workspace_id": ctx.workspace_id,
+        "total": total,
+        "items": page,
+        "next_cursor": next_cursor,
+    }
 
 
 # --- synced tables (list_tables, describe_tables) ---------------------------
@@ -1539,6 +1643,1077 @@ def _get_element(
     )
 
 
+# --- write tools: apply_changes & add_objects_from_tables -------------------
+
+
+_COMMENT_SEPARATORS_RE = re.compile(r"[：:，,（(；;]")
+_COMMENT_VALUES_RE = re.compile(r"[：:]\s*([^，,；;。（(]+)")
+_COMMENT_VALUE_SPLIT_RE = re.compile(r"[/／、]")
+_NUMERIC_LITERAL_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
+_BOOL_TRUE_TOKENS = frozenset({"true", "1", "yes", "y", "t", "是", "真"})
+_BOOL_FALSE_TOKENS = frozenset({"false", "0", "no", "n", "f", "否", "假"})
+_SNAPSHOT_ALLOWED_KINDS = frozenset(
+    {
+        None,
+        ValueKind.DATE,
+        ValueKind.DATETIME,
+        ValueKind.STRING,
+        ValueKind.INTEGER,
+    }
+)
+
+
+def _normalize_boolean_value(value: Any) -> bool | None:
+    """Normalize explicit boolean values (bool, 1/0, true/false, yes/no, 是/否)."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        if value == 1:
+            return True
+        if value == 0:
+            return False
+        return None
+    if isinstance(value, str):
+        token = value.strip().casefold()
+        if token in _BOOL_TRUE_TOKENS:
+            return True
+        if token in _BOOL_FALSE_TOKENS:
+            return False
+    return None
+
+
+def _split_comment(comment: str | None, *, covered: bool = False) -> tuple[str, str]:
+    """Split '会员，散客为空' -> ('会员', '散客为空').
+
+    When ``covered`` is True (bound value type or boolean flag), the trailing
+    enum/flag text is omitted so it is not duplicated in the property description.
+    """
+    normalized = " ".join((comment or "").split())
+    match = _COMMENT_SEPARATORS_RE.search(normalized)
+    if not match:
+        return normalized, ""
+    head = normalized[: match.start()].strip()
+    rest = normalized[match.end() :].strip(" ）)")
+    return head or normalized, "" if covered else rest
+
+
+def _comment_values(comment: str | None) -> list[str] | None:
+    """Extract listed enum values from a column comment (2..20 values, each <= 20 chars)."""
+    match = _COMMENT_VALUES_RE.search(comment or "")
+    if not match:
+        return None
+    values = [v.strip() for v in _COMMENT_VALUE_SPLIT_RE.split(match.group(1)) if v.strip()]
+    if 2 <= len(values) <= 20 and all(len(v) <= 20 for v in values):
+        return values
+    return None
+
+
+def _to_identifier(raw: str, *, fallback_prefix: str = "ds") -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_]", "_", raw).strip("_")
+    if not cleaned:
+        cleaned = fallback_prefix
+    if cleaned[0].isdigit():
+        cleaned = f"{fallback_prefix}_{cleaned}"
+    return cleaned[:240]
+
+
+def _unique_dataset_name(base: str, taken: set[str]) -> str:
+    candidate = _to_identifier(base)
+    if candidate.casefold() not in taken:
+        taken.add(candidate.casefold())
+        return candidate
+    suffix = 2
+    while True:
+        tail = f"_{suffix}"
+        numbered = f"{candidate[: 240 - len(tail)]}{tail}"
+        if numbered.casefold() not in taken:
+            taken.add(numbered.casefold())
+            return numbered
+        suffix += 1
+
+
+def _contains_value(node: Any, needle: Any) -> bool:
+    if node == needle:
+        return True
+    if isinstance(node, dict):
+        return any(_contains_value(v, needle) for v in node.values())
+    if isinstance(node, list):
+        return any(_contains_value(v, needle) for v in node)
+    return False
+
+
+def _infer_op_error_path(
+    exc: ServiceError,
+    *,
+    default_path: str,
+    ops: Sequence[DraftChangeOp] | None = None,
+) -> str:
+    if not ops:
+        return default_path
+    msg = str(exc)
+    if exc.code in {"TARGET_NOT_FOUND", "TARGET_ALREADY_EXISTS", "TARGET_KIND_MISMATCH"}:
+        for idx, op in enumerate(ops):
+            if op.target_id and op.target_id in msg:
+                return f"/ops/{idx}/target_id"
+    if exc.code == "CLIENT_REF_UNKNOWN":
+        match = re.search(r"未知新增引用\s+(\S+)", msg)
+        if match:
+            ref = match.group(1)
+            for idx, op in enumerate(ops):
+                if op.fields and _contains_value(op.fields, {"client_ref": ref}):
+                    return f"/ops/{idx}/fields"
+    if exc.code == "REFERENCE_UNKNOWN":
+        match = re.search(r"未知引用\s+(\S+)", msg)
+        if match:
+            ref_id = match.group(1)
+            for idx, op in enumerate(ops):
+                if op.fields and _contains_value(op.fields, ref_id):
+                    return f"/ops/{idx}/fields"
+    if exc.code in {"EVIDENCE_INVALID", "EVIDENCE_ID_DUPLICATE", "MANUAL_EVIDENCE_IMMUTABLE"}:
+        for idx, op in enumerate(ops):
+            if op.fields and "evidence" in op.fields:
+                return f"/ops/{idx}/fields/evidence"
+    return default_path
+
+
+def _normalize_write_error(
+    exc: ServiceError,
+    *,
+    default_path: str,
+    ops: Sequence[DraftChangeOp] | None = None,
+) -> ServiceError:
+    """Ensure non-fatal business write errors carry JSON-Pointer field paths."""
+    if exc.status_code in (401, 403) or exc.status_code >= 500:
+        return exc
+    err_code = exc.code.lower()
+    raw_errors = exc.details.get("errors")
+    normalized_errors: list[dict[str, str]] = []
+    if isinstance(raw_errors, list) and raw_errors:
+        for entry in raw_errors:
+            if not isinstance(entry, dict):
+                continue
+            raw_path = str(entry.get("path") or "").strip()
+            if not raw_path:
+                path = default_path
+            elif raw_path.startswith("/"):
+                path = raw_path
+            else:
+                path = f"{default_path}/{raw_path.replace('.', '/')}"
+            normalized_errors.append(
+                {
+                    "path": path,
+                    "code": str(entry.get("code") or err_code),
+                    "message": str(entry.get("message") or str(exc)),
+                }
+            )
+    if not normalized_errors:
+        path = _infer_op_error_path(exc, default_path=default_path, ops=ops)
+        normalized_errors = [{"path": path, "code": err_code, "message": str(exc)}]
+    return ServiceError(
+        str(exc),
+        code=exc.code,
+        status_code=exc.status_code,
+        details={**exc.details, "errors": normalized_errors},
+    )
+
+
+def _validate_apply_ops_shape(ops: Sequence[DraftChangeOp]) -> None:
+    """Pre-check per-op structural invariants with exact /ops/{idx}/... field paths."""
+    seen_refs: set[str] = set()
+    seen_targets: set[str] = set()
+    for idx, op in enumerate(ops):
+        if op.client_ref:
+            if op.client_ref in seen_refs:
+                raise _field_error(
+                    f"client_ref {op.client_ref} 重复",
+                    code="CLIENT_REF_DUPLICATE",
+                    path=f"/ops/{idx}/client_ref",
+                    status_code=422,
+                )
+            seen_refs.add(op.client_ref)
+        if op.operation == "create":
+            if op.fields is None:
+                raise _field_error(
+                    "新增操作必须提供 fields",
+                    code="OPERATION_SHAPE",
+                    path=f"/ops/{idx}/fields",
+                    status_code=422,
+                )
+            if op.target_id is not None:
+                try:
+                    normalized_id = str(UUID(op.target_id))
+                except ValueError as exc:
+                    raise _field_error(
+                        "新增目标 UUID 格式无效",
+                        code="VALIDATION_FAILED",
+                        path=f"/ops/{idx}/target_id",
+                        status_code=422,
+                    ) from exc
+                if normalized_id in seen_targets:
+                    raise _field_error(
+                        "同一次写入不能重复作用于同一目标",
+                        code="TARGET_DUPLICATE",
+                        path=f"/ops/{idx}/target_id",
+                        status_code=422,
+                    )
+                seen_targets.add(normalized_id)
+        else:
+            if not op.target_id:
+                raise _field_error(
+                    "更新或删除操作必须提供 target_id",
+                    code="OPERATION_SHAPE",
+                    path=f"/ops/{idx}/target_id",
+                    status_code=422,
+                )
+            if op.target_id in seen_targets:
+                raise _field_error(
+                    "同一次写入不能重复作用于同一目标",
+                    code="TARGET_DUPLICATE",
+                    path=f"/ops/{idx}/target_id",
+                    status_code=422,
+                )
+            seen_targets.add(op.target_id)
+            if op.operation == "patch":
+                if op.fields is None:
+                    raise _field_error(
+                        "更新操作必须提供 fields",
+                        code="OPERATION_SHAPE",
+                        path=f"/ops/{idx}/fields",
+                        status_code=422,
+                    )
+                if "id" in op.fields and str(op.fields["id"]) != op.target_id:
+                    raise _field_error(
+                        "不能修改元素 id",
+                        code="VALIDATION_FAILED",
+                        path=f"/ops/{idx}/fields/id",
+                        status_code=422,
+                    )
+            elif op.fields is not None:
+                raise _field_error(
+                    "删除操作不能提供 fields",
+                    code="OPERATION_SHAPE",
+                    path=f"/ops/{idx}/fields",
+                    status_code=422,
+                )
+
+
+def _apply_changes(
+    db: Session,
+    ctx: ModelingSessionContext,
+    args: ApplyChangesInput,
+    settings,
+) -> dict[str, Any]:
+    _validate_apply_ops_shape(args.ops)
+    try:
+        res = draft_writes.apply_changes(
+            db,
+            ctx.session,
+            list(args.ops),
+            ctx.session.created_by,
+            settings=settings,
+            actor_kind="agent",
+        )
+    except ServiceError as exc:
+        raise _normalize_write_error(exc, default_path="/ops", ops=args.ops) from exc
+    return {
+        "ok": True,
+        "session_id": ctx.session.id,
+        "workspace_id": ctx.workspace_id,
+        "session_revision": res["session_revision"],
+        "written": res["written"],
+        "issues": res["issues"],
+        "notices": res["notices"],
+    }
+
+
+def _resolve_vt_column_targets(
+    col_ref: str | TableColumnRef,
+    *,
+    vt_idx: int,
+    col_idx: int,
+    obj_by_name_lower: dict[str, tuple[int, TableObjectSpec, dict[str, Any]]],
+    unique_tables: list[dict[str, Any]],
+    objs_by_table_key: dict[tuple[str, str, str], list[int]],
+) -> tuple[list[tuple[int, str]], dict[str, Any]]:
+    """Resolve one value-type column reference to [(obj_idx, col_name), ...] and column meta."""
+    err_path = f"/value_types/{vt_idx}/columns/{col_idx}"
+
+    def _find_col(table: dict[str, Any], col_name: str) -> dict[str, Any]:
+        col_meta = next((c for c in table["columns"] if c["name"] == col_name), None)
+        if col_meta is None:
+            raise _field_error(
+                f"表 {table['table_name']} 中不存在列 {col_name}",
+                code="COLUMN_NOT_FOUND",
+                path=err_path,
+                status_code=422,
+            )
+        return col_meta
+
+    if isinstance(col_ref, TableColumnRef):
+        if col_ref.object is not None:
+            hit = obj_by_name_lower.get(col_ref.object.casefold())
+            if hit is None:
+                raise _field_error(
+                    f"值类型引用的对象 {col_ref.object} 不在本次 objects 列表中",
+                    code="OBJECT_NOT_FOUND",
+                    path=err_path,
+                    status_code=422,
+                )
+            obj_idx, _spec, table = hit
+            return [(obj_idx, col_ref.column)], _find_col(table, col_ref.column)
+        matches = _match_table_selector(col_ref.table, unique_tables)
+        if not matches:
+            raise _field_error(
+                f"值类型引用的表 {col_ref.table} 不在本次展开的表中",
+                code="TABLE_NOT_FOUND",
+                path=err_path,
+                status_code=422,
+            )
+        if len(matches) > 1:
+            raise _field_error(
+                f"值类型引用的表 {col_ref.table} 命中多张表，请指定 object 或完整 schema_name/connection_id",
+                code="VALUE_TYPE_COLUMN_AMBIGUOUS",
+                path=err_path,
+                status_code=422,
+            )
+        table = matches[0]
+        col_meta = _find_col(table, col_ref.column)
+        tkey = (table["connection_id"], table["schema_name"], table["table_name"])
+        return [(oi, col_ref.column) for oi in objs_by_table_key[tkey]], col_meta
+
+    raw = col_ref.strip()
+    prefix, sep, col_name = raw.rpartition(".")
+    if not sep or not prefix or not col_name:
+        raise _field_error(
+            f"列引用 {col_ref!r} 格式无效，应为 '对象名.列名' 或 '表名.列名'",
+            code="INVALID_COLUMN_REF",
+            path=err_path,
+            status_code=422,
+        )
+    hit = obj_by_name_lower.get(prefix.casefold())
+    if hit is not None:
+        obj_idx, _spec, table = hit
+        return [(obj_idx, col_name)], _find_col(table, col_name)
+
+    matches = _match_table_selector(prefix, unique_tables)
+    if not matches:
+        raise _field_error(
+            f"列引用 {col_ref!r} 未匹配本次 objects 中的任何对象或表",
+            code="COLUMN_NOT_FOUND",
+            path=err_path,
+            status_code=422,
+        )
+    if len(matches) > 1:
+        raise _field_error(
+            f"列引用 {col_ref!r} 命中多张表，请改用 '对象名.列名' 或带 schema 的表名",
+            code="VALUE_TYPE_COLUMN_AMBIGUOUS",
+            path=err_path,
+            status_code=422,
+        )
+    table = matches[0]
+    col_meta = _find_col(table, col_name)
+    tkey = (table["connection_id"], table["schema_name"], table["table_name"])
+    return [(oi, col_name) for oi in objs_by_table_key[tkey]], col_meta
+
+
+def _add_objects_from_tables(
+    db: Session,
+    ctx: ModelingSessionContext,
+    args: AddObjectsFromTablesInput,
+    settings,
+) -> dict[str, Any]:
+    """Expand multiple synced tables into object types, properties, value types,
+    table datasets, and single-table mappings in one atomic draft write."""
+    all_tables = _workspace_synced_tables(db, ctx.workspace_id)
+    current_draft = session_draft(ctx.session)
+    existing_vts = {str(vt["id"]): vt for vt in current_draft.get("value_types", [])}
+    taken_ds_names = {str(ds["name"]).casefold() for ds in current_draft.get("datasets", [])}
+    existing_table_ds: dict[tuple[str, str, str, str | None], str] = {}
+    for ds in current_draft.get("datasets", []):
+        if ds.get("source_kind") == "table" and ds.get("connection_id") and ds.get("table_name"):
+            ds_key = (
+                str(ds["connection_id"]),
+                str(ds.get("schema_name") or ""),
+                str(ds["table_name"]),
+                ds.get("snapshot_date_column"),
+            )
+            existing_table_ds.setdefault(ds_key, str(ds["id"]))
+
+    # Shared case-insensitive namespace for object_type and value_type names.
+    claimed_type_names: dict[str, str] = {}
+
+    def claim_type_name(name: str, what: str, path: str) -> None:
+        if not IDENTIFIER_RE.fullmatch(name):
+            raise _field_error(
+                f"{what} 的英文标识 {name!r} 只能包含 ASCII 字母、数字和下划线，且不能以数字开头",
+                code="INVALID_IDENTIFIER",
+                path=path,
+                status_code=422,
+            )
+        lowered = name.casefold()
+        if lowered in claimed_type_names:
+            raise _field_error(
+                f"英文标识 {name} 被 {claimed_type_names[lowered]} 和 {what} 同时使用",
+                code="TYPE_NAME_DUPLICATE",
+                path=path,
+                status_code=422,
+            )
+        claimed_type_names[lowered] = what
+
+    # 1. Resolve every object's table and validate per-object column specs.
+    resolved_tables_by_obj: dict[int, dict[str, Any]] = {}
+    unique_tables_map: dict[tuple[str, str, str], dict[str, Any]] = {}
+    objs_by_table_key: dict[tuple[str, str, str], list[int]] = {}
+    obj_by_name_lower: dict[str, tuple[int, TableObjectSpec, dict[str, Any]]] = {}
+    table_snapshots: dict[tuple[str, str, str], str | None] = {}
+
+    for obj_idx, spec in enumerate(args.objects):
+        claim_type_name(
+            spec.name,
+            f"对象 {spec.display_name or spec.name}",
+            f"/objects/{obj_idx}/name",
+        )
+        matches = _match_table_selector(spec.table, all_tables)
+        if not matches:
+            raise _field_error(
+                f"对象 {spec.name} 指定的表未同步或不存在",
+                code="TABLE_NOT_FOUND",
+                path=f"/objects/{obj_idx}/table",
+                status_code=422,
+            )
+        if len(matches) > 1:
+            candidates = "、".join(
+                f"{m['connection_name']}.{m['schema_name']}.{m['table_name']}"
+                if m["schema_name"]
+                else f"{m['connection_name']}.{m['table_name']}"
+                for m in matches[:5]
+            )
+            raise _field_error(
+                f"对象 {spec.name} 指定的表命中多张表（{candidates}），请补充 schema_name 或 connection_id",
+                code="TABLE_AMBIGUOUS",
+                path=f"/objects/{obj_idx}/table",
+                status_code=422,
+            )
+        table = matches[0]
+        tkey = (table["connection_id"], table["schema_name"], table["table_name"])
+        if tkey in table_snapshots and table_snapshots[tkey] != spec.snapshot_date_column:
+            raise _field_error(
+                f"对象 {spec.name} 与同表 {table['table_name']} 的其他对象 snapshot_date_column 不一致",
+                code="SNAPSHOT_COLUMN_CONFLICT",
+                path=f"/objects/{obj_idx}/snapshot_date_column",
+                status_code=422,
+            )
+        table_snapshots[tkey] = spec.snapshot_date_column
+        resolved_tables_by_obj[obj_idx] = table
+        unique_tables_map[tkey] = table
+        objs_by_table_key.setdefault(tkey, []).append(obj_idx)
+        obj_by_name_lower[spec.name.casefold()] = (obj_idx, spec, table)
+
+        col_by_name = {c["name"]: c for c in table["columns"]}
+        if spec.snapshot_date_column is not None:
+            snap_col = col_by_name.get(spec.snapshot_date_column)
+            if snap_col is None:
+                raise _field_error(
+                    f"表 {table['table_name']} 不存在快照日期列 {spec.snapshot_date_column}",
+                    code="COLUMN_NOT_FOUND",
+                    path=f"/objects/{obj_idx}/snapshot_date_column",
+                    status_code=422,
+                )
+            if physical_value_kind(snap_col.get("type")) not in _SNAPSHOT_ALLOWED_KINDS:
+                raise _field_error(
+                    f"快照日期列 {spec.snapshot_date_column} 不是日期类、可按日期排序的文本或整数列",
+                    code="INVALID_SNAPSHOT_COLUMN",
+                    path=f"/objects/{obj_idx}/snapshot_date_column",
+                    status_code=422,
+                )
+        for col_name in spec.exclude_columns:
+            if col_name not in col_by_name:
+                raise _field_error(
+                    f"表 {table['table_name']} 不存在列 {col_name}",
+                    code="COLUMN_NOT_FOUND",
+                    path=f"/objects/{obj_idx}/exclude_columns",
+                    status_code=422,
+                )
+        for col_name in spec.boolean_columns:
+            if col_name not in col_by_name:
+                raise _field_error(
+                    f"表 {table['table_name']} 不存在列 {col_name}",
+                    code="COLUMN_NOT_FOUND",
+                    path=f"/objects/{obj_idx}/boolean_columns",
+                    status_code=422,
+                )
+        for col_name in spec.properties:
+            if col_name not in col_by_name:
+                raise _field_error(
+                    f"表 {table['table_name']} 不存在列 {col_name}",
+                    code="COLUMN_NOT_FOUND",
+                    path=f"/objects/{obj_idx}/properties/{col_name}",
+                    status_code=422,
+                )
+        if spec.key_columns is not None:
+            if len(spec.key_columns) != len(set(spec.key_columns)):
+                raise _field_error(
+                    f"对象 {spec.name} 的 key_columns 包含重复列",
+                    code="KEY_COLUMNS_DUPLICATE",
+                    path=f"/objects/{obj_idx}/key_columns",
+                    status_code=422,
+                )
+            for col_name in spec.key_columns:
+                if col_name not in col_by_name:
+                    raise _field_error(
+                        f"表 {table['table_name']} 不存在业务键列 {col_name}",
+                        code="COLUMN_NOT_FOUND",
+                        path=f"/objects/{obj_idx}/key_columns",
+                        status_code=422,
+                    )
+                if col_name == spec.snapshot_date_column:
+                    raise _field_error(
+                        f"业务键列 {col_name} 不能与 snapshot_date_column 相同",
+                        code="KEY_COLUMN_IS_SNAPSHOT",
+                        path=f"/objects/{obj_idx}/key_columns",
+                        status_code=422,
+                    )
+
+    # 2. Expand value_types and their IN (...) constraint rules.
+    unique_tables = list(unique_tables_map.values())
+    ops: list[DraftChangeOp] = []
+    bound_vt_by_obj_col: dict[tuple[int, str], tuple[str, str]] = {}
+    vt_records: list[dict[str, Any]] = []
+
+    for vt_idx, vt in enumerate(args.value_types):
+        claim_type_name(
+            vt.name,
+            f"值类型 {vt.display_name or vt.name}",
+            f"/value_types/{vt_idx}/name",
+        )
+        targets: list[tuple[int, str]] = []
+        col_metas: list[dict[str, Any]] = []
+        for col_idx, col_ref in enumerate(vt.columns):
+            resolved_pairs, col_meta = _resolve_vt_column_targets(
+                col_ref,
+                vt_idx=vt_idx,
+                col_idx=col_idx,
+                obj_by_name_lower=obj_by_name_lower,
+                unique_tables=unique_tables,
+                objs_by_table_key=objs_by_table_key,
+            )
+            for pair in resolved_pairs:
+                if pair in bound_vt_by_obj_col:
+                    raise _field_error(
+                        f"列 {pair[1]} 已被其他值类型绑定",
+                        code="VALUE_TYPE_COLUMN_CONFLICT",
+                        path=f"/value_types/{vt_idx}/columns/{col_idx}",
+                        status_code=422,
+                    )
+                targets.append(pair)
+            col_metas.append(col_meta)
+
+        kinds: set[str] = set()
+        for pair in targets:
+            oi, cname = pair
+            if cname in args.objects[oi].boolean_columns:
+                kinds.add("boolean")
+            else:
+                table_cols = {c["name"]: c for c in resolved_tables_by_obj[oi]["columns"]}
+                kinds.add(_inferred_value_kind(table_cols[cname].get("type")))
+        if len(kinds) > 1:
+            raise _field_error(
+                f"值类型 {vt.name} 引用的列基础类型不一致（{', '.join(sorted(kinds))}）",
+                code="VALUE_TYPE_KIND_MISMATCH",
+                path=f"/value_types/{vt_idx}/columns",
+                status_code=422,
+            )
+        base_kind = next(iter(kinds))
+        first_col = col_metas[0]
+        raw_values: list[Any] | None = (
+            list(vt.values)
+            if vt.values is not None
+            else _comment_values(first_col.get("comment"))
+        )
+        if not raw_values:
+            raise _field_error(
+                f"值类型 {vt.name}：列 {first_col['name']} 的注释中没有可识别的枚举取值，请显式传入 values",
+                code="VALUE_TYPE_VALUES_MISSING",
+                path=f"/value_types/{vt_idx}/values",
+                status_code=422,
+            )
+        numeric = base_kind in {"integer", "decimal", "float"}
+        if base_kind == "boolean":
+            normalized_bools: list[bool] = []
+            for v in raw_values:
+                norm = _normalize_boolean_value(v)
+                if norm is None:
+                    raise _field_error(
+                        f"值类型 {vt.name} 是布尔列，无法识别布尔取值 {v!r}（支持 true/false、1/0、yes/no、是/否）",
+                        code="VALUE_TYPE_VALUES_INVALID",
+                        path=f"/value_types/{vt_idx}/values",
+                        status_code=422,
+                    )
+                if norm not in normalized_bools:
+                    normalized_bools.append(norm)
+            raw_values = normalized_bools
+            quoted = ", ".join("TRUE" if v else "FALSE" for v in raw_values)
+        elif numeric:
+            if not all(
+                not isinstance(v, bool) and _NUMERIC_LITERAL_RE.fullmatch(str(v))
+                for v in raw_values
+            ):
+                raise _field_error(
+                    f"值类型 {vt.name} 是数值列（{base_kind}），取值 {raw_values} 不全是数字，请显式传入数值列表 values",
+                    code="VALUE_TYPE_VALUES_INVALID",
+                    path=f"/value_types/{vt_idx}/values",
+                    status_code=422,
+                )
+            raw_values = list(dict.fromkeys(raw_values))
+            quoted = ", ".join(str(v) for v in raw_values)
+        else:
+            raw_values = list(dict.fromkeys(raw_values))
+            quoted = ", ".join("'" + str(v).replace("'", "''") + "'" for v in raw_values)
+
+        vt_ref = f"vt_{vt_idx}"
+        rule_ref = f"vtr_{vt_idx}"
+        vt_display = (
+            vt.display_name
+            or _split_comment(first_col.get("comment"), covered=True)[0]
+            or vt.name
+        )[:240]
+        vt_fields: dict[str, Any] = {
+            "name": vt.name,
+            "display_name": vt_display,
+            "value_kind": base_kind,
+        }
+        if vt.description:
+            vt_fields["description"] = vt.description
+        if vt.evidence:
+            vt_fields["evidence"] = vt.evidence
+        ops.append(
+            DraftChangeOp(
+                operation="create",
+                target_kind="value_type",
+                client_ref=vt_ref,
+                fields=vt_fields,
+            )
+        )
+        rule_name = f"{vt.name[:233]}_values"
+        ops.append(
+            DraftChangeOp(
+                operation="create",
+                target_kind="rule",
+                client_ref=rule_ref,
+                fields={
+                    "name": rule_name,
+                    "display_name": f"{vt_display[:238]}取值",
+                    "owner_kind": "value_type",
+                    "owner_id": {"client_ref": vt_ref},
+                    "rule_kind": "constraint",
+                    "expression": f"{vt.name} IN ({quoted})",
+                },
+            )
+        )
+        for pair in targets:
+            bound_vt_by_obj_col[pair] = (vt_ref, base_kind)
+        vt_records.append(
+            {
+                "name": vt.name,
+                "vt_ref": vt_ref,
+                "rule_ref": rule_ref,
+                "value_kind": base_kind,
+                "values": raw_values,
+            }
+        )
+
+    # 3. Expand object_types, properties, table datasets, and single-table mappings.
+    table_name_counts: dict[str, int] = {}
+    for tbl in unique_tables:
+        table_name_counts[tbl["table_name"]] = table_name_counts.get(tbl["table_name"], 0) + 1
+    shared_ds_ref_or_id: dict[tuple[str, str, str], tuple[str, bool]] = {}
+    object_records: list[dict[str, Any]] = []
+    ds_counter = 0
+
+    for obj_idx, spec in enumerate(args.objects):
+        table = resolved_tables_by_obj[obj_idx]
+        tkey = (table["connection_id"], table["schema_name"], table["table_name"])
+        obj_ref = f"obj_{obj_idx}"
+        map_ref = f"map_{obj_idx}"
+
+        excluded = set(spec.exclude_columns)
+        flags = set(spec.boolean_columns)
+        snapshot = spec.snapshot_date_column
+
+        if spec.key_columns is not None:
+            pk = list(spec.key_columns)
+        else:
+            pk = [c for c in table["primary_key"] if c != snapshot]
+
+        excluded_pk = excluded & set(pk)
+        if excluded_pk:
+            raise _field_error(
+                f"对象 {spec.name} 不能排除业务键列 {', '.join(sorted(excluded_pk))}",
+                code="KEY_COLUMN_EXCLUDED",
+                path=f"/objects/{obj_idx}/exclude_columns",
+                status_code=422,
+            )
+        if snapshot is not None:
+            excluded.add(snapshot)
+
+        obj_display = spec.display_name
+        if obj_display is None and table["comment"]:
+            obj_display = _split_comment(table["comment"])[0][:240] or None
+        obj_fields: dict[str, Any] = {"name": spec.name}
+        if obj_display:
+            obj_fields["display_name"] = obj_display
+        if spec.description:
+            obj_fields["description"] = spec.description
+        if spec.synonyms:
+            obj_fields["synonyms"] = list(spec.synonyms)
+        if spec.tags:
+            obj_fields["tags"] = list(spec.tags)
+        if spec.evidence:
+            obj_fields["evidence"] = spec.evidence
+
+        obj_op_index = len(ops)
+        ops.append(
+            DraftChangeOp(
+                operation="create",
+                target_kind="object_type",
+                client_ref=obj_ref,
+                fields=obj_fields,
+            )
+        )
+
+        mapping_fields: dict[str, dict[str, Any]] = {}
+        prop_name_to_ref: dict[str, str] = {}
+        col_to_prop_name: dict[str, str] = {}
+        prop_records: dict[str, dict[str, Any]] = {}
+        seen_prop_names: set[str] = set()
+
+        for col_idx, column in enumerate(table["columns"]):
+            col = column["name"]
+            if col in excluded:
+                continue
+            override = spec.properties.get(col)
+            prop_name = override.name if (override and override.name) else col
+            if not IDENTIFIER_RE.fullmatch(prop_name):
+                raise _field_error(
+                    f"{spec.name}.{col} 不能直接作为属性英文标识，请在 properties.{col}.name 中指定合法标识",
+                    code="INVALID_IDENTIFIER",
+                    path=f"/objects/{obj_idx}/properties/{col}",
+                    status_code=422,
+                )
+            if prop_name.casefold() in seen_prop_names:
+                raise _field_error(
+                    f"对象 {spec.name} 中属性英文标识 {prop_name} 重复",
+                    code="PROPERTY_NAME_DUPLICATE",
+                    path=f"/objects/{obj_idx}/properties/{col}",
+                    status_code=422,
+                )
+            seen_prop_names.add(prop_name.casefold())
+
+            bound_vt = bound_vt_by_obj_col.get((obj_idx, col))
+            existing_vt_id = override.value_type_id if override else None
+            if bound_vt is not None and existing_vt_id is not None:
+                raise _field_error(
+                    f"列 {col} 同时在 value_types 与 properties.{col}.value_type_id 中绑定了值类型",
+                    code="VALUE_TYPE_CONFLICT",
+                    path=f"/objects/{obj_idx}/properties/{col}/value_type_id",
+                    status_code=422,
+                )
+
+            covered = (bound_vt is not None) or (existing_vt_id is not None) or (col in flags)
+            display, comment_desc = _split_comment(column.get("comment"), covered=covered)
+            prop_kind = _inferred_value_kind(column.get("type"))
+            if col in flags:
+                prop_kind = "boolean"
+            if override and override.value_kind is not None:
+                prop_kind = override.value_kind.value
+
+            prop_fields: dict[str, Any] = {
+                "name": prop_name,
+                "display_name": (
+                    override.display_name
+                    if (override and override.display_name is not None)
+                    else (display or col)
+                )[:240],
+                "owner_type_id": {"client_ref": obj_ref},
+                "value_kind": prop_kind,
+            }
+
+            if bound_vt is not None:
+                vt_ref, vt_kind = bound_vt
+                if override and override.value_kind is not None and override.value_kind.value != vt_kind:
+                    raise _field_error(
+                        f"列 {col} 覆盖的 value_kind（{override.value_kind.value}）与值类型基础类型（{vt_kind}）不一致",
+                        code="VALUE_TYPE_KIND_MISMATCH",
+                        path=f"/objects/{obj_idx}/properties/{col}/value_kind",
+                        status_code=422,
+                    )
+                if col in flags and vt_kind != "boolean":
+                    raise _field_error(
+                        f"列 {col} 同时在 boolean_columns 中且绑定了非布尔值类型（{vt_kind}）",
+                        code="VALUE_TYPE_KIND_MISMATCH",
+                        path=f"/objects/{obj_idx}/boolean_columns",
+                        status_code=422,
+                    )
+                prop_fields["value_type_id"] = {"client_ref": vt_ref}
+                prop_fields["value_kind"] = vt_kind
+            elif existing_vt_id is not None:
+                existing_vt = existing_vts.get(str(existing_vt_id))
+                if existing_vt is None:
+                    raise _field_error(
+                        f"值类型 {existing_vt_id} 不存在",
+                        code="VALUE_TYPE_NOT_FOUND",
+                        path=f"/objects/{obj_idx}/properties/{col}/value_type_id",
+                        status_code=422,
+                    )
+                vt_kind = existing_vt["value_kind"]
+                if override and override.value_kind is not None and override.value_kind.value != vt_kind:
+                    raise _field_error(
+                        f"列 {col} 覆盖的 value_kind（{override.value_kind.value}）与已有值类型基础类型（{vt_kind}）不一致",
+                        code="VALUE_TYPE_KIND_MISMATCH",
+                        path=f"/objects/{obj_idx}/properties/{col}/value_kind",
+                        status_code=422,
+                    )
+                prop_fields["value_type_id"] = str(existing_vt_id)
+                prop_fields["value_kind"] = vt_kind
+
+            if override:
+                if override.required is not None:
+                    prop_fields["required"] = override.required
+                if override.unique is not None:
+                    prop_fields["unique"] = override.unique
+                if override.synonyms is not None:
+                    prop_fields["synonyms"] = list(override.synonyms)
+
+            is_pk = col in pk
+            if is_pk:
+                prop_fields["identifier"] = True
+                prop_fields["required"] = True
+                prop_fields["unique"] = len(pk) == 1
+
+            desc = (
+                override.description
+                if (override and override.description is not None)
+                else comment_desc
+            )
+            if desc:
+                prop_fields["description"] = desc[:8000]
+
+            prop_ref = f"prop_{obj_idx}_{col_idx}"
+            ops.append(
+                DraftChangeOp(
+                    operation="create",
+                    target_kind="property",
+                    client_ref=prop_ref,
+                    fields=prop_fields,
+                )
+            )
+            mapping_fields[prop_name] = {
+                "kind": "column",
+                "source_id": "main",
+                "column": col,
+            }
+            prop_name_to_ref[prop_name] = prop_ref
+            col_to_prop_name[col] = prop_name
+            prop_records[col] = {
+                "prop_ref": prop_ref,
+                "name": prop_name,
+                "value_kind": prop_fields["value_kind"],
+                "identifier": is_pk,
+                "vt_ref": bound_vt[0] if bound_vt is not None else None,
+                "existing_vt_id": str(existing_vt_id) if existing_vt_id is not None else None,
+            }
+
+        title_prop_ref: str | None = None
+        if spec.title_property is not None:
+            resolved_title = col_to_prop_name.get(spec.title_property) or (
+                spec.title_property if spec.title_property in prop_name_to_ref else None
+            )
+            if resolved_title is None:
+                raise _field_error(
+                    f"对象 {spec.name} 的 title_property {spec.title_property} 不是展开出的属性",
+                    code="TITLE_PROPERTY_NOT_FOUND",
+                    path=f"/objects/{obj_idx}/title_property",
+                    status_code=422,
+                )
+            title_prop_ref = prop_name_to_ref[resolved_title]
+            ops[obj_op_index].fields["title_property_id"] = {"client_ref": title_prop_ref}
+
+        # Dataset: reuse if an identical table dataset exists in current draft or earlier in this batch.
+        ds_entry = shared_ds_ref_or_id.get(tkey)
+        if ds_entry is None:
+            existing_ds_id = existing_table_ds.get(
+                (table["connection_id"], table["schema_name"] or "", table["table_name"], snapshot)
+            )
+            if existing_ds_id is not None:
+                ds_entry = (existing_ds_id, False)
+            else:
+                ds_ref = f"ds_{ds_counter}"
+                ds_counter += 1
+                raw_ds_name = (
+                    f"{table['schema_name']}_{table['table_name']}"
+                    if table_name_counts[table["table_name"]] > 1 and table["schema_name"]
+                    else table["table_name"]
+                )
+                ds_name = _unique_dataset_name(raw_ds_name, taken_ds_names)
+                ds_fields: dict[str, Any] = {
+                    "name": ds_name,
+                    "display_name": f"{(obj_display or spec.name)[:238]}数据",
+                    "source_kind": "table",
+                    "connection_id": table["connection_id"],
+                    "schema_name": table["schema_name"] or None,
+                    "table_name": table["table_name"],
+                }
+                if table.get("dialect"):
+                    ds_fields["dialect"] = table["dialect"]
+                if snapshot is not None:
+                    ds_fields["snapshot_date_column"] = snapshot
+                ops.append(
+                    DraftChangeOp(
+                        operation="create",
+                        target_kind="dataset",
+                        client_ref=ds_ref,
+                        fields=ds_fields,
+                    )
+                )
+                ds_entry = (ds_ref, True)
+            shared_ds_ref_or_id[tkey] = ds_entry
+
+        ds_target_ref_or_id, ds_is_ref = ds_entry
+        ops.append(
+            DraftChangeOp(
+                operation="create",
+                target_kind="mapping",
+                client_ref=map_ref,
+                fields={
+                    "type_id": {"client_ref": obj_ref},
+                    "binding_mode": "independent",
+                    "sources": [
+                        {
+                            "id": "main",
+                            "dataset_id": (
+                                {"client_ref": ds_target_ref_or_id}
+                                if ds_is_ref
+                                else ds_target_ref_or_id
+                            ),
+                            "key_columns": list(pk),
+                        }
+                    ],
+                    "fields": mapping_fields,
+                },
+            )
+        )
+        object_records.append(
+            {
+                "name": spec.name,
+                "display_name": obj_display,
+                "obj_ref": obj_ref,
+                "map_ref": map_ref,
+                "ds_ref_or_id": ds_target_ref_or_id,
+                "ds_is_ref": ds_is_ref,
+                "table": {
+                    "connection_id": table["connection_id"],
+                    "schema_name": table["schema_name"],
+                    "table_name": table["table_name"],
+                },
+                "key_columns": list(pk),
+                "snapshot_date_column": snapshot,
+                "title_prop_ref": title_prop_ref,
+                "properties": prop_records,
+            }
+        )
+
+    try:
+        res = draft_writes.apply_changes(
+            db,
+            ctx.session,
+            ops,
+            ctx.session.created_by,
+            settings=settings,
+            actor_kind="agent",
+        )
+    except ServiceError as exc:
+        raise _normalize_write_error(exc, default_path="/objects") from exc
+
+    id_by_ref = {
+        entry["client_ref"]: entry["target_id"]
+        for entry in res["written"]
+        if entry.get("client_ref")
+    }
+    kind_counts: dict[str, int] = {}
+    for entry in res["written"]:
+        kind = entry["target_kind"]
+        kind_counts[kind] = kind_counts.get(kind, 0) + 1
+
+    out_objects: list[dict[str, Any]] = []
+    for rec in object_records:
+        out_props: dict[str, dict[str, Any]] = {}
+        for col, prec in rec["properties"].items():
+            p_entry: dict[str, Any] = {
+                "property_id": id_by_ref[prec["prop_ref"]],
+                "name": prec["name"],
+                "value_kind": prec["value_kind"],
+            }
+            if prec["identifier"]:
+                p_entry["identifier"] = True
+            if prec["vt_ref"] is not None:
+                p_entry["value_type_id"] = id_by_ref[prec["vt_ref"]]
+            elif prec["existing_vt_id"] is not None:
+                p_entry["value_type_id"] = prec["existing_vt_id"]
+            out_props[col] = p_entry
+        out_objects.append(
+            {
+                "name": rec["name"],
+                "display_name": rec["display_name"],
+                "object_type_id": id_by_ref[rec["obj_ref"]],
+                "dataset_id": (
+                    id_by_ref[rec["ds_ref_or_id"]]
+                    if rec["ds_is_ref"]
+                    else rec["ds_ref_or_id"]
+                ),
+                "mapping_id": id_by_ref[rec["map_ref"]],
+                "table": rec["table"],
+                "key_columns": rec["key_columns"],
+                "snapshot_date_column": rec["snapshot_date_column"],
+                "title_property_id": (
+                    id_by_ref[rec["title_prop_ref"]]
+                    if rec["title_prop_ref"] is not None
+                    else None
+                ),
+                "properties": out_props,
+            }
+        )
+
+    out_vts = [
+        {
+            "name": vrec["name"],
+            "value_type_id": id_by_ref[vrec["vt_ref"]],
+            "rule_id": id_by_ref[vrec["rule_ref"]],
+            "value_kind": vrec["value_kind"],
+            "values": vrec["values"],
+        }
+        for vrec in vt_records
+    ]
+
+    return {
+        "ok": True,
+        "session_id": ctx.session.id,
+        "workspace_id": ctx.workspace_id,
+        "session_revision": res["session_revision"],
+        "objects": out_objects,
+        "value_types": out_vts,
+        "summary": {
+            "object_types": kind_counts.get("object_type", 0),
+            "properties": kind_counts.get("property", 0),
+            "value_types": kind_counts.get("value_type", 0),
+            "rules": kind_counts.get("rule", 0),
+            "datasets": kind_counts.get("dataset", 0),
+            "mappings": kind_counts.get("mapping", 0),
+        },
+        "issues": res["issues"],
+        "notices": res["notices"],
+    }
+
+
 def invoke(
     db: Session,
     name: str,
@@ -1547,7 +2722,7 @@ def invoke(
     *,
     build_principal: Callable[[UserRecord, str], Principal],
 ) -> dict[str, Any]:
-    """Validate tool arguments, verify session access, and execute a modeling read tool."""
+    """Validate tool arguments, verify session access, and execute a modeling MCP tool."""
     args = INPUTS[name].model_validate(arguments)
     ctx = resolve_modeling_session(db, args.session_id, build_principal)
     if name == "list_changes":
@@ -1562,4 +2737,8 @@ def invoke(
         return _search_elements(db, ctx, args, settings)
     if name == "get_element":
         return _get_element(db, ctx, args, settings)
+    if name == "apply_changes":
+        return _apply_changes(db, ctx, args, settings)
+    if name == "add_objects_from_tables":
+        return _add_objects_from_tables(db, ctx, args, settings)
     raise ServiceError(f"未知建模工具：{name}", code="UNKNOWN_TOOL", status_code=400)
