@@ -1,0 +1,12 @@
+{
+  "description": "Committed fictional checklist covering the synthetic Doris fixture only (not used as a default for private arch164 runs).",
+  "snapshot_tables": [
+    "dim_release_metric_v3",
+    "zz_capacity_audit_daily"
+  ],
+  "physical_join_links": [],
+  "baseline": {
+    "snapshot_hits": 2,
+    "physical_join_hits": 0
+  }
+}
