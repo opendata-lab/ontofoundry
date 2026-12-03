@@ -1384,5 +1384,21 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             f"| {conv.get('temp_scripts_written', 0)} "
             f"| {notes} |"
         )
+    cards = [
+        (case_name, card)
+        for case_name, result in (report.get("cases") or {}).items()
+        for card in result.get("question_cards") or []
+    ]
+    if cards:
+        lines.extend(["", "## 提问卡作答", "", "问题原文见本地 `*-cards.json`。", ""])
+        for case_name, card in cards:
+            status = "已作答" if card["status"] == "answered" else "阻塞"
+            detail = f"。{card['reason']}" if card.get("reason") else ""
+            lines.append(f"- `{case_name}`，卡片 `{card['request_id']}`，{status}{detail}")
+            if card.get("cancel_failed"):
+                lines.append("  - 取消任务失败，详见本地进度日志。")
+            for question in card["questions"]:
+                chosen = question["chosen"] or "未提交"
+                lines.append(f"  - {question['question']} → {chosen}。{question['reason']}")
     lines.append("")
     return "\n".join(lines)

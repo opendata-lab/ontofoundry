@@ -555,6 +555,112 @@ def test_terminal_status_timeout_and_cli_exit_code(tmp_path: Path, monkeypatch: 
     assert exit_fail == 1
 
 
+@pytest.mark.parametrize("scenario", ["answer", "unmatched", "ambiguous", "empty", "auto_timeout"])
+def test_case_question_card_replies(tmp_path: Path, scenario: str):
+    cfg = RegressionConfig(
+        cases=("arch164",),
+        poll_interval_seconds=0,
+        case_timeout_seconds=2,
+        output_dir=tmp_path / "out",
+        private_dir=tmp_path / "raw",
+    )
+    cfg.resolve_paths_and_env()
+    runner = RegressionRunner(cfg)
+    runtime = IsolatedRuntime(cfg, runner.doris, runner.log)
+    questions = [
+        {
+            "header": "本轮推进方式",
+            "question": "已导入示例材料。本轮建模计划怎么推进？",
+            "options": [
+                {"label": "先不执行", "recommended": True},
+                {"label": "只补材料内的绑定缺口"},
+                {"label": "补绑定并扩展材料外表"},
+            ],
+        },
+        {
+            "header": "观测对象绑定",
+            "question": "是否绑定示例巡检事实对象的观测窗口？",
+            "options": [{"label": "按 6m 默认窗口各建一条", "recommended": True}, {"label": "先不执行"}],
+        },
+        {
+            "header": "封闭代码表",
+            "question": "示例巡检状态是否升级为值类型？",
+            "options": [{"label": "新建值类型", "recommended": True}, {"label": "保持约束规则"}],
+        },
+    ]
+    if scenario == "unmatched":
+        questions[1]["options"].pop()
+    elif scenario == "ambiguous":
+        questions[1]["options"].append({"label": "先不执行（推荐）"})
+    elif scenario == "empty":
+        questions.clear()
+
+    class QuestionApi:
+        submitted = []
+        cancelled = []
+
+        def request(self, path, *, body=None):
+            if path.endswith("/agent-conversation/messages"):
+                return {"task_id": "t1"}
+            if path.endswith("/agent-conversation/interactions"):
+                self.submitted.append(body)
+                return {}
+            if path.endswith("/agent-conversation/cancel"):
+                self.cancelled.append(body)
+                return {}
+            if path.endswith("/agent-conversation"):
+                timed_out = scenario == "auto_timeout"
+                answered = bool(self.submitted) or timed_out
+                return {
+                    "run": {"task_id": "t1", "status": "finished" if self.submitted else "running"},
+                    "messages": [{"task_id": "t1", "blocks": [{
+                        "type": "question_request",
+                        "request_id": "q1",
+                        "answered": answered,
+                        "source": "auto_timeout" if timed_out else "user" if answered else None,
+                        "questions": questions,
+                    }]}],
+                }
+            if "/unpublished-changes" in path:
+                return {"items": [], "total_active": 0}
+            return {"id": "s1", "draft": {}}
+
+    api = QuestionApi()
+    result = runner._run_conversation(
+        api, runtime, case_name="arch164", mode="simplified", ws_id="w1", session_id="s1",
+        prompt="按示例材料建模。", auto_approve_plan=True,
+    )
+    card, = result["question_cards"]
+    raw_card, = json.loads((cfg.private_dir / "arch164-cards.json").read_text())
+    assert [q["question"] for q in raw_card["questions"]] == [q["question"] for q in questions]
+    assert all(q["reason"] for q in card["questions"])
+    if scenario == "answer":
+        chosen = ["只补材料内的绑定缺口", "先不执行", "保持约束规则"]
+        assert api.submitted == [{
+            "task_id": "t1", "request_id": "q1", "kind": "question",
+            "payload": {"answers": [
+                {"question": q["question"], "selected": [label]} for q, label in zip(questions, chosen, strict=True)
+            ]},
+        }]
+        assert not api.cancelled
+        assert result["status"] == "finished"
+        assert result["question_cards_answered"] == 1
+        assert [q["chosen"] for q in card["questions"]] == chosen
+    else:
+        assert not api.submitted
+        assert api.cancelled == [{"task_id": "t1"}]
+        assert result["status"] == card["status"] == "blocked"
+        assert result["timed_out"] is False
+        assert result["question_cards_answered"] == 0
+        assert all(q["chosen"] is None for q in card["questions"])
+
+    report = {"cases": {"arch164": result}}
+    assert summarize_report(report)["ok"] is (scenario == "answer")
+    markdown = render_markdown_report(report)
+    assert f"卡片 `q1`，{'已作答' if scenario == 'answer' else '阻塞'}" in markdown
+    assert all(q["question"] not in markdown for q in questions)
+
+
 # --- Review #4: event-based write latency excludes reads and catches incomplete writes ---
 
 

@@ -36,6 +36,46 @@ type StepReport = {
   details?: Record<string, unknown>;
 };
 
+type QuestionReply = { topic: RegExp; label: string; reason: string };
+type QuestionDecision = { question: string; chosen: string | null; reason: string };
+type QuestionCardReport = {
+  status: "answered" | "blocked";
+  questions: QuestionDecision[];
+};
+
+const descriptionReplies: QuestionReply[] = [
+  {
+    topic: /说明|description/i,
+    label: "仅修改指定对象的说明",
+    reason: "用户已指定对象、字段和说明原文。",
+  },
+];
+
+const questionReplies = {
+  modelFromMaterial: [
+    {
+      topic: /建模|材料|口径/,
+      label: "仅按材料建模",
+      reason: "用户已要求建立有材料依据的本体定义及业务指标。",
+    },
+    {
+      topic: /观测窗口|规则口径|材料外/,
+      label: "暂缓未确认口径",
+      reason: "涉及材料未定义的业务取舍，留待用户确认。",
+    },
+  ],
+  fixPublishIssues: [
+    {
+      topic: /发布前|阻断|缺失/,
+      label: "仅补齐已核实的缺失项",
+      reason: "用户只授权补齐发布阻断项，并要求保留已有核心对象。",
+    },
+  ],
+  editDescription: descriptionReplies,
+  editSessionA: descriptionReplies,
+  editSessionB: descriptionReplies,
+} satisfies Record<string, QuestionReply[]>;
+
 type UnpublishedChangeItem = {
   target_id: string;
   target_kind: string;
@@ -342,6 +382,68 @@ async function getCompleteCount(page: Page): Promise<number> {
  * Wait for a DataAgent run inside `<dataagent-conversation>` to reach completion.
  * Optionally approves plan cards or answers unexpected question cards if `autoHandleCards` is set.
  */
+async function answerQuestionCard(
+  card: Locator,
+  replies: readonly QuestionReply[],
+  report: QuestionCardReport,
+): Promise<void> {
+  const pager = card.locator(".dac-q-page");
+  const previous = card.locator('button.dac-q-icon[aria-label="上一题"]');
+  const next = card.locator('button.dac-q-icon[aria-label="下一题"]');
+  const buttons = card.locator("button.dac-q-opt");
+  const total = (await pager.isVisible()) ? Number((await pager.innerText()).split("/")[1]) : 1;
+  const buttonIndices: number[] = [];
+
+  for (let index = 0; index < total; index += 1) {
+    if (total > 1) await expect(pager).toHaveText(`${index + 1} / ${total}`);
+    const question = (await card.locator(".dac-q-question").innerText()).trim();
+    const labels = await buttons.locator(".dac-q-opt-label").evaluateAll((elements) =>
+      elements.map((element) =>
+        Array.from(element.childNodes)
+          .filter((node) => node.nodeType === Node.TEXT_NODE)
+          .map((node) => node.textContent)
+          .join("")
+          .trim(),
+      ),
+    );
+    const matches = labels.flatMap((label, buttonIndex) =>
+      replies
+        .filter((reply) => reply.topic.test(question) && reply.label === label)
+        .map((reply) => ({ reply, buttonIndex })),
+    );
+    if (matches.length === 1 && (await buttons.nth(matches[0].buttonIndex).isEnabled())) {
+      const { reply, buttonIndex } = matches[0];
+      report.questions.push({ question, chosen: reply.label, reason: reply.reason });
+      buttonIndices.push(buttonIndex);
+    } else {
+      const reason = matches.length > 1
+        ? "预设答复匹配到多个选项。"
+        : "未找到符合预设答复的可用选项。";
+      report.questions.push({ question, chosen: null, reason });
+    }
+    if (index + 1 < total) await next.click();
+  }
+
+  if (buttonIndices.length !== total) {
+    throw new Error("提问卡阻塞，缺少唯一可用的预设答复。");
+  }
+
+  // Single-select buttons advance immediately. Inspect every question before clicking any option.
+  for (let index = total - 1; index > 0; index -= 1) {
+    await expect(pager).toHaveText(`${index + 1} / ${total}`);
+    await previous.click();
+  }
+  for (const [index, buttonIndex] of buttonIndices.entries()) {
+    if (total > 1) await expect(pager).toHaveText(`${index + 1} / ${total}`);
+    const submit = card.locator("button.dac-q-next");
+    const isMultiSelect = await submit.isVisible();
+    await buttons.nth(buttonIndex).click();
+    if (isMultiSelect) await submit.click();
+  }
+  await expect(card.locator(".dac-q-summary")).toHaveText(/^已补充 /);
+  report.status = "answered";
+}
+
 async function waitForConversationRunComplete(
   page: Page,
   conv: Locator,
@@ -349,7 +451,8 @@ async function waitForConversationRunComplete(
   options: {
     timeoutMs: number;
     autoApprovePlan?: boolean;
-    autoAnswerQuestions?: boolean;
+    questionReplies: readonly QuestionReply[];
+    questionCards: QuestionCardReport[];
     onPlanCard?: () => Promise<void>;
     onQuestionCard?: () => Promise<void>;
   },
@@ -359,6 +462,26 @@ async function waitForConversationRunComplete(
   let questionCardsHandled = 0;
 
   while (Date.now() < deadline) {
+    const timedOutCard = conv.locator(".dac-q-summary").filter({ hasText: /^等待超时/ }).last();
+    if (await timedOutCard.isVisible()) {
+      const result = conv.locator(".dac-q-result").filter({
+        has: page.locator(".dac-q-summary").filter({ hasText: /^等待超时/ }),
+      }).last();
+      const expander = result.locator("button.dac-q-result-head");
+      if ((await expander.getAttribute("aria-expanded")) === "false") await expander.click();
+      const summary = await timedOutCard.innerText();
+      const questions = await result.locator(".dac-q-result-q").allTextContents();
+      options.questionCards.push({
+        status: "blocked",
+        questions: (questions.length ? questions : ["已超时的提问卡"]).map((question) => ({
+          question, chosen: null, reason: summary,
+        })),
+      });
+      const stop = conv.locator("button.dac-stop");
+      if (await stop.isVisible()) await stop.click();
+      throw new Error("提问卡阻塞，上游超时处理了提问。");
+    }
+
     const completeNow = await getCompleteCount(page);
     if (completeNow > prevCompleteCount) {
       // Give UI a moment to refresh unpublished changes after dataagent-complete.
@@ -385,50 +508,28 @@ async function waitForConversationRunComplete(
       }
     }
 
-    // Check for an unanswered question card (AskUserQuestion) if enabled.
-    const unansweredQ = conv.locator(".dac-q-card:not(.is-answered)").last();
-    if (options.autoAnswerQuestions && (await unansweredQ.isVisible().catch(() => false))) {
-      questionCardsHandled += 1;
-      if (options.onQuestionCard) {
-        await options.onQuestionCard();
+    const cardLocators = conv.locator(".dac-q-card");
+    const pendingIndex = await cardLocators.evaluateAll((cards) =>
+      cards.findIndex((card) => !card.classList.contains("is-answered")),
+    );
+    if (pendingIndex !== -1) {
+      const card = cardLocators.nth(pendingIndex);
+      const report: QuestionCardReport = { status: "blocked", questions: [] };
+      options.questionCards.push(report);
+      try {
+        await options.onQuestionCard?.();
+        await answerQuestionCard(card, options.questionReplies, report);
+        questionCardsHandled += 1;
+      } catch (err) {
+        for (const question of report.questions) {
+          if (question.chosen === null) continue;
+          question.chosen = null;
+          question.reason = "整张卡未确认提交。";
+        }
+        const stop = conv.locator("button.dac-stop");
+        if (await stop.isVisible()) await stop.click().catch(() => undefined);
+        throw err;
       }
-      const optionBtns = unansweredQ.locator("button.dac-q-opt");
-      const count = await optionBtns.count();
-      if (count > 0) {
-        let clicked = false;
-        // Prefer the first enabled recommended option that is not "先不执行".
-        for (let idx = 0; idx < count; idx += 1) {
-          const btn = optionBtns.nth(idx);
-          const txt = (await btn.innerText().catch(() => "")).trim();
-          if (txt.includes("推荐") && !txt.includes("先不执行") && (await btn.isEnabled().catch(() => false))) {
-            await btn.click();
-            clicked = true;
-            break;
-          }
-        }
-        if (!clicked) {
-          for (let idx = 0; idx < count; idx += 1) {
-            const btn = optionBtns.nth(idx);
-            const txt = (await btn.innerText().catch(() => "")).trim();
-            if (!txt.includes("先不执行") && (await btn.isEnabled().catch(() => false))) {
-              await btn.click();
-              clicked = true;
-              break;
-            }
-          }
-        }
-        if (!clicked) {
-          await optionBtns.first().click().catch(() => undefined);
-        }
-        await page.waitForTimeout(400);
-        const nextOrSubmit = unansweredQ.locator("button.dac-q-next");
-        if (await nextOrSubmit.isVisible().catch(() => false)) {
-          if (await nextOrSubmit.isEnabled().catch(() => false)) {
-            await nextOrSubmit.click();
-          }
-        }
-      }
-      await page.waitForTimeout(1500);
       continue;
     }
 
@@ -526,12 +627,16 @@ test("OntoFoundry full-flow E2E (Steps 1-6 + Step 8 LAN IP)", async ({ page, bro
   const runStep = async (
     stepNum: number,
     name: string,
-    fn: (shots: string[]) => Promise<{ notes: string; details?: Record<string, unknown> }>,
+    fn: (
+      shots: string[],
+      questionCards: QuestionCardReport[],
+    ) => Promise<{ notes: string; details?: Record<string, unknown> }>,
   ) => {
     const t0 = Date.now();
     const shots: string[] = [];
+    const questionCards: QuestionCardReport[] = [];
     try {
-      const res = await fn(shots);
+      const res = await fn(shots, questionCards);
       steps.push({
         step: stepNum,
         name,
@@ -540,7 +645,7 @@ test("OntoFoundry full-flow E2E (Steps 1-6 + Step 8 LAN IP)", async ({ page, bro
         model_turns: null,
         screenshots: shots,
         notes: res.notes,
-        details: res.details,
+        details: questionCards.length ? { ...res.details, question_cards: questionCards } : res.details,
       });
       saveProgress();
     } catch (err) {
@@ -556,6 +661,7 @@ test("OntoFoundry full-flow E2E (Steps 1-6 + Step 8 LAN IP)", async ({ page, bro
         model_turns: null,
         screenshots: shots,
         notes: message,
+        details: questionCards.length ? { question_cards: questionCards } : undefined,
       });
       saveProgress();
       throw err;
@@ -656,7 +762,7 @@ test("OntoFoundry full-flow E2E (Steps 1-6 + Step 8 LAN IP)", async ({ page, bro
   // =========================================================================
   // Step 2: Builder page — new session (plan mode), upload md, prompt, approve plan, wait
   // =========================================================================
-  await runStep(2, "建模页新建会话、上传材料、计划模式批准并完成建模", async (shots) => {
+  await runStep(2, "建模页新建会话、上传材料、计划模式批准并完成建模", async (shots, questionCards) => {
     await page.getByRole("link", { name: "本体构建" }).click();
     await page.waitForSelector("dataagent-conversation", { timeout: 20_000 });
     await installConversationEventTracker(page);
@@ -704,7 +810,8 @@ test("OntoFoundry full-flow E2E (Steps 1-6 + Step 8 LAN IP)", async ({ page, bro
     const runResult = await waitForConversationRunComplete(page, conv, beforeComplete, {
       timeoutMs: cfg.modeling_timeout_ms,
       autoApprovePlan: true,
-      autoAnswerQuestions: true,
+      questionReplies: questionReplies.modelFromMaterial,
+      questionCards,
       onPlanCard: async () => {
         // Verify core feature #6: zero writes before plan approval!
         const beforeApprove = await fetchUnpublishedChanges(
@@ -809,7 +916,7 @@ test("OntoFoundry full-flow E2E (Steps 1-6 + Step 8 LAN IP)", async ({ page, bro
   // =========================================================================
   // Step 3: Review unpublished changes, open detail, undo one item, check & fix pre-publish issues
   // =========================================================================
-  await runStep(3, "审阅未发布修改、打开明细、撤销一条并检查修复发布前问题", async (shots) => {
+  await runStep(3, "审阅未发布修改、打开明细、撤销一条并检查修复发布前问题", async (shots, questionCards) => {
     const conv = page.locator("dataagent-conversation");
     const changesTab = page.getByRole("tab", { name: /未发布修改/ }).first();
     await changesTab.click();
@@ -885,7 +992,8 @@ test("OntoFoundry full-flow E2E (Steps 1-6 + Step 8 LAN IP)", async ({ page, bro
       await waitForConversationRunComplete(page, conv, beforeComplete, {
         timeoutMs: 10 * 60 * 1000,
         autoApprovePlan: true,
-        autoAnswerQuestions: true,
+        questionReplies: questionReplies.fixPublishIssues,
+        questionCards,
       });
       // Click 重新检查
       const recheckBtn = page.getByRole("button", { name: "重新检查" });
@@ -931,7 +1039,7 @@ test("OntoFoundry full-flow E2E (Steps 1-6 + Step 8 LAN IP)", async ({ page, bro
   // =========================================================================
   // Step 4: Switch to "自动写入" (acceptEdits), edit only one object's description
   // =========================================================================
-  await runStep(4, "切换自动写入模式，仅修改一个对象的说明", async (shots) => {
+  await runStep(4, "切换自动写入模式，仅修改一个对象的说明", async (shots, questionCards) => {
     const conv = page.locator("dataagent-conversation");
     const permSelect = conv.locator('select[data-control="permission-mode"]');
     await permSelect.selectOption("acceptEdits");
@@ -963,7 +1071,8 @@ test("OntoFoundry full-flow E2E (Steps 1-6 + Step 8 LAN IP)", async ({ page, bro
     const runResult = await waitForConversationRunComplete(page, conv, beforeComplete, {
       timeoutMs: 5 * 60 * 1000,
       autoApprovePlan: false,
-      autoAnswerQuestions: true,
+      questionReplies: questionReplies.editDescription,
+      questionCards,
     });
     shots.push(await snap("step4-02-autowrite-done.png"));
 
@@ -1170,7 +1279,7 @@ test("OntoFoundry full-flow E2E (Steps 1-6 + Step 8 LAN IP)", async ({ page, bro
   // (Review #4: Session A & Session B each modify a distinct object before either publishes;
   //  publish A -> v2 contains ONLY A's edit; publish B -> v3 contains BOTH A's and B's edits.)
   // =========================================================================
-  await runStep(8, "多会话并发修改与顺序发布（含局域网 IP 非安全上下文）", async (shots) => {
+  await runStep(8, "多会话并发修改与顺序发布（含局域网 IP 非安全上下文）", async (shots, questionCards) => {
     const v1Versions = await fetchVersions(page, cfg.base_url, workspaceId);
     const v1 = v1Versions.find((v) => v.version === 1);
     expect(v1, "Expected published v1 before Step 8").toBeTruthy();
@@ -1224,7 +1333,8 @@ test("OntoFoundry full-flow E2E (Steps 1-6 + Step 8 LAN IP)", async ({ page, bro
     await waitForConversationRunComplete(page, convA, beforeCompleteA, {
       timeoutMs: 5 * 60 * 1000,
       autoApprovePlan: false,
-      autoAnswerQuestions: true,
+      questionReplies: questionReplies.editSessionA,
+      questionCards,
     });
     const detailA = await fetchSessionDetail(page, cfg.base_url, workspaceId, sessionAId);
     sessionATopicId = String(detailA.dataagent_topic_id ?? "");
@@ -1291,7 +1401,8 @@ test("OntoFoundry full-flow E2E (Steps 1-6 + Step 8 LAN IP)", async ({ page, bro
       await waitForConversationRunComplete(lanPage, lanConv, beforeCompleteB, {
         timeoutMs: 5 * 60 * 1000,
         autoApprovePlan: false,
-        autoAnswerQuestions: true,
+        questionReplies: questionReplies.editSessionB,
+        questionCards,
       });
 
       const detailB = await fetchSessionDetail(lanPage, cfg.lan_url, workspaceId, lanSessionId);
