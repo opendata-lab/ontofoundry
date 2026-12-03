@@ -6,7 +6,6 @@ import type {
   ImportSource,
   ImportConfirm,
   ImportConfirmed,
-  ImportCompletionRequest,
   Assets,
   TableRows,
   OntologySearchKind,
@@ -616,8 +615,6 @@ export const importApi = {
   get: (workspaceId: string, source: ImportSource) => request<ImportPreview>(importPath(workspaceId, source.adapter, source.report_id)),
   confirm: (workspaceId: string, adapter: string, importId: string, body: ImportConfirm) =>
     request<ImportConfirmed>(`${importPath(workspaceId, adapter, importId)}/confirm`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
-  complete: (workspaceId: string, source: ImportSource, body: ImportCompletionRequest) =>
-    request<ImportConfirmed>(`${importPath(workspaceId, source.adapter, source.report_id)}/completions`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
 };
 
 export const exportApi = {

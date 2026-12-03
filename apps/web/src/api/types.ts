@@ -1207,16 +1207,25 @@ export type TranslationReportData = {
   counts: Record<string, number>;
   issues: TranslationIssue[];
 };
-export type ImportCompletion = {
-  issue_id: UUID;
-  message: string;
-  original: string | null;
+export type ImportElementSource = {
+  material_id: UUID;
+  material_sha256: SHA256;
+  filename: string;
   source_path: string;
-  source_locator: TranslationIssue["source_locator"];
-  kind: "count_dataset" | "dataset_metadata" | "source_definition";
-  dataset?: Dataset | null;
-  datasets: { id: UUID; name: string }[];
-  status: "available" | "proposed" | "accepted";
+  locator: { line_start: number; line_end: number };
+  quote: string;
+};
+export type ImportConfirmed = {
+  session_id: UUID;
+  report_id: UUID;
+  written_count: number;
+  issues: {
+    code: string;
+    message: string;
+    path?: string | null;
+    element_id?: string | null;
+    category?: string;
+  }[];
 };
 export type ImportProvenance = {
   material_id?: UUID | null;
@@ -1228,7 +1237,6 @@ export type ImportProvenance = {
   quote?: string | null;
   message?: string | null;
 };
-export type ImportConfirmed = { session_id: UUID; batch_id: UUID; report_id: UUID };
 export type ImportPreview = {
   import_id: UUID;
   adapter: string;
@@ -1241,23 +1249,13 @@ export type ImportPreview = {
   base_version_id: UUID | null;
   proposal_summary: { create: number; update: number; unchanged: number; blocked: { target_id: UUID; reason: string }[] };
   id_map: Record<UUID, UUID>;
-  current_blocked: { target_id: UUID; reason: string }[];
+  element_sources?: Record<UUID, ImportElementSource>;
   document_error: boolean;
-  completion: ImportCompletion[];
   confirmed: ImportConfirmed | null;
   /** Optional per-element provenance map derived by the import backend. */
   element_provenance?: Record<UUID, ImportProvenance[]>;
 };
 export type ImportConfirm = { content_sha256: SHA256; expected_current_version_id: UUID | null; idempotency_key: string };
-export type ImportCompletionRequest = {
-  issue_id: UUID;
-  expected_session_revision: number;
-  expected_draft_sha256: SHA256;
-  idempotency_key: string;
-  dataset_id?: UUID | null;
-  definition?: Record<string, unknown> | null;
-  dataset?: Dataset | null;
-};
 
 export type ExportPreview = {
   version_id: UUID;

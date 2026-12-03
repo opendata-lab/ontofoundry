@@ -13,7 +13,7 @@ from ontofoundry_api.services.import_matching import (
     match_import,
     rewrite_import_ids,
 )
-from ontofoundry_api.services.import_proposals import build_import_batch
+from ontofoundry_api.services.imports import import_change_ops
 
 WS = UUID("22222222-2222-4222-8222-222222222222")
 
@@ -95,12 +95,9 @@ def test_native_name_swap_is_atomic_and_rewrites_external_rule_literal_safely():
     result = build_candidate_graph(CoreDraft.model_validate(base), source, native=True)
     assert not result.blocked
     assert result.model.rules[0].expression == "beta.label <> 'alpha.label'"
-    batch = build_import_batch(
-        base, result.changes, batch_id=str(uuid4()), lookup=lambda _: None
-    )
-    changed = {i.target_id: i for i in batch.items}
-    assert changed[alpha["id"]].atomic_group_id == changed[beta["id"]].atomic_group_id
-    assert changed[alpha["id"]].atomic_group_id
+    ops = import_change_ops(result.changes, filename="swap.json")
+    assert {op["target_id"] for op in ops} >= {alpha["id"], beta["id"]}
+    assert all(op["operation"] == "patch" for op in ops)
 
 
 def test_kind_conflict_blocks_reverse_closure_but_keeps_independent_import():
@@ -223,11 +220,8 @@ def test_imported_expression_is_resolved_in_its_own_namespace_even_if_text_uncha
     )
     assert not result.blocked
     assert result.model.rules[0].expression == "alpha.code <> 'alpha.code'"
-    batch = build_import_batch(
-        base, result.changes, batch_id=str(uuid4()), lookup=lambda _: None
-    )
     assert (
-        next(i.after for i in batch.items if i.target_kind == "rule")["expression"]
+        next(c["after"] for c in result.changes if c["target_kind"] == "rule")["expression"]
         == "alpha.code <> 'alpha.code'"
     )
 
