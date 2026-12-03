@@ -37,44 +37,75 @@ type StepReport = {
 };
 
 type QuestionReply = { topic: RegExp; label: string; reason: string };
-type QuestionDecision = { question: string; chosen: string | null; reason: string };
+type FreeTextFallback = { text: string; reason: string };
+type QuestionPolicy = {
+  options: readonly QuestionReply[];
+  freeText?: FreeTextFallback;
+};
+type QuestionDecision = {
+  question: string;
+  chosen: string | null;
+  other?: string;
+  source: "option_match" | "free_text_fallback" | "blocked" | "auto_timeout";
+  reply_text: string | null;
+  reason: string;
+};
 type QuestionCardReport = {
   status: "answered" | "blocked";
+  source?: "option_match" | "free_text_fallback" | "mixed" | "blocked" | "auto_timeout";
   questions: QuestionDecision[];
 };
 
-const descriptionReplies: QuestionReply[] = [
-  {
-    topic: /说明|description/i,
-    label: "仅修改指定对象的说明",
-    reason: "用户已指定对象、字段和说明原文。",
+const descriptionPolicy: QuestionPolicy = {
+  options: [
+    {
+      topic: /说明|description/i,
+      label: "仅修改指定对象的说明",
+      reason: "用户已指定对象、字段和说明原文。",
+    },
+  ],
+  freeText: {
+    text: "只修改指定对象类型的说明字段为要求原文，不要修改任何其他字段或元素。",
+    reason: "选项未精确匹配，按用例预设文字答复：仅更新指定对象说明。",
   },
-];
+};
 
 const questionReplies = {
-  modelFromMaterial: [
-    {
-      topic: /建模|材料|口径/,
-      label: "仅按材料建模",
-      reason: "用户已要求建立有材料依据的本体定义及业务指标。",
+  modelFromMaterial: {
+    options: [
+      {
+        topic: /建模|材料|口径/,
+        label: "仅按材料建模",
+        reason: "用户已要求建立有材料依据的本体定义及业务指标。",
+      },
+      {
+        topic: /观测窗口|规则口径|材料外/,
+        label: "暂缓未确认口径",
+        reason: "涉及材料未定义的业务取舍，留待用户确认。",
+      },
+    ],
+    freeText: {
+      text: "按已上传的业务说明材料和已同步数据表建立核心对象、属性、值域、关系、映射和核心业务指标，并附材料证据与行号；材料未定义的新增口径先不做。",
+      reason: "选项未精确匹配，按用例预设文字答复：仅落实材料有依据的本体定义与指标。",
     },
-    {
-      topic: /观测窗口|规则口径|材料外/,
-      label: "暂缓未确认口径",
-      reason: "涉及材料未定义的业务取舍，留待用户确认。",
+  },
+  fixPublishIssues: {
+    options: [
+      {
+        topic: /发布前|阻断|缺失/,
+        label: "仅补齐已核实的缺失项",
+        reason: "用户只授权补齐发布阻断项，并要求保留已有核心对象。",
+      },
+    ],
+    freeText: {
+      text: "只补齐导致无法发布的缺失项，保留已有的核心对象、属性、关系和指标定义，不做无关改动。",
+      reason: "选项未精确匹配，按用例预设文字答复：仅修复发布前阻断项。",
     },
-  ],
-  fixPublishIssues: [
-    {
-      topic: /发布前|阻断|缺失/,
-      label: "仅补齐已核实的缺失项",
-      reason: "用户只授权补齐发布阻断项，并要求保留已有核心对象。",
-    },
-  ],
-  editDescription: descriptionReplies,
-  editSessionA: descriptionReplies,
-  editSessionB: descriptionReplies,
-} satisfies Record<string, QuestionReply[]>;
+  },
+  editDescription: descriptionPolicy,
+  editSessionA: descriptionPolicy,
+  editSessionB: descriptionPolicy,
+} satisfies Record<string, QuestionPolicy>;
 
 type UnpublishedChangeItem = {
   target_id: string;
@@ -382,17 +413,22 @@ async function getCompleteCount(page: Page): Promise<number> {
  * Wait for a DataAgent run inside `<dataagent-conversation>` to reach completion.
  * Optionally approves plan cards or answers unexpected question cards if `autoHandleCards` is set.
  */
+type PlannedQuestionAction =
+  | { kind: "option"; buttonIndex: number }
+  | { kind: "other"; text: string };
+
 async function answerQuestionCard(
   card: Locator,
-  replies: readonly QuestionReply[],
+  policy: QuestionPolicy,
   report: QuestionCardReport,
 ): Promise<void> {
   const pager = card.locator(".dac-q-page");
   const previous = card.locator('button.dac-q-icon[aria-label="上一题"]');
   const next = card.locator('button.dac-q-icon[aria-label="下一题"]');
   const buttons = card.locator("button.dac-q-opt");
+  const otherInput = card.locator(".dac-q-other input");
   const total = (await pager.isVisible()) ? Number((await pager.innerText()).split("/")[1]) : 1;
-  const buttonIndices: number[] = [];
+  const actions: PlannedQuestionAction[] = [];
 
   for (let index = 0; index < total; index += 1) {
     if (total > 1) await expect(pager).toHaveText(`${index + 1} / ${total}`);
@@ -407,25 +443,56 @@ async function answerQuestionCard(
       ),
     );
     const matches = labels.flatMap((label, buttonIndex) =>
-      replies
+      policy.options
         .filter((reply) => reply.topic.test(question) && reply.label === label)
         .map((reply) => ({ reply, buttonIndex })),
     );
     if (matches.length === 1 && (await buttons.nth(matches[0].buttonIndex).isEnabled())) {
       const { reply, buttonIndex } = matches[0];
-      report.questions.push({ question, chosen: reply.label, reason: reply.reason });
-      buttonIndices.push(buttonIndex);
+      report.questions.push({
+        question,
+        chosen: reply.label,
+        other: "",
+        source: "option_match",
+        reply_text: reply.label,
+        reason: reply.reason,
+      });
+      actions.push({ kind: "option", buttonIndex });
+    } else if (
+      matches.length === 0 &&
+      policy.freeText &&
+      (await otherInput.isVisible().catch(() => false)) &&
+      (await otherInput.isEnabled().catch(() => false))
+    ) {
+      report.questions.push({
+        question,
+        chosen: null,
+        other: policy.freeText.text,
+        source: "free_text_fallback",
+        reply_text: policy.freeText.text,
+        reason: policy.freeText.reason,
+      });
+      actions.push({ kind: "other", text: policy.freeText.text });
     } else {
-      const reason = matches.length > 1
-        ? "预设答复匹配到多个选项。"
-        : "未找到符合预设答复的可用选项。";
-      report.questions.push({ question, chosen: null, reason });
+      const reason =
+        matches.length > 1
+          ? "预设答复匹配到多个选项。"
+          : "未找到符合预设答复的可用选项，且卡片不支持自由作答。";
+      report.questions.push({
+        question,
+        chosen: null,
+        other: "",
+        source: "blocked",
+        reply_text: null,
+        reason,
+      });
     }
     if (index + 1 < total) await next.click();
   }
 
-  if (buttonIndices.length !== total) {
-    throw new Error("提问卡阻塞，缺少唯一可用的预设答复。");
+  if (actions.length !== total) {
+    report.source = "blocked";
+    throw new Error("提问卡阻塞，缺少唯一可用的预设答复且不支持自由作答。");
   }
 
   // Single-select buttons advance immediately. Inspect every question before clicking any option.
@@ -433,15 +500,27 @@ async function answerQuestionCard(
     await expect(pager).toHaveText(`${index + 1} / ${total}`);
     await previous.click();
   }
-  for (const [index, buttonIndex] of buttonIndices.entries()) {
+  for (const [index, action] of actions.entries()) {
     if (total > 1) await expect(pager).toHaveText(`${index + 1} / ${total}`);
     const submit = card.locator("button.dac-q-next");
-    const isMultiSelect = await submit.isVisible();
-    await buttons.nth(buttonIndex).click();
-    if (isMultiSelect) await submit.click();
+    if (action.kind === "option") {
+      const isMultiSelect = await submit.isVisible();
+      await buttons.nth(action.buttonIndex).click();
+      if (isMultiSelect) await submit.click();
+    } else {
+      await otherInput.fill(action.text);
+      await expect(submit).toBeVisible();
+      await expect(submit).toBeEnabled();
+      await submit.click();
+    }
   }
   await expect(card.locator(".dac-q-summary")).toHaveText(/^已补充 /);
+  const sources = new Set(report.questions.map((q) => q.source));
   report.status = "answered";
+  report.source =
+    sources.size === 1
+      ? (Array.from(sources)[0] as QuestionCardReport["source"])
+      : "mixed";
 }
 
 async function waitForConversationRunComplete(
@@ -451,7 +530,7 @@ async function waitForConversationRunComplete(
   options: {
     timeoutMs: number;
     autoApprovePlan?: boolean;
-    questionReplies: readonly QuestionReply[];
+    questionReplies: QuestionPolicy;
     questionCards: QuestionCardReport[];
     onPlanCard?: () => Promise<void>;
     onQuestionCard?: () => Promise<void>;
@@ -473,8 +552,14 @@ async function waitForConversationRunComplete(
       const questions = await result.locator(".dac-q-result-q").allTextContents();
       options.questionCards.push({
         status: "blocked",
+        source: "auto_timeout",
         questions: (questions.length ? questions : ["已超时的提问卡"]).map((question) => ({
-          question, chosen: null, reason: summary,
+          question,
+          chosen: null,
+          other: "",
+          source: "auto_timeout",
+          reply_text: null,
+          reason: summary,
         })),
       });
       const stop = conv.locator("button.dac-stop");
@@ -522,8 +607,11 @@ async function waitForConversationRunComplete(
         questionCardsHandled += 1;
       } catch (err) {
         for (const question of report.questions) {
-          if (question.chosen === null) continue;
+          if (question.chosen === null && !question.other) continue;
           question.chosen = null;
+          question.other = "";
+          question.reply_text = null;
+          question.source = "blocked";
           question.reason = "整张卡未确认提交。";
         }
         const stop = conv.locator("button.dac-stop");

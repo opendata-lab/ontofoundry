@@ -472,6 +472,7 @@ def test_attachments_forwarded_restored_on_refresh_and_allow_attachment_only_tur
     assert _session_row(client, session["id"]).title == "星湾需求建模"
     assert delivered[0]["content"] == (
         f"[OntoFoundry 会话]\nsession_id: {session['id']}\n"
+        "权限模式: 计划（plan）\n"
         f"本条消息附带材料：\n"
         f"- 《星湾需求.md》（{m1['id']}）\n"
         f"- 《词表（v2）.yaml》（{m2['id']}）\n\n"
@@ -783,15 +784,15 @@ def test_unknown_deliver_failure_preserves_new_topic_for_refresh(client, monkeyp
 
 
 @pytest.mark.parametrize(
-    ("settings", "expected"),
+    ("settings", "expected", "expected_header_line"),
     [
-        ({"permission_mode": "plan"}, "plan"),
-        ({"permission_mode": "acceptEdits"}, "acceptEdits"),
-        (None, "plan"),
+        ({"permission_mode": "plan"}, "plan", "权限模式: 计划（plan）"),
+        ({"permission_mode": "acceptEdits"}, "acceptEdits", "权限模式: 自动写入（acceptEdits）"),
+        (None, "plan", "权限模式: 计划（plan）"),
     ],
 )
 def test_permission_mode_accepts_plan_and_accept_edits_defaulting_to_plan(
-    client, monkeypatch, settings, expected
+    client, monkeypatch, settings, expected, expected_header_line
 ):
     _configure(client)
     session = _create_session(client)
@@ -812,6 +813,12 @@ def test_permission_mode_accepts_plan_and_accept_edits_defaulting_to_plan(
     response = client.post(_endpoint(session["id"]) + "/messages", json=payload)
     assert response.status_code == 202, response.text
     assert delivered[-1]["permission_mode"] == expected
+    assert expected_header_line in delivered[-1]["content"].splitlines()
+    presented = present_messages(
+        [{"sender_type": "user", "content": delivered[-1]["content"]}]
+    )
+    assert presented[0]["content"] == "确认虚构订单范围"
+    assert "权限模式:" not in presented[0]["content"]
 
 
 @pytest.mark.parametrize("bad_mode", ["default", "bypassPermissions", "dontAsk"])

@@ -53,8 +53,11 @@ from ontofoundry_api.domain.canonical import canonical, element_sha256
 from ontofoundry_api.domain.core import (
     CoreDraft,
     DatasetColumn,
+    ExpressionMetric,
     MaterialLink,
     MaterialObject,
+    RatioMetric,
+    SimpleMetric,
 )
 from ontofoundry_api.domain.dependencies import reference_index
 from ontofoundry_api.domain.evidence import (
@@ -81,6 +84,7 @@ from ontofoundry_api.domain.models import (
 )
 from ontofoundry_api.domain.snapshot import draft_sha256
 from ontofoundry_api.domain.validation import (
+    GraphValidationError,
     _action,
     _derived,
     _join,
@@ -130,6 +134,75 @@ def _unfold_groups(items: list[ParsedItem]) -> None:
             item.depends_on = sorted({*item.depends_on, *peers})
 
 
+_METRIC_MODELS = {
+    "simple": SimpleMetric,
+    "ratio": RatioMetric,
+    "expression": ExpressionMetric,
+}
+
+
+def _clean_pydantic_loc(loc: tuple[Any, ...], data: Any, err_type: str = "") -> list[str]:
+    """Keep only segments that index into ``data`` plus a final missing/extra key."""
+    parts: list[str] = []
+    cur = data
+    last = len(loc) - 1
+    for i, seg in enumerate(loc):
+        if (isinstance(cur, dict) and seg in cur) or (
+            isinstance(cur, list) and isinstance(seg, int) and 0 <= seg < len(cur)
+        ):
+            parts.append(str(seg))
+            cur = cur[seg]
+        elif i == last and isinstance(seg, str) and err_type != "value_error":
+            parts.append(seg)
+    return parts
+
+
+def _with_op_index(
+    exc: ServiceError, op_index: int | None, *, scope: str = "fields", path: str = ""
+) -> ServiceError:
+    if op_index is None:
+        return exc
+    raw = exc.details.get("errors")
+    tagged = (
+        [
+            {**e, "op_index": e.get("op_index", op_index), "scope": e.get("scope", scope)}
+            for e in raw
+            if isinstance(e, dict)
+        ]
+        if isinstance(raw, list) and raw
+        else [{"path": path, "op_index": op_index, "scope": scope, "code": exc.code.lower(), "message": str(exc)}]
+    )
+    return ServiceError(
+        str(exc), code=exc.code, status_code=exc.status_code,
+        details={**exc.details, "op_index": op_index, "errors": tagged},
+    )
+
+
+def _validate_element(target_kind: str, after: dict[str, Any]) -> dict[str, Any]:
+    if target_kind == "metric":
+        kind = after.get("kind")
+        model_cls = _METRIC_MODELS.get(kind) if isinstance(kind, str) else None
+        if model_cls is None:
+            msg = f"指标 kind 无效或缺失，合法 kind 为：{'、'.join(_METRIC_MODELS)}"
+            raise ServiceError(
+                msg, code="VALIDATION_FAILED", status_code=422,
+                details={"errors": [{"path": "kind", "message": msg}]},
+            )
+        return model_cls.model_validate(after).model_dump(mode="json")
+    return TypeAdapter(ELEMENT_MODELS[ElementKind(target_kind)]).validate_python(after).model_dump(mode="json")
+
+
+def _extract_target_ids(exc: Exception) -> list[str]:
+    if isinstance(exc, GraphValidationError):
+        return exc.target_ids
+    if isinstance(exc, ValidationError):
+        for err in exc.errors():
+            cause = (err.get("ctx") or {}).get("error")
+            if isinstance(cause, GraphValidationError):
+                return cause.target_ids
+    return []
+
+
 def check_batch_evidence(db, workspace_id, before, candidate, items, lookup) -> None:
     owners: dict[str, str] = {}
     for snapshot in (before, candidate):
@@ -140,14 +213,14 @@ def check_batch_evidence(db, workspace_id, before, candidate, items, lookup) -> 
                 for evidence in element.get("evidence", []):
                     identity = evidence["id"]
                     if identity in seen or (identity in owners and owners[identity] != owner):
-                        raise EvidenceError("EVIDENCE_ID_DUPLICATE", "证据 UUID 不能重复或转移归属")
+                        raise EvidenceError("EVIDENCE_ID_DUPLICATE", "证据 UUID 不能重复或转移归属", element_id=str(owner))
                     seen[identity] = owner
                     owners[identity] = owner
     for item in items:
         for evidence in [*item.evidence, *((item.after or {}).get("evidence", []))]:
             identity = evidence["id"]
             if identity in owners and owners[identity] != item.target_id:
-                raise EvidenceError("EVIDENCE_ID_DUPLICATE", "同一批内的证据 UUID 不能复用于其他目标")
+                raise EvidenceError("EVIDENCE_ID_DUPLICATE", "同一批内的证据 UUID 不能复用于其他目标", element_id=item.target_id)
             owners[identity] = item.target_id
             collision = db.get(InstanceEvidenceRecord, identity)
             if collision and (
@@ -156,9 +229,13 @@ def check_batch_evidence(db, workspace_id, before, candidate, items, lookup) -> 
                 or item.target_kind not in INSTANCE_KINDS
                 or collision.owner_kind != instance_store.OWNERS[item.target_kind]
             ):
-                raise EvidenceError("EVIDENCE_ID_DUPLICATE", "证据 UUID 不能转移到其他实例")
+                raise EvidenceError("EVIDENCE_ID_DUPLICATE", "证据 UUID 不能转移到其他实例", element_id=item.target_id)
             if evidence["kind"] == "material":
-                check_material_evidence(evidence, lookup, "证据")
+                try:
+                    check_material_evidence(evidence, lookup, "证据")
+                except EvidenceError as exc:
+                    exc.element_id = item.target_id
+                    raise
 
 
 def _no_required_rules(model: OntologyDraft, items: list[ParsedItem]) -> None:
@@ -180,7 +257,7 @@ def _no_required_rules(model: OntologyDraft, items: list[ParsedItem]) -> None:
             "候选图校验未通过：" + "；".join(issues),
             code="VALIDATION_FAILED",
             status_code=422,
-            details={"issues": issues, "culprits": culprits},
+            details={"issues": issues, "culprits": culprits, "target_id": next(iter(culprits))},
         )
 
 DRAFT_UNDO_CUTOFF_NAME = "draft_undo"
@@ -359,7 +436,11 @@ def _check_datasets_for_write(
             # Query datasets must still pass read-only SQL validation before a
             # connection is bound, using the explicit or default dialect (fix #7).
             if dataset.source_kind == "query":
-                parse_query(dataset.query_sql, dataset.dialect)
+                try:
+                    parse_query(dataset.query_sql, dataset.dialect)
+                except ServiceError as exc:
+                    exc.details.setdefault("target_id", str(dataset.id))
+                    raise
             issues.append(
                 {
                     "target_kind": "dataset",
@@ -370,12 +451,16 @@ def _check_datasets_for_write(
                 }
             )
             continue
-        source = resolve_dataset(db, workspace_id, dataset, registered=False)
-        if dataset.source_kind == "query":
-            tree = parse_query(dataset.query_sql, source.connection.kind)
-            refs = physical_tables(tree)
-        else:
-            refs = [TableReference(dataset.schema_name, dataset.table_name)]
+        try:
+            source = resolve_dataset(db, workspace_id, dataset, registered=False)
+            if dataset.source_kind == "query":
+                tree = parse_query(dataset.query_sql, source.connection.kind)
+                refs = physical_tables(tree)
+            else:
+                refs = [TableReference(dataset.schema_name, dataset.table_name)]
+        except ServiceError as exc:
+            exc.details.setdefault("target_id", str(dataset.id))
+            raise
         tables: dict[tuple[str, str], dict[str, Any]] = {}
         unsynced = False
         for ref in refs:
@@ -388,11 +473,15 @@ def _check_datasets_for_write(
             )
             if ref.catalog and ref.catalog != source.database:
                 raise DatasetSourceError(
-                    "数据集不能跨连接或数据库引用", code="SOURCE_NOT_REGISTERED"
+                    "数据集不能跨连接或数据库引用",
+                    code="SOURCE_NOT_REGISTERED",
+                    details={"target_id": str(dataset.id)},
                 )
             if schema.lower() in _SYSTEM_SCHEMAS or (allowed and schema not in allowed):
                 raise DatasetSourceError(
-                    "来源不在连接允许的业务范围", code="SOURCE_NOT_REGISTERED"
+                    "来源不在连接允许的业务范围",
+                    code="SOURCE_NOT_REGISTERED",
+                    details={"target_id": str(dataset.id)},
                 )
             snap_key = (source.connection.id, schema)
             if snap_key not in snapshot_tables_cache:
@@ -452,9 +541,16 @@ def _check_datasets_for_write(
                     "string",
                     "integer",
                 }:
+                    msg = "快照日期列不存在，或不是日期类、可按日期排序的文本/整数列"
                     raise DatasetSourceError(
-                        "快照日期列不存在，或不是日期类、可按日期排序的文本/整数列",
+                        msg,
                         code="COLUMN_NOT_FOUND",
+                        details={
+                            "target_id": str(dataset.id),
+                            "errors": [
+                                {"path": "snapshot_date_column", "code": "column_not_found", "message": msg}
+                            ],
+                        },
                     )
             updated = dataset.model_copy(
                 update={"columns": [DatasetColumn.model_validate(c) for c in synced_cols]}
@@ -465,8 +561,12 @@ def _check_datasets_for_write(
     try:
         validate_core_graph(CoreDraft.model_validate(after_defs))
     except ValueError as exc:
+        target_ids = _extract_target_ids(exc)
         raise ServiceError(
-            "定义引用校验失败：" + str(exc), code="VALIDATION_FAILED", status_code=422
+            "定义引用校验失败：" + str(exc),
+            code="VALIDATION_FAILED",
+            status_code=422,
+            details={"target_ids": target_ids} if target_ids else None,
         ) from exc
     return issues
 
@@ -605,14 +705,19 @@ def _parse_ops(
             op = raw if isinstance(raw, DraftChangeOp) else DraftChangeOp.model_validate(raw)
         except ValidationError as exc:
             details = [
-                {"path": ".".join(str(p) for p in err["loc"]), "message": err["msg"]}
+                {
+                    "path": "/".join(_clean_pydantic_loc(err["loc"], raw, str(err.get("type") or ""))),
+                    "op_index": index,
+                    "scope": "op",
+                    "message": err["msg"],
+                }
                 for err in exc.errors()[:10]
             ]
             raise ServiceError(
                 f"第 {index + 1} 项修改格式无效：{exc}",
                 code="VALIDATION_FAILED",
                 status_code=422,
-                details={"errors": details},
+                details={"op_index": index, "errors": details},
             ) from exc
         parsed_ops.append(op)
 
@@ -737,19 +842,18 @@ def _parse_ops(
             return value
 
         after: dict[str, Any] | None = None
-        if op.operation == "create":
-            raw_after = deepcopy(op.fields)
-            raw_after["id"] = targets[n]
-            _validate_container_shapes(op.target_kind, raw_after)
-            after = walk_references(op.target_kind, raw_after, resolve)
-        elif op.operation == "patch":
-            merged = {**deepcopy(befores[n]), **deepcopy(op.fields)}
-            merged["id"] = targets[n]
-            _validate_container_shapes(op.target_kind, merged)
-            after = walk_references(op.target_kind, merged, resolve)
-
-        if after is not None:
-            try:
+        try:
+            if op.operation == "create":
+                raw_after = deepcopy(op.fields)
+                raw_after["id"] = targets[n]
+                _validate_container_shapes(op.target_kind, raw_after)
+                after = walk_references(op.target_kind, raw_after, resolve)
+            elif op.operation == "patch":
+                merged = {**deepcopy(befores[n]), **deepcopy(op.fields)}
+                merged["id"] = targets[n]
+                _validate_container_shapes(op.target_kind, merged)
+                after = walk_references(op.target_kind, merged, resolve)
+            if after is not None:
                 _prepare_evidence(
                     targets[n],
                     befores[n],
@@ -759,28 +863,33 @@ def _parse_ops(
                     now=now,
                     preserve_manual_evidence=preserve_manual_evidence,
                 )
-                after = (
-                    TypeAdapter(ELEMENT_MODELS[ElementKind(op.target_kind)])
-                    .validate_python(after)
-                    .model_dump(mode="json")
-                )
-            except EvidenceError as exc:
-                raise ServiceError(str(exc), code=exc.code, status_code=422) from exc
-            except ValidationError as exc:
-                details = [
-                    {"path": ".".join(str(p) for p in err["loc"]), "message": err["msg"]}
-                    for err in exc.errors()[:10]
-                ]
-                raise ServiceError(
-                    f"元素校验失败：{exc}",
-                    code="VALIDATION_FAILED",
-                    status_code=422,
-                    details={"errors": details},
-                ) from exc
-            except ValueError as exc:
-                raise ServiceError(
-                    f"元素校验失败：{exc}", code="VALIDATION_FAILED", status_code=422
-                ) from exc
+                after = _validate_element(op.target_kind, after)
+        except EvidenceError as exc:
+            raise _with_op_index(
+                ServiceError(str(exc), code=exc.code, status_code=422), n, path="evidence"
+            ) from exc
+        except ValidationError as exc:
+            details = [
+                {
+                    "path": "/".join(_clean_pydantic_loc(err["loc"], after, str(err.get("type") or ""))),
+                    "op_index": n,
+                    "scope": "fields",
+                    "message": err["msg"],
+                }
+                for err in exc.errors()[:10]
+            ]
+            raise ServiceError(
+                f"元素校验失败：{exc}",
+                code="VALIDATION_FAILED",
+                status_code=422,
+                details={"op_index": n, "errors": details},
+            ) from exc
+        except ServiceError as exc:
+            raise _with_op_index(exc, n) from exc
+        except ValueError as exc:
+            raise _with_op_index(
+                ServiceError(f"元素校验失败：{exc}", code="VALIDATION_FAILED", status_code=422), n
+            ) from exc
 
         if op.operation == "patch" and canonical(befores[n]) == canonical(after):
             noops.append(
@@ -1059,6 +1168,7 @@ def apply_changes(
         instance_entries = {e["target_id"]: e for e in baseline.get("items", [])}
         lookup = material_lookup(db, resolved_settings, workspace_id)
 
+        op_index_by_target_id: dict[str, int] = {}
         try:
             items, _noops = _parse_ops(
                 ops,
@@ -1076,6 +1186,7 @@ def apply_changes(
                     "notices": [],
                     "session_revision": locked.revision,
                 }
+            op_index_by_target_id = {item.target_id: item.ordinal for item in items}
             if atomic_group_all and len(items) > 1:
                 group = str(uuid4())
                 for item in items:
@@ -1266,16 +1377,29 @@ def apply_changes(
         except EvidenceError as exc:
             if commit:
                 db.rollback()
-            raise ServiceError(str(exc), code=exc.code, status_code=422) from exc
-        except ServiceError:
+            op_idx = op_index_by_target_id.get(exc.element_id) if exc.element_id else None
+            raise _with_op_index(
+                ServiceError(str(exc), code=exc.code, status_code=422), op_idx, path="evidence"
+            ) from exc
+        except ServiceError as exc:
             if commit:
                 db.rollback()
+            if exc.details.get("op_index") is None:
+                cands = [*(exc.details.get("target_ids") or ()), exc.details.get("target_id")]
+                op_idx = next((op_index_by_target_id[t] for t in cands if t in op_index_by_target_id), None)
+                if op_idx is not None:
+                    raise _with_op_index(exc, op_idx) from exc
             raise
         except (ValidationError, ValueError) as exc:
             if commit:
                 db.rollback()
-            raise ServiceError(
-                "候选图校验未通过：" + str(exc), code="VALIDATION_FAILED", status_code=422
+            op_idx = next(
+                (op_index_by_target_id[t] for t in _extract_target_ids(exc) if t in op_index_by_target_id),
+                None,
+            )
+            raise _with_op_index(
+                ServiceError("候选图校验未通过：" + str(exc), code="VALIDATION_FAILED", status_code=422),
+                op_idx,
             ) from exc
         except Exception:
             if commit:

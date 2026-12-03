@@ -1858,44 +1858,72 @@ def _infer_op_error_path(
     return default_path
 
 
+_BRACKET_INDEX_RE = re.compile(r"\[(\d+)\]")
+_INTERNAL_ERROR_KEYS = frozenset({"op_index", "target_id", "target_ids"})
+
+
 def _normalize_write_error(
     exc: ServiceError,
     *,
     default_path: str,
     ops: Sequence[DraftChangeOp] | None = None,
+    op_prefixes: Sequence[str] | None = None,
 ) -> ServiceError:
     """Ensure non-fatal business write errors carry JSON-Pointer field paths."""
     if exc.status_code in (401, 403) or exc.status_code >= 500:
         return exc
     err_code = exc.code.lower()
     raw_errors = exc.details.get("errors")
+    default_op = exc.details.get("op_index")
+    if not isinstance(default_op, int) or isinstance(default_op, bool):
+        default_op = None
+
+    def _build_path(raw_path: str, op_index: int | None, scope: str) -> str:
+        if raw_path.startswith("/"):
+            return raw_path
+        rel = "/".join(
+            p for p in _BRACKET_INDEX_RE.sub(r"/\1", raw_path.strip()).replace(".", "/").split("/") if p
+        )
+        if op_index is not None:
+            if op_prefixes is not None and 0 <= op_index < len(op_prefixes):
+                base = op_prefixes[op_index]
+                return f"{base}/{rel}" if rel else base
+            if default_path == "/ops":
+                if scope == "op":
+                    return f"/ops/{op_index}/{rel}" if rel else f"/ops/{op_index}"
+                if ops is not None and 0 <= op_index < len(ops) and ops[op_index].operation == "delete":
+                    return f"/ops/{op_index}/target_id"
+                return f"/ops/{op_index}/fields/{rel}" if rel else f"/ops/{op_index}/fields"
+        if rel:
+            return f"{default_path}/{rel}"
+        return _infer_op_error_path(exc, default_path=default_path, ops=ops)
+
     normalized_errors: list[dict[str, str]] = []
     if isinstance(raw_errors, list) and raw_errors:
         for entry in raw_errors:
             if not isinstance(entry, dict):
                 continue
-            raw_path = str(entry.get("path") or "").strip()
-            if not raw_path:
-                path = default_path
-            elif raw_path.startswith("/"):
-                path = raw_path
-            else:
-                path = f"{default_path}/{raw_path.replace('.', '/')}"
+            entry_op = entry.get("op_index")
+            op_idx = entry_op if isinstance(entry_op, int) and not isinstance(entry_op, bool) else default_op
             normalized_errors.append(
                 {
-                    "path": path,
+                    "path": _build_path(
+                        str(entry.get("path") or ""), op_idx, str(entry.get("scope") or "fields")
+                    ),
                     "code": str(entry.get("code") or err_code),
                     "message": str(entry.get("message") or str(exc)),
                 }
             )
     if not normalized_errors:
-        path = _infer_op_error_path(exc, default_path=default_path, ops=ops)
-        normalized_errors = [{"path": path, "code": err_code, "message": str(exc)}]
+        normalized_errors = [
+            {"path": _build_path("", default_op, "fields"), "code": err_code, "message": str(exc)}
+        ]
+    public_details = {k: v for k, v in exc.details.items() if k not in _INTERNAL_ERROR_KEYS}
     return ServiceError(
         str(exc),
         code=exc.code,
         status_code=exc.status_code,
-        details={**exc.details, "errors": normalized_errors},
+        details={**public_details, "errors": normalized_errors},
     )
 
 
@@ -2257,6 +2285,7 @@ def _add_objects_from_tables(
     # 2. Expand value_types and their IN (...) constraint rules.
     unique_tables = list(unique_tables_map.values())
     ops: list[DraftChangeOp] = []
+    op_prefixes: list[str] = []
     bound_vt_by_obj_col: dict[tuple[int, str], tuple[str, str]] = {}
     vt_records: list[dict[str, Any]] = []
 
@@ -2374,6 +2403,7 @@ def _add_objects_from_tables(
                 fields=vt_fields,
             )
         )
+        op_prefixes.append(f"/value_types/{vt_idx}")
         rule_name = f"{vt.name[:233]}_values"
         ops.append(
             DraftChangeOp(
@@ -2390,6 +2420,7 @@ def _add_objects_from_tables(
                 },
             )
         )
+        op_prefixes.append(f"/value_types/{vt_idx}")
         for pair in targets:
             bound_vt_by_obj_col[pair] = (vt_ref, base_kind)
         vt_records.append(
@@ -2460,6 +2491,7 @@ def _add_objects_from_tables(
                 fields=obj_fields,
             )
         )
+        op_prefixes.append(f"/objects/{obj_idx}")
 
         mapping_fields: dict[str, dict[str, Any]] = {}
         prop_name_to_ref: dict[str, str] = {}
@@ -2587,6 +2619,7 @@ def _add_objects_from_tables(
                     fields=prop_fields,
                 )
             )
+            op_prefixes.append(f"/objects/{obj_idx}/properties/{col}")
             mapping_fields[prop_name] = {
                 "kind": "column",
                 "source_id": "main",
@@ -2655,6 +2688,7 @@ def _add_objects_from_tables(
                         fields=ds_fields,
                     )
                 )
+                op_prefixes.append(f"/objects/{obj_idx}")
                 ds_entry = (ds_ref, True)
             shared_ds_ref_or_id[tkey] = ds_entry
 
@@ -2682,6 +2716,7 @@ def _add_objects_from_tables(
                 },
             )
         )
+        op_prefixes.append(f"/objects/{obj_idx}")
         object_records.append(
             {
                 "name": spec.name,
@@ -2712,7 +2747,9 @@ def _add_objects_from_tables(
             actor_kind="agent",
         )
     except ServiceError as exc:
-        raise _normalize_write_error(exc, default_path="/objects") from exc
+        raise _normalize_write_error(
+            exc, default_path="/objects", ops=ops, op_prefixes=op_prefixes
+        ) from exc
 
     id_by_ref = {
         entry["client_ref"]: entry["target_id"]

@@ -38,6 +38,49 @@ PATCH_EXAMPLE = {
     ],
 }
 
+METRIC_CREATE_EXAMPLES = {
+    "simple": {
+        "session_id": "当前会话ID",
+        "ops": [{
+            "operation": "create", "target_kind": "metric",
+            "fields": {
+                "name": "fiction_order_amount_sum", "display_name": "虚构订单总额",
+                "kind": "simple", "dataset_id": "11111111-1111-4111-8111-111111111111",
+                "aggregation": "sum",
+                "measure": {"dataset_id": "11111111-1111-4111-8111-111111111111", "column": "order_amount"},
+            },
+        }],
+    },
+    "ratio": {
+        "session_id": "当前会话ID",
+        "ops": [{
+            "operation": "create", "target_kind": "metric",
+            "fields": {
+                "name": "fiction_order_paid_rate", "display_name": "虚构订单支付率",
+                "kind": "ratio",
+                "numerator_id": "22222222-2222-4222-8222-222222222222",
+                "denominator_id": "33333333-3333-4333-8333-333333333333",
+            },
+        }],
+    },
+    "expression": {
+        "session_id": "当前会话ID",
+        "ops": [{
+            "operation": "create", "target_kind": "metric",
+            "fields": {
+                "name": "fiction_high_value_orders", "display_name": "虚构高价值订单数",
+                "kind": "expression", "dataset_id": "11111111-1111-4111-8111-111111111111",
+                "expression": "COUNT_DISTINCT(CASE WHEN order_amount >= 100 THEN order_id END)",
+            },
+        }],
+    },
+}
+
+MATERIAL_EVIDENCE_EXAMPLE = {
+    "kind": "material", "material_id": "材料ID",
+    "locator": {"line_start": 1, "line_end": 3}, "quote": "材料原文摘录",
+}
+
 TOOLS = {
     "list_changes": ToolSpec(
         "查看未发布修改",
@@ -85,8 +128,17 @@ TOOLS = {
         "create 必填 fields，可省略 target_id；patch 必填 target_id（UUID）和 fields，只改传入字段；"
         "delete 必填 target_id，不传 fields。仅改一个对象的说明示例（使用自己的会话和对象 ID）："
         + json.dumps(PATCH_EXAMPLE, ensure_ascii=False)
+        + "。新建指标必须声明 kind（simple / ratio / expression），最小示例："
+        + "simple（aggregation='count' 时省略 measure）："
+        + json.dumps(METRIC_CREATE_EXAMPLES["simple"], ensure_ascii=False)
+        + "；ratio（仅填 numerator_id 与 denominator_id，不填 dataset_id）："
+        + json.dumps(METRIC_CREATE_EXAMPLES["ratio"], ensure_ascii=False)
+        + "；expression："
+        + json.dumps(METRIC_CREATE_EXAMPLES["expression"], ensure_ascii=False)
         + "。同一调用内可用 {client_ref} 引用本批新建元素，跨调用使用返回的 target_id。"
-        "对话口述事实可附 {kind: 'manual', note: '...'} 人工担保证据，作者与时间由平台写入。"
+        "材料证据最小示例（quote 与 locator 同级，不在 locator 内）："
+        + json.dumps(MATERIAL_EVIDENCE_EXAMPLE, ensure_ascii=False)
+        + "。对话口述事实可附 {kind: 'manual', note: '...'} 人工担保证据，作者与时间由平台写入。"
         "结构错误整次拒绝（isError=false 并附字段级 errors）；完整性问题随 issues 返回",
         read_only=False,
         destructive=False,

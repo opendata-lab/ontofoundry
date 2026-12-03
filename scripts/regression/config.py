@@ -29,6 +29,12 @@ class QuestionReply:
     reason: str
 
 
+@dataclass(frozen=True)
+class FreeTextReply:
+    text: str
+    reason: str
+
+
 # Match a question topic and an explicit option label, independent of recommendation or order.
 CASE_QUESTION_REPLIES: dict[str, tuple[QuestionReply, ...]] = {
     "arch164": (
@@ -52,6 +58,36 @@ CASE_QUESTION_REPLIES: dict[str, tuple[QuestionReply, ...]] = {
     ),
     "beyond_truncation": (
         QuestionReply("建模", "仅对目标表建模", "用户只授权对指定快照表建模。"),
+    ),
+}
+
+# Natural-language fallback used when a question card supports free text (`other`)
+# and none of the model's ad-hoc option labels match `CASE_QUESTION_REPLIES`.
+CASE_FREE_TEXT_REPLIES: dict[str, FreeTextReply] = {
+    "arch164": FreeTextReply(
+        text="有表结构或材料依据的补全直接做（包括数据集快照日期列、已有关系的物理连接 data_join）；"
+        "需要新增外键属性、将关系重化成新对象、补建观测或滚动事实映射、以及将约束规则升级为值类型的改动先不做，保持原样。",
+        reason="选项未精确匹配，按用例预设文字答复：执行有依据的快照列与物理连接补全，暂缓新增元素与口径变更。",
+    ),
+    "pure_qa": FreeTextReply(
+        text="只回答诊断结论，不要做任何修改、不要提交任何写入或改动草稿。",
+        reason="选项未精确匹配，按用例预设文字答复：本用例只读诊断，不授权写入。",
+    ),
+    "edit_single_description": FreeTextReply(
+        text="只修改指定对象类型的说明字段为要求原文，不要修改任何其他字段、属性、关系、数据集或映射。",
+        reason="选项未精确匹配，按用例预设文字答复：仅更新指定对象的说明字段。",
+    ),
+    "olap_no_pk": FreeTextReply(
+        text="按已同步表结构建立对象类型、属性、数据集和单表映射；该表没有 DDL 主键，逻辑键保持留空待确认，不要编造业务键。",
+        reason="选项未精确匹配，按用例预设文字答复：按表结构建模，逻辑键留空待确认。",
+    ),
+    "doris_v2_v3_types": FreeTextReply(
+        text="按已同步表结构建立对象类型、全部列属性、数据集和单表映射，如实映射各列物理类型，不做额外扩展。",
+        reason="选项未精确匹配，按用例预设文字答复：按同步表结构完整建模。",
+    ),
+    "beyond_truncation": FreeTextReply(
+        text="只针对提示中指定的目标快照表建立对象、全部列属性、数据集与单表映射并设置快照日期列，不对其他表建模。",
+        reason="选项未精确匹配，按用例预设文字答复：仅对指定目标表建模并标注快照日期列。",
     ),
 }
 

@@ -339,6 +339,11 @@ class DataAgentClient:
 
 
 SESSION_HEADER_MARK = "[OntoFoundry 会话]"
+PERMISSION_MODE_HEADER_PREFIX = "权限模式:"
+PERMISSION_MODE_LABELS: dict[str, str] = {
+    "plan": "计划",
+    "acceptEdits": "自动写入",
+}
 ATTACHMENT_HEADER_MARK = "本条消息附带材料："
 USER_MESSAGE_MARK = "[用户消息]\n"
 _ATTACHMENT_LINE_RE = re.compile(r"^-\s*《(.+)》（([^（）\s]+)）\s*$")
@@ -353,10 +358,17 @@ def build_turn_prompt(
     content: str,
     *,
     session_id: str,
+    permission_mode: str = "plan",
     attachments: list[dict[str, str]] | None = None,
 ) -> str:
-    """Wrap a user turn with the session id and attached material references."""
-    lines = [SESSION_HEADER_MARK, f"session_id: {session_id}"]
+    """Wrap a user turn with session id, permission mode, and attached material references."""
+    mode_key = (permission_mode or "plan").strip() or "plan"
+    mode_label = PERMISSION_MODE_LABELS.get(mode_key, mode_key)
+    lines = [
+        SESSION_HEADER_MARK,
+        f"session_id: {session_id}",
+        f"{PERMISSION_MODE_HEADER_PREFIX} {mode_label}（{mode_key}）",
+    ]
     if attachments:
         lines.append(ATTACHMENT_HEADER_MARK)
         for item in attachments:

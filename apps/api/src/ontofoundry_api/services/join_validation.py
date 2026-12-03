@@ -16,23 +16,26 @@ def validate_source_columns(draft):
     objects = {o["id"]: o for o in draft["object_types"]}
     mappings = {m["type_id"]: m for m in draft["mappings"]}
 
-    def columns(dataset_id, names):
+    def columns(dataset_id, names, target_id):
         dataset = datasets.get(dataset_id)
         if dataset is None or not dataset.get("columns"):
             return
         known = {c["name"] for c in dataset["columns"]}
         if any(name not in known for name in names):
             raise ServiceError(
-                "声明的来源列不存在", code="JOIN_COLUMN_NOT_FOUND", status_code=422
+                "声明的来源列不存在",
+                code="JOIN_COLUMN_NOT_FOUND",
+                status_code=422,
+                details={"target_id": str(target_id)},
             )
 
-    def join(value):
+    def join(value, target_id):
         if value and value["kind"] == "mapping_table":
-            columns(value["dataset_id"], value["source_columns"] + value["target_columns"])
+            columns(value["dataset_id"], value["source_columns"] + value["target_columns"], target_id)
 
     for dataset in datasets.values():
         if dataset.get("snapshot_date_column"):
-            columns(dataset["id"], [dataset["snapshot_date_column"]])
+            columns(dataset["id"], [dataset["snapshot_date_column"]], dataset["id"])
     for mapping in draft["mappings"]:
         sources, visited, current = {}, set(), mapping["type_id"]
         chain = []
@@ -46,14 +49,14 @@ def validate_source_columns(draft):
                 sources = {}
             sources.update({s["id"]: s for s in ancestor["sources"]})
         for source in mapping["sources"]:
-            columns(source["dataset_id"], source["key_columns"])
+            columns(source["dataset_id"], source["key_columns"], mapping["id"])
         for field in mapping["fields"].values():
             if field["kind"] == "column" and field["source_id"] in sources:
-                columns(sources[field["source_id"]]["dataset_id"], [field["column"]])
+                columns(sources[field["source_id"]]["dataset_id"], [field["column"]], mapping["id"])
         for value in mapping.get("inherited_link_bindings", {}).values():
-            join(value)
+            join(value, mapping["id"])
     for link in draft["link_types"]:
-        join(link.get("data_join"))
+        join(link.get("data_join"), link["id"])
 
 
 def datasets_to_check(before, after):

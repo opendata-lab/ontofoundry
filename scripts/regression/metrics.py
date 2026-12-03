@@ -1398,7 +1398,9 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             if card.get("cancel_failed"):
                 lines.append("  - 取消任务失败，详见本地进度日志。")
             for question in card["questions"]:
-                chosen = question["chosen"] or "未提交"
-                lines.append(f"  - {question['question']} → {chosen}。{question['reason']}")
+                reply = question.get("reply_text") or question.get("chosen") or question.get("other") or "未提交"
+                source = question.get("source")
+                source_note = f"（{source}）" if source else ""
+                lines.append(f"  - {question['question']} → {reply}{source_note}。{question['reason']}")
     lines.append("")
     return "\n".join(lines)

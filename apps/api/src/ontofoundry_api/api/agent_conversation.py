@@ -519,12 +519,13 @@ async def send_message(
                 )
                 title_db.commit()
 
+        permission_mode = body.settings.permission_mode or "plan"
         prompt = build_turn_prompt(
             body.content,
             session_id=session_id,
+            permission_mode=permission_mode,
             attachments=attachment_refs,
         )
-        permission_mode = body.settings.permission_mode or "plan"
         try:
             submitted = await dataagent.deliver(
                 topic_id=topic_id,

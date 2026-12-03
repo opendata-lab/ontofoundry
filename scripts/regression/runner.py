@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from .config import CASE_QUESTION_REPLIES, RegressionConfig
+from .config import CASE_FREE_TEXT_REPLIES, CASE_QUESTION_REPLIES, RegressionConfig
 from .doris_fixtures import (
     BEYOND_TRUNCATION_TABLE,
     DELIVERY_TICKET_TABLE,
@@ -68,8 +68,36 @@ _SAFE_CODE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 _RECOMMENDATION_SUFFIX = re.compile(r"\s*[（(](推荐|recommended)[）)]\s*$", re.IGNORECASE)
 
 
-def _match_question_replies(case_name: str, questions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+_FREE_TEXT_FLAG_KEYS: tuple[str, ...] = (
+    "allow_other",
+    "allowOther",
+    "allow_free_text",
+    "allowFreeText",
+    "free_text",
+    "freeText",
+    "allow_custom",
+    "allowCustom",
+)
+
+
+def _supports_free_text(node: dict[str, Any] | None) -> bool:
+    """DataAgent question_request cards accept free text (`other`) unless explicitly disabled."""
+    if not isinstance(node, dict):
+        return True
+    for key in _FREE_TEXT_FLAG_KEYS:
+        if node.get(key) is False:
+            return False
+    return True
+
+
+def _match_question_replies(
+    case_name: str,
+    questions: list[dict[str, Any]],
+    *,
+    allow_free_text: bool = True,
+) -> list[dict[str, Any]]:
     replies = CASE_QUESTION_REPLIES[case_name]
+    free_reply = CASE_FREE_TEXT_REPLIES.get(case_name)
     decisions = []
     for question in questions:
         header = question.get("header") or ""
@@ -82,15 +110,50 @@ def _match_question_replies(case_name: str, questions: list[dict[str, Any]]) -> 
             for label in labels
             if _RECOMMENDATION_SUFFIX.sub("", label).strip() == reply.label
         ]
+        topics = [reply.topic for reply in replies if reply.topic in header or reply.topic in prompt]
+        fallback_topic = "、".join(dict.fromkeys(topics)) or "未预设问题"
         if prompt and len(matches) == 1:
             reply, label = matches[0]
-            topic, reason = reply.topic, reply.reason
+            decisions.append({
+                "question": prompt,
+                "header": header,
+                "topic": reply.topic,
+                "chosen": label,
+                "other": "",
+                "source": "option_match",
+                "reply_text": label,
+                "reason": reply.reason,
+            })
+        elif prompt and len(matches) == 0 and allow_free_text and _supports_free_text(question) and free_reply is not None:
+            decisions.append({
+                "question": prompt,
+                "header": header,
+                "topic": fallback_topic,
+                "chosen": None,
+                "other": free_reply.text,
+                "source": "free_text_fallback",
+                "reply_text": free_reply.text,
+                "reason": free_reply.reason,
+            })
         else:
-            label = None
-            topics = [reply.topic for reply in replies if reply.topic in header or reply.topic in prompt]
-            topic = "、".join(dict.fromkeys(topics)) or "未预设问题"
-            reason = "预设答复匹配到多个选项。" if len(matches) > 1 else "未找到符合预设答复的选项。"
-        decisions.append({"question": prompt, "header": header, "topic": topic, "chosen": label, "reason": reason})
+            if len(matches) > 1:
+                reason = "预设答复匹配到多个选项。"
+            elif not (allow_free_text and _supports_free_text(question)):
+                reason = "未找到符合预设答复的选项，且卡片不支持自由作答。"
+            elif free_reply is None:
+                reason = "未找到符合预设答复的选项，且该用例未配置自由文字答复。"
+            else:
+                reason = "未找到符合预设答复的选项。"
+            decisions.append({
+                "question": prompt,
+                "header": header,
+                "topic": fallback_topic,
+                "chosen": None,
+                "other": "",
+                "source": "blocked",
+                "reply_text": None,
+                "reason": reason,
+            })
     return decisions
 
 
@@ -1147,13 +1210,19 @@ class RegressionRunner:
                     if btype == "question_request":
                         if block.get("answered") and block.get("source") != "auto_timeout":
                             continue
-                        questions = _match_question_replies(case_name, block.get("questions") or [])
+                        questions = _match_question_replies(
+                            case_name,
+                            block.get("questions") or [],
+                            allow_free_text=_supports_free_text(block),
+                        )
                         deadline_answer = block.get("source") == "auto_timeout"
                         card = {"kind": "question", "request_id": req_id, "questions": questions}
                         cards_log.append(card)
-                        if deadline_answer or not questions or any(q["chosen"] is None for q in questions):
+                        unanswered = any(q["chosen"] is None and not q.get("other") for q in questions)
+                        if deadline_answer or not questions or unanswered:
                             blocked = True
                             card["status"] = "blocked"
+                            card["source"] = "auto_timeout" if deadline_answer else "blocked"
                             card["reason"] = (
                                 "提问卡超时，由上游自动处理。" if deadline_answer else "整张卡没有可提交的预设答复。"
                             )
@@ -1162,9 +1231,12 @@ class RegressionRunner:
                             for question in questions:
                                 if deadline_answer:
                                     question["reason"] = card["reason"]
-                                elif question["chosen"] is not None:
-                                    question["reason"] = "同卡有问题缺少唯一预设答复，整张卡未提交。"
+                                elif question["chosen"] is not None or question.get("other"):
+                                    question["reason"] = "同卡有问题缺少可用预设答复，整张卡未提交。"
                                 question["chosen"] = None
+                                question["other"] = ""
+                                question["reply_text"] = None
+                                question["source"] = "auto_timeout" if deadline_answer else "blocked"
                             self.log(case_name, "Blocked on a question card; see the card report")
                             break
                         api.request(
@@ -1173,14 +1245,25 @@ class RegressionRunner:
                                 "task_id": tid,
                                 "request_id": req_id,
                                 "kind": "question",
-                                "payload": {"answers": [
-                                    {"question": q["question"], "selected": [q["chosen"]]} for q in questions
-                                ]},
+                                "payload": {
+                                    "answers": [
+                                        {
+                                            "header": q["header"],
+                                            "question": q["question"],
+                                            "selected": [q["chosen"]] if q["chosen"] is not None else [],
+                                            "other": q.get("other") or "",
+                                            "skipped": False,
+                                        }
+                                        for q in questions
+                                    ]
+                                },
                             },
                         )
                         answered_ids.add(req_id)
+                        sources = {q["source"] for q in questions}
                         card["status"] = "answered"
-                        self.log(case_name, "Answered a question card using the case policy")
+                        card["source"] = next(iter(sources)) if len(sources) == 1 else "mixed"
+                        self.log(case_name, f"Answered a question card ({card['source']})")
                     elif btype in {"permission_request", "plan_approval"} and not block.get("answered"):
                         api.request(
                             sp + "/agent-conversation/interactions",
@@ -1334,10 +1417,18 @@ class RegressionRunner:
                 {
                     "request_id": card["request_id"],
                     "status": card["status"],
+                    "source": card.get("source"),
                     "reason": card.get("reason"),
                     "cancel_failed": card.get("cancel_failed", False),
                     "questions": [
-                        {"question": q["topic"], "chosen": q["chosen"], "reason": q["reason"]}
+                        {
+                            "question": q["topic"],
+                            "chosen": q["chosen"],
+                            "other": q.get("other") or "",
+                            "source": q.get("source"),
+                            "reply_text": q.get("reply_text"),
+                            "reason": q["reason"],
+                        }
                         for q in card["questions"]
                     ],
                 }

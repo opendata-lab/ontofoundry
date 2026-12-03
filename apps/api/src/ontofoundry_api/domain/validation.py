@@ -48,15 +48,25 @@ from ontofoundry_api.domain.graph import DraftIndex, draft_index
 class GraphValidationError(ValueError):
     """Domain error; HTTP/service translation belongs at the caller boundary."""
 
-    def __init__(self, message: str, *, path: str = "", code: str = "invalid_core_graph"):
+    def __init__(
+        self,
+        message: str,
+        *,
+        path: str = "",
+        code: str = "invalid_core_graph",
+        target_ids: list[str] | None = None,
+    ):
         self.code = code
         self.path = path
+        self.target_ids = list(target_ids or [])
         super().__init__(f"{path}: {message}" if path else message)
 
 
-def _require(ok: bool, message: str) -> None:
+def _require(ok: bool, message: str, *target_ids: object) -> None:
     if not ok:
-        raise GraphValidationError(message)
+        raise GraphValidationError(
+            message, target_ids=[str(i) for i in target_ids if i is not None]
+        )
 
 
 def physical_value_kind(physical_type: str | None) -> ValueKind | None:
@@ -167,15 +177,19 @@ def metric_value_kind(
 
 
 def _names(items, label, *, technical=True):
-    names = [
-        item.name.casefold()
-        if technical
-        else unicodedata.normalize("NFKC", item.name).strip()
-        for item in items
-    ]
+    seen: dict[str, list[str]] = {}
+    for item in items:
+        key = (
+            item.name.casefold()
+            if technical
+            else unicodedata.normalize("NFKC", item.name).strip()
+        )
+        seen.setdefault(key, []).append(str(item.id))
+    dups = [tid for ids in seen.values() if len(ids) > 1 for tid in ids]
     _require(
-        len(names) == len(set(names)),
+        not dups,
         f"{label}英文标识重复（含继承）" if technical else f"{label}名称重复",
+        *dups,
     )
 
 
@@ -259,31 +273,38 @@ class _Problems:
 
     def __init__(self) -> None:
         self.found: list[str] = []
+        self.target_ids: list[str] = []
 
-    def check(self, label: str, check, *args, **kwargs) -> None:
+    def check(self, label: str, check, *args, target_id=None, **kwargs) -> None:
         try:
             check(*args, **kwargs)
         except ValueError as exc:
             self.found.append(f"{label}：{exc}")
+            if target_id is not None:
+                self.target_ids.append(str(target_id))
 
     def raise_any(self) -> None:
         if self.found:
             shown = self.found[: self.LIMIT]
             more = len(self.found) - len(shown)
             raise GraphValidationError(
-                "；".join(shown) + (f"；另有 {more} 处" if more else "")
+                "；".join(shown) + (f"；另有 {more} 处" if more else ""),
+                target_ids=self.target_ids[: self.LIMIT],
             )
 
 
 def _mappings(draft: CoreDraft, index: DraftIndex, problems: _Problems):
     by_type: dict[UUID, DataMapping] = {}
     for mapping in draft.mappings:
-        _require(mapping.type_id in index.objects, "映射对象不存在")
-        _require(mapping.type_id not in by_type, "每个对象只能有一个映射")
+        _require(mapping.type_id in index.objects, "映射对象不存在", mapping.id, mapping.type_id)
+        _require(mapping.type_id not in by_type, "每个对象只能有一个映射", mapping.id)
         by_type[mapping.type_id] = mapping
     for mapping in draft.mappings:
         obj = index.objects[mapping.type_id]
-        problems.check(f"对象 {obj.name} 的映射", _mapping, draft, index, by_type, mapping, obj)
+        problems.check(
+            f"对象 {obj.name} 的映射", _mapping, draft, index, by_type, mapping, obj,
+            target_id=mapping.id,
+        )
 
 
 def _mapping(draft, index, by_type, mapping, obj):
@@ -354,6 +375,7 @@ def _value_types(draft: CoreDraft, index: DraftIndex) -> None:
         _require(
             value_type.name.casefold() not in RESERVED_NAMES,
             f"值类型英文标识不能使用内置类型名：{value_type.name}",
+            value_type.id,
         )
     for prop in draft.properties:
         if prop.value_type_id is None:
@@ -362,14 +384,18 @@ def _value_types(draft: CoreDraft, index: DraftIndex) -> None:
         _require(
             value_type is not None,
             f"属性 {prop.name} 引用的值类型不存在，请先改绑或一并保留值类型",
+            prop.id,
+            prop.value_type_id,
         )
         _require(
             prop.value_kind == value_type.value_kind,
             f"属性 {prop.name} 的基础类型须与值类型 {value_type.name} 一致（{value_type.value_kind}）",
+            prop.id,
+            value_type.id,
         )
     for rule in draft.rules:
         if rule.owner_kind == RuleOwnerKind.VALUE_TYPE:
-            _require(rule.owner_id in index.value_types, "规则归属的值类型不存在")
+            _require(rule.owner_id in index.value_types, "规则归属的值类型不存在", rule.id, rule.owner_id)
 
 
 def _rule(draft, rule):
@@ -527,17 +553,20 @@ def validate_core_graph(draft: CoreDraft) -> CoreDraft:
             seen = {obj.id}
             current = obj
             while current.extends is not None:
-                _require(current.extends in index.objects, "继承父对象不存在")
-                _require(current.extends not in seen, "继承关系不能成环")
+                _require(current.extends in index.objects, "继承父对象不存在", current.id, current.extends)
+                _require(current.extends not in seen, "继承关系不能成环", obj.id, current.id)
                 seen.add(current.extends)
                 current = index.objects[current.extends]
         _value_types(draft, index)
         for prop in draft.properties:
-            _require(prop.owner_type_id in index.objects, "属性归属对象不存在")
+            _require(prop.owner_type_id in index.objects, "属性归属对象不存在", prop.id, prop.owner_type_id)
         for link in draft.link_types:
             _require(
                 link.source_type_id in index.objects and link.target_type_id in index.objects,
                 "关系端点不存在",
+                link.id,
+                link.source_type_id,
+                link.target_type_id,
             )
         problems = _Problems()
         for obj in draft.object_types:
@@ -547,34 +576,37 @@ def validate_core_graph(draft: CoreDraft) -> CoreDraft:
                 _require(
                     obj.title_property_id in {p.id for p in props},
                     "标题属性必须属于本对象或祖先",
+                    obj.id,
+                    obj.title_property_id,
                 )
             identifiers = index.identifier(obj.id)
             if len(identifiers) == 1:
-                _require(identifiers[0].unique, "单属性标识必须声明 unique")
+                _require(identifiers[0].unique, "单属性标识必须声明 unique", identifiers[0].id, obj.id)
             if obj.extends and index.identifier(obj.extends):
                 _require(
                     not any(p.identifier and p.owner_type_id == obj.id for p in props),
                     "子对象不能增加已有父标识",
+                    obj.id,
                 )
             if obj.derived_by:
-                problems.check(f"对象 {obj.name} 的派生条件", _derived, draft, index, obj)
+                problems.check(f"对象 {obj.name} 的派生条件", _derived, draft, index, obj, target_id=obj.id)
         rule_keys = set()
         for rule in draft.rules:
             key = (rule.owner_kind, rule.owner_id, rule.name.casefold())
-            _require(key not in rule_keys, "同一归属下规则英文标识重复")
+            _require(key not in rule_keys, "同一归属下规则英文标识重复", rule.id)
             rule_keys.add(key)
-            problems.check(f"规则 {rule.name}", _rule, draft, rule)
+            problems.check(f"规则 {rule.name}", _rule, draft, rule, target_id=rule.id)
         _mappings(draft, index, problems)
         for link in draft.link_types:
             if link.data_join is not None:
-                problems.check(f"关系 {link.name}", _join, draft, index, link, link.data_join)
+                problems.check(f"关系 {link.name}", _join, draft, index, link, link.data_join, target_id=link.id)
         for dataset in draft.datasets:
-            problems.check(f"数据集 {dataset.name}", _dataset, index, dataset)
+            problems.check(f"数据集 {dataset.name}", _dataset, index, dataset, target_id=dataset.id)
         metrics = {metric.id: metric for metric in draft.metrics}
         for metric in draft.metrics:
-            problems.check(f"指标 {metric.name}", _metric, draft, index, metrics, metric)
+            problems.check(f"指标 {metric.name}", _metric, draft, index, metrics, metric, target_id=metric.id)
         for action in draft.actions:
-            problems.check(f"动作 {action.name}", _action, index, action)
+            problems.check(f"动作 {action.name}", _action, index, action, target_id=action.id)
         problems.raise_any()
     finally:
         if not had_index:
