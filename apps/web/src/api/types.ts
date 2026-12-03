@@ -417,9 +417,6 @@ export type ElementChange = {
   after: CoreElement | null;
 };
 
-/** @deprecated Unified single conversation mode (MM-11); retained for legacy payload compatibility until phase 3 cleanup. */
-export type SessionMode = "model" | "chat";
-
 export type DraftIssueCategory = "structure" | "completeness" | "dataset" | "instance";
 export type DraftIssue = {
   code: string;
@@ -443,30 +440,16 @@ export type ModelingSession = {
   draft: Draft;
   draft_sha256: SHA256;
   base_version_sha256: SHA256;
-  pending_proposal_count: number;
   unpublished_change_count: number;
-  latest_batch_id: UUID | null;
   base_diff: ElementChange[];
   graph: Omit<TypeGraph, "version_id"> & { version_id: UUID | "" };
-  material_ids: string[];
-  table_scope: "all" | "selected";
-  /** Registered tables selected when table_scope is selected. */
-  linked_tables?: LinkedTable[];
   /** The user the DataAgent conversation belongs to; only they send in it. */
   created_by: UUID;
-  /** @deprecated Legacy session mode column; removed in phase 3 cleanup. */
-  mode?: SessionMode;
   task_status: string;
   task_detail: string;
   dataagent_topic_id: string | null;
   dataagent_task_id: string | null;
-  dataagent_task_mode?: string | null;
-  dataagent_run_token?: string | null;
-  uploaded_material_ids?: string[];
-  last_result_task_id?: string | null;
-  result_state?: string;
   result_warnings?: string[];
-  result_claimed_at?: ISOTime | null;
   updated_at: ISOTime;
   validation?: ValidationReport;
   /** Non-blocking completeness issues returned by human element saves (MM-02). */
@@ -533,10 +516,6 @@ export type ElementSaveKind = "object_type" | "link_type" | "metric" | "dataset"
 export type SessionSettingsPatch = {
   revision: number;
   title?: string | null;
-  material_ids?: string[] | null;
-  table_scope?: "all" | "selected" | null;
-  linked_tables?: LinkedTable[] | null;
-  mode?: SessionMode | null;
 };
 
 export type SessionElementSavePreview = {
@@ -553,97 +532,9 @@ export type SessionElementSaveImpact = {
 };
 export type SessionElementSaveResult = ModelingSession;
 
-/** @deprecated Workspace save contract, retained until the frontend migration. */
-export type ElementSave = {
-  target_kind: ElementSaveKind;
-  target_id: UUID;
-  expected_current_version_id: UUID | null;
-  session_id?: UUID | null;
-  expected_session_revision?: number | null;
-  draft: Draft;
-  affected_items?: AffectedItem[];
-};
-export type ElementSaveImpact = {
-  current_version_id: UUID | null;
-  session_revision: number | null;
-  affected_items: (AffectedItem & { reason: string })[];
-};
-export type ElementSaveResult = {
-  version: VersionSummary;
-  draft: Draft;
-  session: ModelingSession | null;
-};
+// --- change history & unpublished changes ---------------------------------
 
-// --- proposals ------------------------------------------------------------
-
-/** superseded: replaced by a merged batch when the agent revised pending proposals (history only). */
-export type ProposalStatus = "pending" | "accepted" | "rejected" | "superseded";
 export type EvidenceView = Evidence & { material_name?: string; material_archived?: boolean };
-export type DuplicateCandidate = {
-  id: UUID;
-  type_id: UUID;
-  display_text: string;
-  expected_target_hash: SHA256;
-};
-export type ProposalItem = {
-  source_diagnostics?: DatasetDiagnostic[];
-  /** What must change before this proposal can be accepted; derived on read. */
-  acceptance_issues?: string[];
-  id: UUID;
-  batch_id: UUID;
-  ordinal: number;
-  client_ref: string | null;
-  operation: "create" | "update" | "delete";
-  target_kind: TargetKind;
-  target_id: UUID;
-  display_name: string;
-  owner_label: string | null;
-  before: CoreElement | null;
-  after: CoreElement | null;
-  field_changes: FieldChange[];
-  evidence: EvidenceView[];
-  reason: string;
-  depends_on: UUID[];
-  dependency_group: UUID[];
-  atomic_group_id: UUID | null;
-  duplicate_candidates: DuplicateCandidate[];
-  /** Existing definitions of the same kind a new definition may duplicate (read-only hint). */
-  similar_definitions?: { id: UUID; kind: TargetKind; display_name: string | null; name: string; match: { by: string; text: string } }[];
-  /** Where a declared rule (required) differs from the synced source column (nullable). */
-  physical_differences?: { path: string; declared: string; observed: string; column: string; table: string; schema: string | null; connection_name: string; observed_at: ISOTime | null }[];
-  status: ProposalStatus;
-  stored_status: ProposalStatus;
-  status_reason: string;
-  accepted_revision: number | null;
-  decided_at: ISOTime | null;
-};
-export type ProposalBatch = {
-  producer?: { kind?: string; adapter?: string; report_id?: UUID; issue_id?: UUID };
-  id: UUID;
-  status: "available";
-  read_only: boolean;
-  created_at: ISOTime;
-  source_session_revision: number;
-  base_version_id: UUID | null;
-  /** Superseded items are history and not counted. */
-  counts: Record<"pending" | "accepted" | "rejected", number>;
-  error: { code: string; message: string } | null;
-};
-export type ProposalBatchDetail = ProposalBatch & { items: ProposalItem[] };
-export type Decision = { proposal_id: UUID; decision: "accept" | "reject" | "restore" | "back_to_pending" };
-export type DecisionResult = {
-  session: ModelingSession;
-  /** Every item the decision changed; triggered_by names the item a cascade came from. */
-  results: { proposal_id: UUID; status: ProposalStatus; reason?: string; triggered_by?: UUID | null }[];
-  validation: ValidationReport;
-};
-export type FactProposalRevision = {
-  expected_session_revision: number;
-  target_id: UUID;
-  expected_target_hash: SHA256;
-  after: MaterialObject;
-  reason?: string;
-};
 
 export type ChangeActorKind = "human" | "agent" | "import";
 export type ChangeSubject = "proposal" | "draft" | "version";
@@ -659,13 +550,6 @@ export type ChangeAction =
   | "updated"
   | "removed"
   | "published";
-
-export type ProposalChangeSnapshot = {
-  status: string;
-  operation: "create" | "update" | "delete";
-  before: CoreElement | null;
-  after: CoreElement | null;
-};
 
 export type ChangeEvent = {
   id: UUID;
@@ -1273,16 +1157,6 @@ export type DatasetCheckResult = { valid: boolean; diagnostics: DatasetDiagnosti
 export type DatasetPreview = { columns: DatasetColumn[]; items: Record<string, unknown>[]; limit: number };
 export type SyncJob = { id: string; connection_id: string; schema_name: string; scope: "all" | "selected"; state: "queued" | "running" | "succeeded" | "partial_failed" | "failed" | "interrupted"; total: number | null; processed: number; available: number; failed: number; error: string | null; duration_ms: number; batches: { id: string; ordinal: number; state: string; attempt: number; duration_ms: number; error: string | null; tables: string[]; results: { table_name: string; state: string; error?: string }[] }[] };
 
-/** A synced table in data management that a modeling session may use. */
-export type LinkedTable = { connection_id: string; schema_name: string; table_name: string };
-export type RegisteredTable = LinkedTable & {
-  observed_at: string | null;
-  connection_name: string;
-  kind: string;
-  comment: string;
-  column_count: number;
-  datasets: { id: string; name: string; display_name?: string | null }[];
-};
 export type ConnectionReference = {
   type: "dataset" | "dataset_proposal" | "linked_table";
   name: string;
@@ -1305,25 +1179,6 @@ export type CatalogPage = VersionEnvelope & { items: CatalogItem[]; counts: Reco
 /** This target closure is incomplete and must never be submitted as a save baseline. */
 export type ElementProjection = VersionEnvelope & { representation: "element-1"; complete: false; model: Omit<Draft, "material_objects" | "material_links"> };
 export type DocumentContext = VersionEnvelope & Pick<Draft, "material_objects" | "material_links">;
-export type ProposalSubmitResponse = {
-  passed: boolean;
-  errors: { code: string; message: string }[];
-  warnings: { code: string; message: string }[];
-  reviewable_count: number;
-  batch_id: UUID | null;
-  repair_used: number;
-  repair_limit: number;
-};
-
-export type NoChangeRequest = {
-  reason?: string;
-};
-
-export type NoChangeResponse = {
-  passed: boolean;
-  errors: { code: string; message: string }[];
-  detail: string;
-};
 
 // --- external-agent gateway: tokens, feedback, audit ----------------------
 

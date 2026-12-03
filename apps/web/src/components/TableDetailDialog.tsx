@@ -30,12 +30,11 @@ export function TableDetailDialog({ workspaceId, connectionId, schema, table, ca
       .catch((e: Error) => { if (live) setImpactError(e.message); });
     return () => { live = false; };
   }, [tab, impact, workspaceId, connectionId, schema, table.name]);
-  // Opens a new modeling session with this table linked; the user says what to adjust (SC-02).
+  // Opens a new modeling session for this table; the user says what to adjust (SC-02, MM-09).
   const startModeling = async () => {
     setStarting(true);
     try {
       const session = await modelingApi.create(workspaceId, `结构变化：${table.name}`);
-      await modelingApi.updateSettings(session, { linked_tables: [{ connection_id: connectionId, schema_name: schema, table_name: table.name }] });
       onClose();
       navigate(`/workspaces/${workspaceId}/builder?session=${session.id}`);
     } catch (e) {

@@ -45,7 +45,6 @@ beforeEach(() => {
       if (url.pathname.endsWith("/assets/rows")) return reply({ columns: ["id"], items: [{ id: 42 }], limit: 100 });
       return reply({ connection_id: "c", items: [table(schema)], changes: [], status: "ready" });
     }
-    if (url.pathname.endsWith("/registered-tables")) return reply({ items: schemas.map((s) => ({ connection_id: "c", connection_name: "虚构服务", schema_name: s, table_name: "fiction_orders", column_count: 1, datasets: [] })) });
     if (url.pathname.endsWith("/datasets/validate")) return reply({ valid: true, columns: [{ name: "id", physical_type: "integer" }], diagnostics: [], referenced_tables: [] });
     if (url.pathname.endsWith("/datasets/preview")) return reply({ columns: [{ name: "id", physical_type: "integer" }], items: [{ id: 42 }], limit: 20 });
     throw new Error(`Unexpected request: ${method} ${path}`);
