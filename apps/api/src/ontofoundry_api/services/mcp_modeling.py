@@ -654,6 +654,7 @@ def _list_review_items(db, ctx, args, settings, cursor_context):
         items = [
             item for item in items
             if item["target_id"] == args.element_id
+            or args.element_id in item["basis"].get("link_type_ids", ())
             or any(
                 dataset["id"] == args.element_id
                 for dataset in item["basis"].get("datasets", {}).values()

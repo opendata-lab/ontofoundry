@@ -7,6 +7,12 @@
 - 开工时，中大型变更先按 AGENTS.md 写 `design/` 和 `plans/`，并在这里附链接。
 - 做完后移到文末“已完成”，保留结果链接。
 
+## `mapping_table` 物理连接类型改名评估
+
+- **现状**（2026-12-03）：`link_type.data_join.kind = "mapping_table"` 同时用于多对一/一对一（复用源表本身作映射表）和多对多（使用独立关系表），但 `mapping_table` 名称容易被误解为只用于多对多独立关系表。
+- **要做**：考虑改为更中性的名称（涉及核心契约 `contracts/`、Pydantic 模型、前端类型、历史快照兼容与 Ossie 导入导出，后续再做）。
+- **来源**：用户 2026-12-03 讨论（本体建模不需要外键属性、多对一/一对一直接用源表作 `mapping_table`）。
+
 ## MCP 全种类真实线缆传输预算与 JSON-RPC 封装计费
 
 现状：`apps/api/src/ontofoundry_api/services/mcp_ontology.py` 的共享 `page()` 与最终响应上限（`120,000` 字节）只计量 `structuredContent`，未计入 `apps/api/src/ontofoundry_api/api/mcp_rpc.py::tool_result` 中重复序列化并二次转义的 `content[].text`；同时外层 JSON-RPC 响应在工具预算检查后才拼入请求 `id`。实测（2026-11-27，PR #126 复核）：

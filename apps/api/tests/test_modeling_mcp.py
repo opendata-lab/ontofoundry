@@ -469,7 +469,7 @@ def test_list_changes_filters_publish_boundary_and_pagination(mcp_client):
     assert bad_cur["structuredContent"]["errors"][0]["path"] == "/cursor"
 
 
-@pytest.mark.parametrize("resolution", ["patch", "delete"])
+@pytest.mark.parametrize("resolution", ["patch", "mapping_table", "delete"])
 def test_list_changes_review_tracks_import_gaps_and_snapshot_candidates(mcp_client, resolution):
     orders = dataset(
         "fiction_orders",
@@ -543,11 +543,36 @@ def test_list_changes_review_tracks_import_gaps_and_snapshot_candidates(mcp_clie
     assert cursor is None
     physical = review["physical_relationship"]
     assert physical["target_kind"] == "dataset" and physical["target_id"] == source_ds["id"]
-    assert physical["basis"]["datasets"]["from"]["physical_columns"] == ["shop_code"]
-    assert physical["basis"]["datasets"]["to"]["id"] == target_ds["id"]
+    assert physical["basis"]["datasets"]["from"] == {
+        "id": source_ds["id"],
+        "schema_name": "fiction_review",
+        "table_name": "fiction_orders",
+        "physical_columns": ["shop_code"],
+    }
+    assert physical["basis"]["datasets"]["to"] == {
+        "id": target_ds["id"],
+        "schema_name": "fiction_review",
+        "table_name": "fiction_shops",
+        "physical_columns": ["code"],
+    }
+    assert physical["basis"]["link_type_ids"] == [link["id"]]
     assert physical["basis"]["source_locator"]["line_start"] > 0
     binding = review["relationship_binding"]
     assert binding["target_kind"] == "link_type" and binding["target_id"] == link["id"]
+    assert binding["basis"]["link_type_id"] == link["id"]
+    assert binding["basis"]["datasets"]["from"] == {
+        "id": source_ds["id"],
+        "schema_name": "fiction_review",
+        "table_name": "fiction_orders",
+        "source_columns": ["code"],
+        "physical_columns": ["shop_code"],
+    }
+    assert binding["basis"]["datasets"]["to"] == {
+        "id": target_ds["id"],
+        "schema_name": "fiction_review",
+        "table_name": "fiction_shops",
+        "physical_columns": ["code"],
+    }
     assert binding["basis"]["material_id"] == preview["material_id"]
     candidate = review["snapshot_date_candidate"]
     assert candidate["target_kind"] == "dataset" and candidate["target_id"] == source_ds["id"]
@@ -557,7 +582,9 @@ def test_list_changes_review_tracks_import_gaps_and_snapshot_candidates(mcp_clie
         {"name": "received_at", "physical_type": "DATETIMEV2(3)", "comment": "登记时间"},
     ]
     scoped = _call(mcp_client, "list_changes", {**query, "element_id": target_ds["id"]})
-    assert scoped["structuredContent"]["review_items"] == [physical]
+    assert scoped["structuredContent"]["review_items"] == [physical, binding]
+    scoped_link = _call(mcp_client, "list_changes", {**query, "element_id": link["id"]})
+    assert scoped_link["structuredContent"]["review_items"] == [physical, binding]
     other_session = create_session(mcp_client)
     unrelated = _call(mcp_client, "list_changes", {**query, "session_id": other_session["id"]})
     assert unrelated["structuredContent"]["review_items"] == []
@@ -576,6 +603,25 @@ def test_list_changes_review_tracks_import_gaps_and_snapshot_candidates(mcp_clie
                     "kind": "direct",
                     "source_property_ids": [source_prop["id"]],
                     "target_property_ids": [target_prop["id"]],
+                }},
+            },
+            {
+                "operation": "patch", "target_kind": "dataset", "target_id": source_ds["id"],
+                "fields": {"connection_id": conn_id, "snapshot_date_column": "as_of"},
+            },
+        ]
+    elif resolution == "mapping_table":
+        target_prop = next(p for p in df["properties"] if p["owner_type_id"] == shop["id"] and p["name"] == "code")
+        ops = [
+            {
+                "operation": "patch", "target_kind": "link_type", "target_id": link["id"],
+                "fields": {"data_join": {
+                    "kind": "mapping_table",
+                    "dataset_id": source_ds["id"],
+                    "source_columns": ["code"],
+                    "target_columns": ["shop_code"],
+                    "source_key": {"kind": "mapping_key"},
+                    "target_key": {"kind": "properties", "property_ids": [target_prop["id"]]},
                 }},
             },
             {
@@ -3743,11 +3789,13 @@ def test_apply_changes_metric_errors_validate_only_declared_kind_without_pydanti
 
 def test_apply_changes_description_provides_valid_metric_and_evidence_examples(mcp_client):
     from ontofoundry_api.api.mcp_modeling import (
+        LINK_DATA_JOIN_PATCH_EXAMPLE,
         MATERIAL_EVIDENCE_EXAMPLE,
         METRIC_CREATE_EXAMPLES,
     )
     from ontofoundry_api.domain.core import (
         ExpressionMetric,
+        MappingTableJoin,
         MaterialEvidence,
         RatioMetric,
         SimpleMetric,
@@ -3760,6 +3808,113 @@ def test_apply_changes_description_provides_valid_metric_and_evidence_examples(m
     tool = listed["apply_changes"]
     description = tool["description"]
     validator = Draft202012Validator(tool["inputSchema"])
+
+    assert json.dumps(LINK_DATA_JOIN_PATCH_EXAMPLE, ensure_ascii=False) in description
+    validator.validate(LINK_DATA_JOIN_PATCH_EXAMPLE)
+    join_op, = LINK_DATA_JOIN_PATCH_EXAMPLE["ops"]
+    assert join_op["operation"] == "patch"
+    assert join_op["target_kind"] == "link_type"
+    MappingTableJoin.model_validate(join_op["fields"]["data_join"])
+
+    # Execute the documented mapping_table patch shape against a live session where
+    # the source object has no foreign-key property and reuses its own source table.
+    session = create_session(mcp_client)
+    conn_id = _seed_tables(
+        mcp_client,
+        "虚构订单库",
+        "mysql",
+        "fiction_join",
+        [
+            {
+                "name": "fiction_orders",
+                "primary_key": ["order_id"],
+                "columns": [
+                    {"name": "order_id", "type": "VARCHAR(32)", "nullable": False},
+                    {"name": "customer_code", "type": "VARCHAR(32)", "nullable": True},
+                ],
+            },
+            {
+                "name": "fiction_customers",
+                "primary_key": ["customer_code"],
+                "columns": [
+                    {"name": "customer_code", "type": "VARCHAR(32)", "nullable": False},
+                    {"name": "customer_name", "type": "VARCHAR(64)", "nullable": False},
+                ],
+            },
+        ],
+    )
+    setup_ops = [
+        {"operation": "create", "target_kind": "object_type", "client_ref": "ord", "fields": {"name": "fiction_order_ex"}},
+        {"operation": "create", "target_kind": "object_type", "client_ref": "cust", "fields": {"name": "fiction_customer_ex"}},
+        {
+            "operation": "create", "target_kind": "property", "client_ref": "ord_id",
+            "fields": {"owner_type_id": {"client_ref": "ord"}, "name": "order_id", "value_kind": "string", "required": True, "identifier": True, "unique": True},
+        },
+        {
+            "operation": "create", "target_kind": "property", "client_ref": "cust_code",
+            "fields": {"owner_type_id": {"client_ref": "cust"}, "name": "customer_code", "value_kind": "string", "required": True, "identifier": True, "unique": True},
+        },
+        {
+            "operation": "create", "target_kind": "dataset", "client_ref": "ord_ds",
+            "fields": {
+                "name": "fiction_orders_ds",
+                "source_kind": "table",
+                "connection_id": conn_id,
+                "schema_name": "fiction_join",
+                "table_name": "fiction_orders",
+                "columns": [{"name": "order_id"}, {"name": "customer_code"}],
+            },
+        },
+        {
+            "operation": "create", "target_kind": "dataset", "client_ref": "cust_ds",
+            "fields": {
+                "name": "fiction_customers_ds",
+                "source_kind": "table",
+                "connection_id": conn_id,
+                "schema_name": "fiction_join",
+                "table_name": "fiction_customers",
+                "columns": [{"name": "customer_code"}, {"name": "customer_name"}],
+            },
+        },
+        {
+            "operation": "create", "target_kind": "mapping",
+            "fields": {
+                "type_id": {"client_ref": "ord"},
+                "binding_mode": "independent",
+                "sources": [{"id": "main", "dataset_id": {"client_ref": "ord_ds"}, "key_columns": ["order_id"]}],
+                "fields": {"order_id": {"kind": "column", "source_id": "main", "column": "order_id"}},
+            },
+        },
+        {
+            "operation": "create", "target_kind": "mapping",
+            "fields": {
+                "type_id": {"client_ref": "cust"},
+                "binding_mode": "independent",
+                "sources": [{"id": "main", "dataset_id": {"client_ref": "cust_ds"}, "key_columns": ["customer_code"]}],
+                "fields": {"customer_code": {"kind": "column", "source_id": "main", "column": "customer_code"}},
+            },
+        },
+        {
+            "operation": "create", "target_kind": "link_type", "client_ref": "ord_cust",
+            "fields": {
+                "name": "belongs_to_customer",
+                "source_type_id": {"client_ref": "ord"},
+                "target_type_id": {"client_ref": "cust"},
+                "multiplicity": "many_to_one",
+            },
+        },
+    ]
+    created = _call(mcp_client, "apply_changes", {"session_id": session["id"], "ops": setup_ops})["structuredContent"]
+    assert created["ok"], created
+    created_by_ref = {w["client_ref"]: w["target_id"] for w in created["written"] if w.get("client_ref")}
+    live_patch = deepcopy(LINK_DATA_JOIN_PATCH_EXAMPLE)
+    live_patch["session_id"] = session["id"]
+    live_patch["ops"][0]["target_id"] = created_by_ref["ord_cust"]
+    live_patch["ops"][0]["fields"]["data_join"]["dataset_id"] = created_by_ref["ord_ds"]
+    patched = _call(mcp_client, "apply_changes", live_patch)["structuredContent"]
+    assert patched["ok"], patched
+    saved_link = _call(mcp_client, "get_element", {"session_id": session["id"], "id": created_by_ref["ord_cust"]})["structuredContent"]
+    assert saved_link["definition"]["data_join"] == live_patch["ops"][0]["fields"]["data_join"]
 
     metric_models = {
         "simple": SimpleMetric,

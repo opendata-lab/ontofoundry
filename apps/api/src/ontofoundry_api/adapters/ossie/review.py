@@ -122,6 +122,74 @@ def _bound_relations(draft: CoreDraft) -> set:
     return keys
 
 
+def _dataset_ref(current, identity: UUID, columns: list[str] | None) -> dict:
+    dataset = current.datasets[identity]
+    return {
+        "id": identity,
+        "schema_name": dataset.schema_name,
+        "table_name": dataset.table_name,
+        "physical_columns": columns,
+    }
+
+
+def _om_expressions(om) -> list:
+    if not isinstance(om, dict):
+        return []
+    expressions = []
+    if "expression" in om:
+        expressions.append(om["expression"])
+    for ref in om.get("referent_mappings", []):
+        if isinstance(ref, dict):
+            expressions.extend(_om_expressions(ref.get("object_mapping") or ref))
+    return expressions
+
+
+def _resolve_om(scope, om, dataset_sources, original, mapped_id, live):
+    expressions = _om_expressions(om)
+    if not expressions:
+        return None
+    dataset_name = None
+    field_names = []
+    for expr in expressions:
+        try:
+            ast = parse_expression(expr)
+        except (ValueError, SqlglotError):
+            return None
+        if not isinstance(ast, exp.Column) or ast.db or not ast.table:
+            return None
+        if dataset_name is None:
+            dataset_name = ast.table
+        elif dataset_name != ast.table:
+            return None
+        field_names.append(ast.name)
+    endpoint = dataset_sources.get((scope, dataset_name))
+    if not endpoint:
+        return None
+    orig_id, raw_dataset = endpoint
+    identity = mapped_id(orig_id)
+    if not live(identity):
+        return None
+    columns = _physical_columns(
+        raw_dataset, original.datasets[UUID(orig_id)], field_names
+    )
+    return identity, columns
+
+
+def _link_mapping_root(parent_raw: dict, path: str) -> dict | None:
+    _, sep, rest = path.partition("/link_mappings/")
+    if not sep:
+        return None
+    try:
+        index = int(rest.split("/", 1)[0])
+        link_mappings = parent_raw.get("link_mappings")
+        if not isinstance(link_mappings, list):
+            return None
+        entry = link_mappings[index]
+    except (ValueError, IndexError):
+        return None
+    return entry.get("object_mapping") if isinstance(entry, dict) else None
+
+
 def review_gaps(report: dict, converted: dict, preview: dict, draft: CoreDraft):
     # Older and current reports keep dropped declarations and their converted
     # endpoints separately. Resolve from the stored source identities so a
@@ -183,6 +251,9 @@ def review_gaps(report: dict, converted: dict, preview: dict, draft: CoreDraft):
     def live(identity):
         return identity in current.elements and str(identity) not in blocked
 
+    resolved = []
+    pr_entries = []
+    rb_entries = []
     for issue in gaps:
         path = issue["source_path"]
         raw = _original(issue)
@@ -210,22 +281,22 @@ def review_gaps(report: dict, converted: dict, preview: dict, draft: CoreDraft):
                 (_, source, left), (_, target, right) = known
                 if _relation_key(source, left, target, right) in bound_relations:
                     continue
-            yield {
+            entry = {
                 "kind": "physical_relationship",
-                "target_kind": "dataset",
-                "target_id": known[0][1],
-                "message": issue["message"],
-                "basis": {
-                    **basis,
-                    "datasets": {
-                        side: {"id": identity, "physical_columns": columns}
-                        for side, identity, columns in known
-                    },
-                },
+                "scope": scope,
+                "issue": issue,
+                "basis": basis,
+                "known": known,
+                "by_side": {side: (identity, columns) for side, identity, columns in known},
+                "link_type_ids": [],
             }
+            resolved.append(entry)
+            pr_entries.append(entry)
         else:
+            scope = path.split("/concept_mappings/")[0]
             parent = sources.get(path.split("/link_mappings/")[0], {})
-            owner = concept_ids.get(_original(parent).get("concept"))
+            parent_raw = _original(parent)
+            owner = concept_ids.get(parent_raw.get("concept"))
             relationship = raw.get("relationship")
             if owner is None or not relationship:
                 continue
@@ -250,12 +321,147 @@ def review_gaps(report: dict, converted: dict, preview: dict, draft: CoreDraft):
             current_owner = mapped_id(owner)
             if current_owner not in current.objects:
                 continue
-            if target_id in resolve_binding(draft, current_owner).link_bindings:
+            source_binding = resolve_binding(draft, current_owner)
+            if target_id in source_binding.link_bindings:
                 continue
+            target_binding = resolve_binding(draft, current.links[target_id].target_type_id)
+            root_ref = _resolve_om(
+                scope,
+                _link_mapping_root(parent_raw, path),
+                dataset_sources,
+                original,
+                mapped_id,
+                live,
+            )
+            child_ref = _resolve_om(
+                scope,
+                raw.get("object_mapping"),
+                dataset_sources,
+                original,
+                mapped_id,
+                live,
+            )
+            entry = {
+                "kind": "relationship_binding",
+                "scope": scope,
+                "issue": issue,
+                "basis": basis,
+                "target_id": target_id,
+                "source_main": source_binding.main,
+                "target_main": target_binding.main,
+                "root_ref": root_ref,
+                "child_ref": child_ref,
+                "pr_to_cols": set(),
+            }
+            resolved.append(entry)
+            rb_entries.append(entry)
+
+    # Cross-link PhysicalRelationship and RelationshipBinding entries from the same
+    # import scope purely by their declared datasets and columns (no inference).
+    for rb in rb_entries:
+        root_ref = rb["root_ref"]
+        child_ref = rb["child_ref"]
+        source_main_id = rb["source_main"].dataset_id if rb["source_main"] else None
+        target_main_id = rb["target_main"].dataset_id if rb["target_main"] else None
+        for pr in pr_entries:
+            if pr["scope"] != rb["scope"]:
+                continue
+            if "from" not in pr["by_side"] or "to" not in pr["by_side"]:
+                continue
+            pr_from_id, pr_from_cols = pr["by_side"]["from"]
+            pr_to_id, pr_to_cols = pr["by_side"]["to"]
+            target_join = bool(
+                child_ref
+                and child_ref[0] == pr_from_id
+                and target_main_id == pr_to_id
+                and child_ref[1]
+                and pr_from_cols
+                and set(child_ref[1]) <= set(pr_from_cols)
+            )
+            source_join = bool(
+                root_ref
+                and root_ref[0] == pr_from_id
+                and source_main_id == pr_to_id
+                and root_ref[1]
+                and pr_from_cols
+                and set(root_ref[1]) <= set(pr_from_cols)
+            )
+            direct_target = bool(
+                root_ref
+                and child_ref
+                and root_ref[0] != child_ref[0]
+                and root_ref[0] == pr_from_id
+                and child_ref[0] == pr_to_id
+                and child_ref[1]
+                and pr_to_cols
+                and set(child_ref[1]) <= set(pr_to_cols)
+            )
+            if target_join or source_join or direct_target:
+                if rb["target_id"] not in pr["link_type_ids"]:
+                    pr["link_type_ids"].append(rb["target_id"])
+                if target_join and pr_to_cols:
+                    rb["pr_to_cols"].add(tuple(pr_to_cols))
+
+    for entry in resolved:
+        if entry["kind"] == "physical_relationship":
+            yield {
+                "kind": "physical_relationship",
+                "target_kind": "dataset",
+                "target_id": entry["known"][0][1],
+                "message": entry["issue"]["message"],
+                "basis": {
+                    **entry["basis"],
+                    "datasets": {
+                        side: _dataset_ref(current, identity, columns)
+                        for side, identity, columns in entry["known"]
+                    },
+                    "link_type_ids": entry["link_type_ids"],
+                },
+            }
+        else:
+            root_ref = entry["root_ref"]
+            child_ref = entry["child_ref"]
+            source_main = entry["source_main"]
+            target_main = entry["target_main"]
+            target_main_id = target_main.dataset_id if target_main else None
+            datasets = {}
+            if root_ref and child_ref and root_ref[0] == child_ref[0]:
+                from_entry = _dataset_ref(current, root_ref[0], child_ref[1])
+                if root_ref[1] is not None:
+                    from_entry["source_columns"] = root_ref[1]
+                datasets["from"] = from_entry
+            elif root_ref:
+                datasets["from"] = _dataset_ref(current, root_ref[0], root_ref[1])
+            elif child_ref and child_ref[0] != target_main_id:
+                datasets["from"] = _dataset_ref(current, child_ref[0], child_ref[1])
+            elif source_main and source_main.dataset_id in current.datasets:
+                datasets["from"] = _dataset_ref(
+                    current,
+                    source_main.dataset_id,
+                    list(source_main.key_columns) or None,
+                )
+            if target_main and target_main_id in current.datasets:
+                if (
+                    child_ref
+                    and child_ref[0] == target_main_id
+                    and (not root_ref or root_ref[0] != target_main_id)
+                ):
+                    to_cols = child_ref[1]
+                elif target_main.key_columns:
+                    to_cols = list(target_main.key_columns)
+                elif len(entry["pr_to_cols"]) == 1:
+                    to_cols = list(next(iter(entry["pr_to_cols"])))
+                else:
+                    to_cols = None
+                datasets["to"] = _dataset_ref(current, target_main_id, to_cols)
             yield {
                 "kind": "relationship_binding",
                 "target_kind": "link_type",
-                "target_id": target_id,
-                "message": issue["message"],
-                "basis": basis,
+                "target_id": entry["target_id"],
+                "message": entry["issue"]["message"],
+                "basis": {
+                    **entry["basis"],
+                    "link_type_id": entry["target_id"],
+                    "datasets": datasets,
+                },
             }

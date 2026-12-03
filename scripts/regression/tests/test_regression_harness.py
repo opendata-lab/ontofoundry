@@ -669,6 +669,8 @@ def test_case_question_card_replies(tmp_path: Path, scenario: str):
         assert [q["source"] for q in card["questions"]] == ["option_match"] * 3
     elif scenario == "free_text_fallback":
         free_text = CASE_FREE_TEXT_REPLIES["arch164"].text
+        assert "新增外键属性" not in free_text
+        assert "有表结构依据的快照列和物理连接直接补" in free_text
         assert api.submitted == [{
             "task_id": "t1", "request_id": "q1", "kind": "question",
             "payload": {"answers": [
