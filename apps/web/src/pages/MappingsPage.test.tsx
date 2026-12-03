@@ -1,11 +1,10 @@
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { catalogApi, modelingApi } from "../api/client";
-import type { Assets, Dataset, SyncJob, ProposalItem } from "../api/types";
+import { catalogApi } from "../api/client";
+import type { Assets, Dataset, SyncJob } from "../api/types";
 import { useState } from "react";
 import { renderWithProviders } from "../test/renderWithProviders";
 import { TableSyncDialog } from "../components/TableSyncDialog";
-import { useSourceIssues } from "../components/proposals/ProposalSourceIssues";
 import { MappingsPage } from "./MappingsPage";
 import { DatasetLocationFields } from "../components/elements/DatasetLocationFields";
 
@@ -14,8 +13,7 @@ const ctx = vi.hoisted(() => ({
 }));
 vi.mock("../hooks/useWorkspaceContext", () => ({ useWorkspaceContext: () => ({ workspace: ctx.workspace, refresh: vi.fn() }) }));
 vi.mock("../hooks/usePageTab", () => ({ usePageTab: vi.fn(), usePageActive: () => true }));
-const { navigate } = vi.hoisted(() => ({ navigate: vi.fn() }));
-vi.mock("react-router-dom", () => ({ useSearchParams: () => [new URLSearchParams()], useNavigate: () => navigate }));
+vi.mock("react-router-dom", () => ({ useSearchParams: () => [new URLSearchParams()] }));
 vi.mock("../components/DocumentMaterials", () => ({ DocumentMaterials: () => <div>文档列表</div> }));
 vi.mock("../api/client", () => ({
   catalogApi: {
@@ -31,7 +29,6 @@ vi.mock("../api/client", () => ({
     tableRows: vi.fn(),
     schemaImpact: vi.fn(),
   },
-  modelingApi: { create: vi.fn(), updateSettings: vi.fn() },
 }));
 
 const assets: Assets = {
@@ -122,14 +119,12 @@ describe("data management page", () => {
     expect(catalogApi.tableRows).toHaveBeenCalledWith("w", "c", { table_name: "contacts", schema_name: "crm" });
   });
 
-  it("lists structure changes with the definitions they touch and starts a modeling session for the table", async () => {
+  it("lists structure changes with the definitions they touch", async () => {
     vi.mocked(catalogApi.schemaImpact).mockResolvedValue({ connection_id: "c", schema_name: "crm", items: [
       { table: "contacts", column: "phone", kind: "removed", before: null, after: null, datasets: [{ id: "d", name: "contacts" }],
         affected: [{ kind: "property", id: "p", name: "phone", display_name: "联系电话", via: "column" }] },
       { table: "other", column: null, kind: "added", before: null, after: null, datasets: [], affected: [] },
     ] });
-    vi.mocked(modelingApi.create).mockResolvedValue({ id: "s1", workspace_id: "w", draft: {} } as never);
-    vi.mocked(modelingApi.updateSettings).mockResolvedValue({} as never);
     renderWithProviders(<MappingsPage />);
     fireEvent.click(await screen.findByRole("button", { name: "contacts" }, { timeout: 10000 }));
     const dialog = await screen.findByRole("dialog", { name: "表详情 · contacts" });
@@ -137,10 +132,7 @@ describe("data management page", () => {
     expect(await within(dialog).findByText("列 phone消失")).toBeInTheDocument();
     expect(within(dialog).getByText("联系电话（phone）· 引用该列")).toBeInTheDocument();
     expect(within(dialog).queryByText(/整张表/)).toBeNull();
-    fireEvent.click(within(dialog).getByRole("button", { name: "发起局部建模" }));
-    await waitFor(() => expect(navigate).toHaveBeenCalledWith("/workspaces/w/builder?session=s1"));
-    expect(modelingApi.create).toHaveBeenCalledWith("w", "结构变化：contacts");
-    expect(modelingApi.updateSettings).toHaveBeenCalledWith(expect.objectContaining({ id: "s1" }), { linked_tables: [{ connection_id: "c", schema_name: "crm", table_name: "contacts" }] });
+    expect(within(dialog).queryByRole("button", { name: "发起局部建模" })).toBeNull();
   });
 
   it("keeps the schema and table when the new connection has synced them, and clears them otherwise", async () => {
@@ -245,14 +237,10 @@ describe("data management page", () => {
     expect(vi.mocked(catalogApi.refreshAssets).mock.calls[2][2]).toEqual({ schema_name: "sales" });
   });
 
-  it("preselects connection, schema and table through the proposal sync entry", async () => {
-    const item = { status: "pending", operation: "create", target_kind: "property", source_diagnostics: [{ severity: "error", code: "SOURCE_NOT_REGISTERED", message: "虚构表未登记", path: "source", details: { connection_id: "c", schema_name: "crm", table_name: "contacts" } }] } as ProposalItem;
-    function Issues() {
-      const source = useSourceIssues({ item, workspaceId: "w", busy: false, fields: new Set(), onReviseDataset: vi.fn() });
-      return <>{source.notes}{source.dialogs}</>;
-    }
-    renderWithProviders(<Issues />);
-    fireEvent.click(screen.getByRole("button", { name: "去同步" }));
+  it("preselects connection, schema and table in TableSyncDialog when initial props are provided", async () => {
+    renderWithProviders(
+      <TableSyncDialog workspaceId="w" initialConnection="c" initialSchema="crm" initialTable="contacts" onClose={vi.fn()} />,
+    );
     await waitFor(() => expect(screen.getByRole("button", { name: "下一步" })).toBeEnabled());
     expect(screen.getByRole("combobox", { name: "同步连接" }).closest(".ant-select")).toHaveTextContent("主库");
     fireEvent.click(screen.getByRole("button", { name: "下一步" }));

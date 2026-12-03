@@ -677,6 +677,17 @@ def publish_session(
                 "merged": merged,
             },
         )
+    # Validate the merged snapshot before canonical hashing or dataset checks so a
+    # structurally invalid 3-way merge returns 422 with diagnostics instead of 500.
+    try:
+        OntologyDraft.model_validate(merged)
+    except (ValidationError, ValueError) as exc:
+        raise ServiceError(
+            "发布草稿校验失败：" + str(exc),
+            code="VALIDATION_FAILED",
+            status_code=422,
+            details={"errors": [{"message": str(exc)}]},
+        ) from exc
     if body.strict and merge.merged_sha256 != body.expected_merged_snapshot_sha256:
         raise ServiceError(
             "待发布内容与预览不一致，请重新预览",
@@ -697,9 +708,12 @@ def publish_session(
     )
     try:
         model = OntologyDraft.model_validate(merged)
-    except ValidationError as exc:
+    except (ValidationError, ValueError) as exc:
         raise ServiceError(
-            "发布草稿校验失败：" + str(exc), code="VALIDATION_FAILED", status_code=422
+            "发布草稿校验失败：" + str(exc),
+            code="VALIDATION_FAILED",
+            status_code=422,
+            details={"errors": [{"message": str(exc)}]},
         ) from exc
     _check_merged_definitions(db, workspace_id, space.current_version_id, model)
     try:

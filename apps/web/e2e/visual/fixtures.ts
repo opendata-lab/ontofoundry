@@ -441,15 +441,12 @@ const REVIEW_SESSION: ModelingSession = {
   workspace_id: WORKSPACE_ID,
   created_by: "user-visual-demo",
   title: "供应商范围修订",
-  table_scope: "all",
   base_version_id: "ver-visual-demo-2",
   revision: 7,
   draft: REVIEW_DRAFT,
   draft_sha256: "d".repeat(64),
   base_version_sha256: "2".repeat(64),
-  pending_proposal_count: 0,
   unpublished_change_count: REVIEW_UNPUBLISHED_CHANGES.length,
-  latest_batch_id: null,
   base_diff: [{
     element_kind: "object_type",
     element_id: SUPPLIER.id,
@@ -468,11 +465,7 @@ const REVIEW_SESSION: ModelingSession = {
     nodes: [],
     edges: [],
   },
-  material_ids: ["material-visual-guide"],
-  task_status: "finished",
-  task_detail: "",
   dataagent_topic_id: null,
-  dataagent_task_id: null,
   updated_at: "2026-10-17T02:00:00Z",
 };
 
@@ -692,11 +685,8 @@ export async function mockElementsApi(page: Page, options: { impact?: boolean; w
     base_version_id: FIXTURE_WORKSPACE.version_id,
     revision: 1,
     draft: activeDraft,
-    pending_proposal_count: 0,
     unpublished_change_count: 0,
-    latest_batch_id: null,
     base_diff: [],
-    material_ids: [],
   };
   const preview: import("../../src/api/types").MetricPreview = {
     definition_hash: "f".repeat(64),

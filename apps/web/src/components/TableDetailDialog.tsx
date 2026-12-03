@@ -1,7 +1,6 @@
-import { Alert, Button, Descriptions, Empty, Modal, Table, Tabs, Typography } from "antd";
+import { Alert, Descriptions, Empty, Modal, Table, Tabs, Typography } from "antd";
 import { useEffect, useState } from "react";
-import { useNavigate } from "react-router-dom";
-import { catalogApi, modelingApi } from "../api/client";
+import { catalogApi } from "../api/client";
 import type { AssetTable, SchemaImpactItem, TableRows } from "../api/types";
 import { syncTime } from "../lib/metadataSync";
 import { StatusMark } from "./layout";
@@ -11,17 +10,15 @@ const cell = (value: unknown) => value === null || value === undefined ? <span c
   : typeof value === "object" ? JSON.stringify(value) : String(value);
 
 /** One synced table: catalog facts, columns and the first rows from the source. */
-export function TableDetailDialog({ workspaceId, connectionId, schema, table, canEdit = true, onClose }: {
-  workspaceId: string; connectionId: string; schema: string; table: AssetTable; canEdit?: boolean; onClose: () => void;
+export function TableDetailDialog({ workspaceId, connectionId, schema, table, onClose }: {
+  workspaceId: string; connectionId: string; schema: string; table: AssetTable; onClose: () => void;
 }) {
   const [tab, setTab] = useState("info");
   const [rows, setRows] = useState<TableRows | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  const navigate = useNavigate();
   const [impact, setImpact] = useState<SchemaImpactItem[] | null>(null);
   const [impactError, setImpactError] = useState("");
-  const [starting, setStarting] = useState(false);
   useEffect(() => {
     if (tab !== "changes" || impact) return;
     let live = true;
@@ -30,20 +27,6 @@ export function TableDetailDialog({ workspaceId, connectionId, schema, table, ca
       .catch((e: Error) => { if (live) setImpactError(e.message); });
     return () => { live = false; };
   }, [tab, impact, workspaceId, connectionId, schema, table.name]);
-  // Opens a new modeling session with this table linked; the user says what to adjust (SC-02).
-  const startModeling = async () => {
-    setStarting(true);
-    try {
-      const session = await modelingApi.create(workspaceId, `结构变化：${table.name}`);
-      await modelingApi.updateSettings(session, { linked_tables: [{ connection_id: connectionId, schema_name: schema, table_name: table.name }] });
-      onClose();
-      navigate(`/workspaces/${workspaceId}/builder?session=${session.id}`);
-    } catch (e) {
-      setImpactError(e instanceof Error ? e.message : "无法发起建模");
-    } finally {
-      setStarting(false);
-    }
-  };
   const CHANGE = { added: "新增", removed: "消失", changed: "修改" } as const;
   // Rows come from the business source, so they load only when asked for.
   useEffect(() => {
@@ -92,9 +75,6 @@ export function TableDetailDialog({ workspaceId, connectionId, schema, table, ca
               : <Typography.Text type="secondary" className="text-xs">已发布本体中没有定义引用它</Typography.Text>}
           </section>
         ))}
-        {canEdit && !!impact?.some((i) => i.affected.length) && (
-          <div><Button type="primary" loading={starting} onClick={() => void startModeling()}>发起局部建模</Button></div>
-        )}
       </div> },
       { key: "rows", label: "数据", children: <div className="flex flex-col gap-3">
         {table.missing ? <Alert type="warning" showIcon message="表当前不可见或不存在，无法读取数据" />
