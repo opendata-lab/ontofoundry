@@ -2451,6 +2451,17 @@
           ],
           "title": "Version Id"
         },
+        "version_number": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Version Number"
+        },
         "workspace_id": {
           "format": "uuid",
           "title": "Workspace Id",
@@ -2460,6 +2471,7 @@
       "required": [
         "workspace_id",
         "version_id",
+        "version_number",
         "items",
         "total",
         "next_cursor",

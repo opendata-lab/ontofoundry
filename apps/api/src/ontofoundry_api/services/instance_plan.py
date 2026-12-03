@@ -478,6 +478,24 @@ def relation_match(source, target, join, forward=True):
     ), bridge
 
 
+def _escape_mysql_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def contains_filter(column, q: str, *, dialect_name: str):
+    """Build a substring filter compatible with Doris 2.0 (no `LIKE ... ESCAPE`).
+
+    MySQL and Apache Doris both use `mysql+pymysql` (`dialect_name == "mysql"`).
+    Apache Doris 2.0 rejects SQLAlchemy's `ESCAPE '/'` clause, so escape `%`, `_`,
+    and `\\` explicitly and rely on the default backslash escape for LIKE.
+    Other dialects keep SQLAlchemy's standard `contains(..., autoescape=True)`.
+    """
+    target = cast(column, String)
+    if dialect_name == "mysql":
+        return target.like(f"%{_escape_mysql_like(q)}%")
+    return target.contains(q, autoescape=True)
+
+
 def query_instances(
     db,
     workspace_id,
@@ -557,7 +575,7 @@ def query_instances(
             query = query.where(
                 or_(
                     *(
-                        cast(c, String).contains(q, autoescape=True)
+                        contains_filter(c, q, dialect_name=conn.dialect.name)
                         for c in [*plan.keys, *plan.fields.values()]
                     )
                 )

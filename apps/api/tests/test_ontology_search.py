@@ -349,6 +349,7 @@ def test_rest_mcp_parity_and_pagination_contract(client, published):
     assert set(first) == {
         "workspace_id",
         "version_id",
+        "version_number",
         "items",
         "total",
         "next_cursor",
@@ -357,6 +358,7 @@ def test_rest_mcp_parity_and_pagination_contract(client, published):
     }
     assert first["total"] == 3 and first["next_cursor"]
     assert first["workspace_id"] == str(DEMO_WORKSPACE_ID) and first["version_id"]
+    assert isinstance(first["version_number"], int) and first["version_number"] >= 1
     validator("OntologySearchRead").validate(first)
     assert (
         OntologySearchRead.model_validate(first).model_dump(mode="json", exclude_unset=True)

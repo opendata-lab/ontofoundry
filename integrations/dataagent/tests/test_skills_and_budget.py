@@ -110,6 +110,13 @@ def test_deployment_files_wire_modeling_mcp_token():
         assert "ONTOFOUNDRY_MODELING_MCP_TOKEN" in text, rel_path
 
 
+def test_qa_agent_prompt_matches_version_number_field():
+    content = (BASE / "agents/agent_ontofoundry_qa.md").read_text(encoding="utf-8")
+    _, system_body = content.split("系统提示词：", 1)
+    assert "version_number" in system_body
+    assert "第 7 版" in system_body
+
+
 def test_offline_budget_passes_for_both_skills_and_agent_prompt():
     report = offline_budget.byte_report()
     assert report["all_limits_pass"], report["limits"]
