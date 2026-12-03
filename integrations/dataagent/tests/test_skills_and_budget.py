@@ -29,6 +29,14 @@ def test_modeling_agent_config_and_prompt():
         assert removed not in system_body, removed
 
 
+def test_modeling_skill_guides_review_after_import_or_handoff():
+    skill = (BASE / "skills/ontology-modeling/SKILL.md").read_text(encoding="utf-8")
+    method = skill.split("导入或接手已有草稿后：", 1)[1].split("专题方法：", 1)[0]
+    assert method.index("list_changes") < method.index("分页读完相关表结构")
+    assert "有依据就补全快照列、物理连接" in method
+    assert "业务取舍才用提问卡" in method
+
+
 def test_migration_guide_covers_upgrade_order_token_odw_and_non_preview_snapshot_sql():
     guide = (BASE / "迁移说明.md").read_text(encoding="utf-8")
     v070 = guide.split("## v0.6.0", 1)[0]

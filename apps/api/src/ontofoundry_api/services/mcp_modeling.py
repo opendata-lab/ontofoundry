@@ -10,11 +10,11 @@ import json
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi.encoders import jsonable_encoder
-from pydantic import Field, model_validator
+from pydantic import Field, ValidationError, WrapValidator, model_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -38,7 +38,7 @@ from ontofoundry_api.services.access import (
     require_edit,
 )
 from ontofoundry_api.services.cursors import decode_cursor, encode_cursor
-from ontofoundry_api.services.draft_writes import DraftChangeOp
+from ontofoundry_api.services.draft_writes import DraftChangeOp, DraftChangeTarget
 from ontofoundry_api.services.errors import ForbiddenError, NotFoundError, ServiceError
 from ontofoundry_api.services.instance_store import baseline as instance_baseline
 from ontofoundry_api.services.instance_store import require_open_session
@@ -52,6 +52,8 @@ from ontofoundry_api.services.material_source import (
 )
 from ontofoundry_api.services.mcp_ontology import read_element_in_content
 from ontofoundry_api.services.metadata_catalog import schema_allowed
+from ontofoundry_api.services.metadata_sync import normalize_schema
+from ontofoundry_api.services.modeling_review import review_items
 from ontofoundry_api.services.ontology_search import search_elements_in_content
 from ontofoundry_api.services.sessions import session_draft
 
@@ -86,6 +88,9 @@ class _SessionToolInput(Strict):
 
 
 class ListChangesInput(_SessionToolInput):
+    view: Literal["changes", "review"] = Field(
+        default="changes", description="changes 查看未发布修改，review 查看本会话待核对项"
+    )
     element_id: UUID | None = None
     actor_kind: Literal["human", "agent", "import"] | None = None
     actor_id: str | None = Field(default=None, min_length=1, max_length=64)
@@ -142,8 +147,43 @@ class GetElementInput(_SessionToolInput):
     cursor: str | None = None
 
 
+class CreateDraftChange(DraftChangeTarget):
+    operation: Literal["create"]
+    target_id: str | None = Field(default=None, description="可选目标 UUID，省略时自动生成")
+    fields: dict[str, Any] = Field(description="新增元素的定义字段")
+
+
+class PatchDraftChange(DraftChangeTarget):
+    operation: Literal["patch"]
+    target_id: str = Field(min_length=1, description="要更新的元素 UUID")
+    fields: dict[str, Any] = Field(description="只填写要更新的字段")
+
+
+class DeleteDraftChange(DraftChangeTarget):
+    operation: Literal["delete"]
+    target_id: str = Field(min_length=1, description="要删除的元素 UUID")
+
+
+def _validate_draft_change(value, handler):
+    if not isinstance(value, dict):
+        return handler(value)
+    operation = value.get("operation", value.get("op"))
+    models = {"create": CreateDraftChange, "patch": PatchDraftChange, "delete": DeleteDraftChange}
+    # Validate one branch directly so errors omit the discriminator in their
+    # paths. The op alias helps diagnose missing fields but remains forbidden.
+    model = models.get(operation, DraftChangeOp) if isinstance(operation, str) else DraftChangeOp
+    return model.model_validate(value)
+
+
+McpDraftChange = Annotated[
+    CreateDraftChange | PatchDraftChange | DeleteDraftChange,
+    Field(discriminator="operation"),
+    WrapValidator(_validate_draft_change),
+]
+
+
 class ApplyChangesInput(_SessionToolInput):
-    ops: list[DraftChangeOp] = Field(
+    ops: list[McpDraftChange] = Field(
         min_length=1,
         max_length=1000,
         description="有序的类型化草稿变更列表（create / patch / delete），整次调用原子提交；client_ref 仅在本次调用内有效",
@@ -519,6 +559,8 @@ def _list_changes(
         _args_digest(args),
         ctx.auth_fingerprint,
     ]
+    if args.view == "review":
+        return _list_review_items(db, ctx, args, settings, cursor_context)
     after_id: str | None = None
     if args.cursor is not None:
         _, section = _decode_cursor(settings, args.cursor, cursor_context)
@@ -594,6 +636,45 @@ def _list_changes(
     }
 
 
+def _list_review_items(db, ctx, args, settings, cursor_context):
+    if args.actor_id is not None or args.actor_kind is not None:
+        raise _field_error(
+            "修改人筛选仅用于 changes 视图",
+            code="INVALID_ARGUMENTS",
+            path="/actor_id" if args.actor_id is not None else "/actor_kind",
+        )
+    cursor_context = [*cursor_context, ctx.session.draft_sha256]
+    offset, _ = _decode_cursor(settings, args.cursor, cursor_context)
+    items = []
+    if ctx.mappings_readable:
+        draft = read_only_index(CoreDraft.model_validate(session_draft(ctx.session)))
+        tables = _workspace_synced_tables(db, ctx.workspace_id)
+        items = review_items(db, ctx.workspace_id, ctx.session.id, draft, tables)
+    if args.element_id is not None:
+        items = [
+            item for item in items
+            if item["target_id"] == args.element_id
+            or any(
+                dataset["id"] == args.element_id
+                for dataset in item["basis"].get("datasets", {}).values()
+            )
+        ]
+    return _paginate_items(
+        items,
+        offset=offset,
+        limit=args.limit,
+        settings=settings,
+        cursor_context=cursor_context,
+        build_envelope=lambda page, next_cursor: {
+            "session_id": ctx.session.id,
+            "workspace_id": ctx.workspace_id,
+            "total": len(items),
+            "review_items": page,
+            "next_cursor": next_cursor,
+        },
+    )
+
+
 # --- synced tables (list_tables, describe_tables) ---------------------------
 
 
@@ -631,6 +712,7 @@ def _workspace_synced_tables(db: Session, workspace_id: str) -> list[dict[str, A
                     "connection_id": connection.id,
                     "connection_name": connection.name,
                     "dialect": connection.kind,
+                    "default_schema": normalize_schema(connection, None),
                     "schema_name": snapshot.schema_name,
                     "table_name": table["name"],
                     "kind": table.get("kind", "table"),
@@ -1818,7 +1900,7 @@ def _normalize_write_error(
 
 
 def _validate_apply_ops_shape(ops: Sequence[DraftChangeOp]) -> None:
-    """Pre-check per-op structural invariants with exact /ops/{idx}/... field paths."""
+    """Check constraints across operations and the patch's immutable ID."""
     seen_refs: set[str] = set()
     seen_targets: set[str] = set()
     for idx, op in enumerate(ops):
@@ -1831,70 +1913,67 @@ def _validate_apply_ops_shape(ops: Sequence[DraftChangeOp]) -> None:
                     status_code=422,
                 )
             seen_refs.add(op.client_ref)
-        if op.operation == "create":
-            if op.fields is None:
+        target_id = op.target_id
+        if op.operation == "create" and target_id is not None:
+            try:
+                target_id = str(UUID(target_id))
+            except ValueError as exc:
                 raise _field_error(
-                    "新增操作必须提供 fields",
-                    code="OPERATION_SHAPE",
-                    path=f"/ops/{idx}/fields",
-                    status_code=422,
-                )
-            if op.target_id is not None:
-                try:
-                    normalized_id = str(UUID(op.target_id))
-                except ValueError as exc:
-                    raise _field_error(
-                        "新增目标 UUID 格式无效",
-                        code="VALIDATION_FAILED",
-                        path=f"/ops/{idx}/target_id",
-                        status_code=422,
-                    ) from exc
-                if normalized_id in seen_targets:
-                    raise _field_error(
-                        "同一次写入不能重复作用于同一目标",
-                        code="TARGET_DUPLICATE",
-                        path=f"/ops/{idx}/target_id",
-                        status_code=422,
-                    )
-                seen_targets.add(normalized_id)
-        else:
-            if not op.target_id:
-                raise _field_error(
-                    "更新或删除操作必须提供 target_id",
-                    code="OPERATION_SHAPE",
+                    "新增目标 UUID 格式无效",
+                    code="VALIDATION_FAILED",
                     path=f"/ops/{idx}/target_id",
-                    status_code=422,
-                )
-            if op.target_id in seen_targets:
+                ) from exc
+        if target_id is not None:
+            if target_id in seen_targets:
                 raise _field_error(
                     "同一次写入不能重复作用于同一目标",
                     code="TARGET_DUPLICATE",
                     path=f"/ops/{idx}/target_id",
-                    status_code=422,
                 )
-            seen_targets.add(op.target_id)
-            if op.operation == "patch":
-                if op.fields is None:
-                    raise _field_error(
-                        "更新操作必须提供 fields",
-                        code="OPERATION_SHAPE",
-                        path=f"/ops/{idx}/fields",
-                        status_code=422,
-                    )
-                if "id" in op.fields and str(op.fields["id"]) != op.target_id:
-                    raise _field_error(
-                        "不能修改元素 id",
-                        code="VALIDATION_FAILED",
-                        path=f"/ops/{idx}/fields/id",
-                        status_code=422,
-                    )
-            elif op.fields is not None:
-                raise _field_error(
-                    "删除操作不能提供 fields",
-                    code="OPERATION_SHAPE",
-                    path=f"/ops/{idx}/fields",
-                    status_code=422,
-                )
+            seen_targets.add(target_id)
+        if op.operation == "patch" and "id" in op.fields and str(op.fields["id"]) != target_id:
+            raise _field_error(
+                "不能修改元素 id",
+                code="VALIDATION_FAILED",
+                path=f"/ops/{idx}/fields/id",
+            )
+
+
+def _apply_arguments_error(exc: ValidationError) -> ServiceError:
+    errors = []
+    for entry in exc.errors():
+        loc = entry["loc"]
+        path = "".join("/" + str(part).replace("~", "~0").replace("/", "~1") for part in loc)
+        key = loc[-1] if loc else ""
+        code, message = entry["type"], entry["msg"]
+        if code == "missing":
+            message = f"缺少必填字段 {key}"
+            if key == "fields":
+                message += "，请在 fields 中填写元素定义或要更新的字段"
+        elif code == "extra_forbidden":
+            message = f"不支持字段 {key}"
+            if len(loc) == 3 and loc[0] == "ops":
+                replacement = {
+                    "op": "operation",
+                    "kind": "target_kind",
+                    "id": "target_id",
+                    "definition": "fields",
+                    "changes": "fields",
+                    "patch": "fields",
+                }.get(key)
+                if replacement:
+                    message += f"，请使用 {replacement}"
+                elif key == "fields":
+                    message = "删除操作只需指定目标，不能提供 fields"
+            elif key == "changes":
+                message += "，请将操作列表放在 ops 中"
+        errors.append({"path": path, "code": code, "message": message})
+    return ServiceError(
+        "请按字段提示修正草稿写入参数",
+        code="OPERATION_SHAPE",
+        status_code=422,
+        details={"errors": errors},
+    )
 
 
 def _apply_changes(
@@ -1903,18 +1982,19 @@ def _apply_changes(
     args: ApplyChangesInput,
     settings,
 ) -> dict[str, Any]:
-    _validate_apply_ops_shape(args.ops)
+    ops = [DraftChangeOp.model_construct(**op.model_dump()) for op in args.ops]
+    _validate_apply_ops_shape(ops)
     try:
         res = draft_writes.apply_changes(
             db,
             ctx.session,
-            list(args.ops),
+            ops,
             ctx.session.created_by,
             settings=settings,
             actor_kind="agent",
         )
     except ServiceError as exc:
-        raise _normalize_write_error(exc, default_path="/ops", ops=args.ops) from exc
+        raise _normalize_write_error(exc, default_path="/ops", ops=ops) from exc
     return {
         "ok": True,
         "session_id": ctx.session.id,
@@ -2723,7 +2803,12 @@ def invoke(
     build_principal: Callable[[UserRecord, str], Principal],
 ) -> dict[str, Any]:
     """Validate tool arguments, verify session access, and execute a modeling MCP tool."""
-    args = INPUTS[name].model_validate(arguments)
+    try:
+        args = INPUTS[name].model_validate(arguments)
+    except ValidationError as exc:
+        if name == "apply_changes":
+            raise _apply_arguments_error(exc) from exc
+        raise
     ctx = resolve_modeling_session(db, args.session_id, build_principal)
     if name == "list_changes":
         return _list_changes(db, ctx, args, settings)

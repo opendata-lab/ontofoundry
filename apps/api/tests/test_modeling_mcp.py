@@ -9,6 +9,19 @@ from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from jsonschema import Draft202012Validator
+from test_core1_import_flow import confirm as confirm_import
+from test_core1_import_flow import preview as preview_import
+from test_core1_ossie_import import (
+    dataset,
+    document,
+    entity,
+    field,
+    mapped_concept,
+    ontology_map,
+    property_mapping,
+    rel,
+)
 from test_element_save import submit as submit_element_save
 from test_instance_store import accept_all, baseline, instance_update
 from test_modeling import ONTOLOGY, ROOT, create_session, mcp_request, publish, save
@@ -454,6 +467,133 @@ def test_list_changes_filters_publish_boundary_and_pagination(mcp_client):
     assert bad_cur["isError"] is False
     assert bad_cur["structuredContent"]["code"] == "cursor_invalid"
     assert bad_cur["structuredContent"]["errors"][0]["path"] == "/cursor"
+
+
+@pytest.mark.parametrize("resolution", ["patch", "delete"])
+def test_list_changes_review_tracks_import_gaps_and_snapshot_candidates(mcp_client, resolution):
+    orders = dataset(
+        "fiction_orders",
+        source="fiction_review.fiction_orders",
+        fields=[field("code"), field("shop_ref", "shop_code")],
+    )
+    shops = dataset("fiction_shops", source="fiction_review.fiction_shops", primary_key=[])
+    mapping = ontology_map([orders, shops], concepts=[
+        mapped_concept("fiction_shop", "fiction_shops.code"),
+        mapped_concept("fiction_order", "fiction_orders.code", [
+            property_mapping("shop_code", "fiction_orders.shop_ref"),
+            {
+                "relationship": "shop",
+                "object_mapping": {"concept": "fiction_shop", "expression": "fiction_orders.shop_ref"},
+            },
+        ]),
+    ])
+    mapping["semantic_model"]["relationships"] = [{
+        "name": "fiction_order_shop",
+        "from": "fiction_orders",
+        "to": "fiction_shops",
+        "from_columns": ["shop_ref"],
+        "to_columns": ["code"],
+    }]
+    source = document(
+        entity("fiction_shop", identify_by=["code"], relationships=[rel("code", "String")]),
+        entity("fiction_order", identify_by=["code"], relationships=[
+            rel("code", "String"),
+            rel("shop_code", "String"),
+            rel("shop", "fiction_shop", source="fiction_order", multiplicity="ManyToOne"),
+        ]),
+        ontology_mappings=[mapping],
+    )
+    registered_columns = [
+        {"name": "code", "type": "VARCHAR(32)"},
+        {"name": "shop_code", "type": "VARCHAR(32)"},
+        {"name": "as_of", "type": "DATEV2", "comment": "当日全量状态"},
+        {"name": "received_at", "type": "DATETIMEV2(3)", "comment": "登记时间"},
+        {"name": "date_label", "type": "VARCHAR(32)", "comment": "日期字符串"},
+    ]
+    conn_id = _seed_tables(mcp_client, "虚构审阅源", "mysql", "fiction_review", [
+        {"name": "fiction_orders", "columns": registered_columns, "primary_key": ["code"]},
+        {"name": "fiction_shops", "columns": [{"name": "code", "type": "VARCHAR(32)"}]},
+    ])
+    preview = preview_import(mcp_client, WID, json.dumps(source).encode(), "ossie", prepare=False)
+    confirmed = confirm_import(mcp_client, WID, preview)
+    assert confirmed.status_code == 200, confirmed.text
+    sid = confirmed.json()["session_id"]
+    session_url = ROOT + f"/sessions/{sid}"
+    session = mcp_client.get(session_url).json()
+    df = session["draft"]
+    source_ds = next(d for d in df["datasets"] if d["table_name"] == "fiction_orders")
+    target_ds = next(d for d in df["datasets"] if d["table_name"] == "fiction_shops")
+    order = next(o for o in df["object_types"] if o["name"] == "fiction_order")
+    shop = next(o for o in df["object_types"] if o["name"] == "fiction_shop")
+    link = next(link for link in df["link_types"] if link["name"] == "shop")
+    assert source_ds["connection_id"] is None and source_ds["snapshot_date_column"] is None
+    assert link["data_join"] is None
+
+    query = {"session_id": sid, "view": "review"}
+    review = {}
+    cursor = None
+    for _ in range(3):
+        page = _call(mcp_client, "list_changes", {**query, "limit": 1, "cursor": cursor})[
+            "structuredContent"
+        ]
+        assert page["total"] == 3
+        [item] = page["review_items"]
+        review[item["kind"]] = item
+        cursor = page["next_cursor"]
+    assert cursor is None
+    physical = review["physical_relationship"]
+    assert physical["target_kind"] == "dataset" and physical["target_id"] == source_ds["id"]
+    assert physical["basis"]["datasets"]["from"]["physical_columns"] == ["shop_code"]
+    assert physical["basis"]["datasets"]["to"]["id"] == target_ds["id"]
+    assert physical["basis"]["source_locator"]["line_start"] > 0
+    binding = review["relationship_binding"]
+    assert binding["target_kind"] == "link_type" and binding["target_id"] == link["id"]
+    assert binding["basis"]["material_id"] == preview["material_id"]
+    candidate = review["snapshot_date_candidate"]
+    assert candidate["target_kind"] == "dataset" and candidate["target_id"] == source_ds["id"]
+    assert candidate["basis"]["connection_id"] == conn_id
+    assert candidate["basis"]["columns"] == [
+        {"name": "as_of", "physical_type": "DATEV2", "comment": "当日全量状态"},
+        {"name": "received_at", "physical_type": "DATETIMEV2(3)", "comment": "登记时间"},
+    ]
+    scoped = _call(mcp_client, "list_changes", {**query, "element_id": target_ds["id"]})
+    assert scoped["structuredContent"]["review_items"] == [physical]
+    other_session = create_session(mcp_client)
+    unrelated = _call(mcp_client, "list_changes", {**query, "session_id": other_session["id"]})
+    assert unrelated["structuredContent"]["review_items"] == []
+    assert mcp_client.get(session_url).json()["revision"] == session["revision"]
+    publish_issues = mcp_client.get(session_url + "/publish-issues").json()
+    assert "review_items" not in publish_issues
+    assert all(issue["code"] not in review for issue in publish_issues["issues"])
+
+    if resolution == "patch":
+        source_prop = next(p for p in df["properties"] if p["owner_type_id"] == order["id"] and p["name"] == "shop_code")
+        target_prop = next(p for p in df["properties"] if p["owner_type_id"] == shop["id"] and p["name"] == "code")
+        ops = [
+            {
+                "operation": "patch", "target_kind": "link_type", "target_id": link["id"],
+                "fields": {"data_join": {
+                    "kind": "direct",
+                    "source_property_ids": [source_prop["id"]],
+                    "target_property_ids": [target_prop["id"]],
+                }},
+            },
+            {
+                "operation": "patch", "target_kind": "dataset", "target_id": source_ds["id"],
+                "fields": {"connection_id": conn_id, "snapshot_date_column": "as_of"},
+            },
+        ]
+    else:
+        order_mapping = next(m for m in df["mappings"] if m["type_id"] == order["id"])
+        ops = [
+            {"operation": "delete", "target_kind": kind, "target_id": item["id"]}
+            for kind, item in (("link_type", link), ("mapping", order_mapping), ("dataset", source_ds))
+        ]
+    written = _call(mcp_client, "apply_changes", {"session_id": sid, "ops": ops})
+    assert written["structuredContent"]["ok"], written
+    resolved = _call(mcp_client, "list_changes", query)["structuredContent"]
+    assert resolved["total"] == 0
+    assert resolved["review_items"] == []
 
 
 def test_list_changes_enforces_12kb_page_budget(mcp_client):
@@ -1777,6 +1917,69 @@ def test_tool_descriptions_document_next_cursor_and_total_lines_semantics(mcp_cl
 
 
 # --- Write Tool 1: apply_changes --------------------------------------------
+
+
+def test_apply_changes_schema_requires_fields_by_operation_and_example_is_valid(mcp_client):
+    listed = {
+        tool["name"]: tool
+        for tool in _rpc(mcp_client, "tools/list").json()["result"]["tools"]
+    }
+    tool = listed["apply_changes"]
+    schema = tool["inputSchema"]
+    validator = Draft202012Validator(schema)
+    example, _ = json.JSONDecoder().raw_decode(
+        tool["description"][tool["description"].index("{"):]
+    )
+    validator.validate(example)
+    patch, = example["ops"]
+    assert patch["operation"] == "patch"
+    assert set(patch["fields"]) == {"description"}
+
+    operations = {
+        "create": ({"fields": {"name": "fiction_shop"}}, {"fields"}),
+        "patch": ({"target_id": patch["target_id"], "fields": {}}, {"target_id", "fields"}),
+        "delete": ({"target_id": patch["target_id"]}, {"target_id"}),
+    }
+    for operation, (fields, required) in operations.items():
+        op = {"operation": operation, "target_kind": "object_type", **fields}
+        assert validator.is_valid({"session_id": example["session_id"], "ops": [op]})
+        for key in required | {"operation", "target_kind"}:
+            without_key = {k: v for k, v in op.items() if k != key}
+            assert not validator.is_valid({"session_id": example["session_id"], "ops": [without_key]})
+    delete_with_fields = {**op, "fields": {}}
+    assert not validator.is_valid({"session_id": example["session_id"], "ops": [delete_with_fields]})
+    assert "objects 每项至少填写 table" in listed["add_objects_from_tables"]["description"]
+    assert "view=review" in listed["list_changes"]["description"]
+
+
+def test_apply_changes_reports_all_missing_fields_and_illegal_keys_in_one_result(mcp_client):
+    session = create_session(mcp_client)
+    got = _call(mcp_client, "apply_changes", {
+        "session_id": session["id"],
+        "ops": [
+            {"operation": "patch", "definition": {"description": "虚构说明"}, "changes": {}},
+            {"op": "create", "kind": "object_type", "patch": {"name": "fiction_shop"}},
+            {"operation": "delete", "target_kind": "object_type", "fields": {}},
+        ],
+    })
+    assert got["isError"] is False
+    result = got["structuredContent"]
+    assert not result["ok"]
+    errors = {error["path"]: error for error in result["errors"]}
+    assert {path for path, error in errors.items() if error["code"] == "missing"} == {
+        "/ops/0/target_kind", "/ops/0/target_id", "/ops/0/fields",
+        "/ops/1/operation", "/ops/1/target_kind", "/ops/1/fields",
+        "/ops/2/target_id",
+    }
+    assert {path for path, error in errors.items() if error["code"] == "extra_forbidden"} == {
+        "/ops/0/definition", "/ops/0/changes",
+        "/ops/1/op", "/ops/1/kind", "/ops/1/patch", "/ops/2/fields",
+    }
+    for path in ("/ops/0/definition", "/ops/0/changes", "/ops/1/patch"):
+        assert "请使用 fields" in errors[path]["message"]
+    assert "请使用 operation" in errors["/ops/1/op"]["message"]
+    assert "请使用 target_kind" in errors["/ops/1/kind"]["message"]
+    assert mcp_client.get(ROOT + f"/sessions/{session['id']}").json()["revision"] == session["revision"]
 
 
 def test_apply_changes_create_patch_delete_client_ref_and_staged_instances(mcp_client):

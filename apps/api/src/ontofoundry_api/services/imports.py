@@ -12,6 +12,8 @@ from sqlalchemy import select, update
 from ontofoundry_api.adapters import get_adapter
 from ontofoundry_api.adapters.base import ImportContext
 from ontofoundry_api.adapters.native.importer import resolve_material_evidence
+from ontofoundry_api.adapters.ossie.importer import OssieAdapter
+from ontofoundry_api.adapters.ossie.review import review_gaps
 from ontofoundry_api.config import get_settings
 from ontofoundry_api.contracts.imports import ImportPreview
 from ontofoundry_api.db_models import (
@@ -245,6 +247,22 @@ def element_sources(db, record, settings=None) -> dict[str, dict]:
                 "quote": quote,
             }
     return result
+
+
+def session_import_review_items(db, workspace_id, session_id, draft):
+    records = db.scalars(
+        select(ImportRecord)
+        .where(
+            ImportRecord.workspace_id == workspace_id,
+            ImportRecord.session_id == session_id,
+            ImportRecord.adapter == OssieAdapter.id,
+        )
+        .order_by(ImportRecord.id)
+    )
+    for record in records:
+        for gap in review_gaps(record.report_json, record.converted_json, record.preview_json, draft):
+            gap["basis"].update(import_id=record.id, material_id=record.material_id)
+            yield gap
 
 
 def _import_written_events(db, record) -> list[ChangeEventRecord]:

@@ -216,12 +216,9 @@ def serialized_session(db: Session, workspace_id: str, session_id: str):
         yield lock_session(db, workspace_id, session_id)
 
 
-class DraftChangeOp(BaseModel):
-    """One typed draft mutation submitted to ``apply_changes``."""
-
+class DraftChangeTarget(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    operation: Literal["create", "patch", "delete"]
     target_kind: Literal[
         "object_type",
         "property",
@@ -235,10 +232,16 @@ class DraftChangeOp(BaseModel):
         "material_object",
         "material_link",
     ]
-    target_id: str | None = None
     client_ref: str | None = Field(default=None, pattern=CLIENT_REF_PATTERN)
-    fields: dict[str, Any] | None = None
     reason: str = Field(default="", max_length=2000)
+
+
+class DraftChangeOp(DraftChangeTarget):
+    """One typed mutation for the shared draft write pipeline."""
+
+    operation: Literal["create", "patch", "delete"]
+    target_id: str | None = None
+    fields: dict[str, Any] | None = None
 
 
 def _snapshot_elements(snapshot: dict[str, Any]) -> dict[str, tuple[str, dict[str, Any]]]:

@@ -1,5 +1,7 @@
 """Session-scoped modeling MCP endpoint (POST /api/v1/mcp/modeling)."""
 
+import json
+
 from fastapi import APIRouter, Depends, Request
 from sqlalchemy.orm import Session
 
@@ -24,10 +26,26 @@ INSTRUCTIONS = (
     "完整性问题不拒绝、随结果 issues 返回；用户口述事实可附 kind='manual' 人工担保证据，作者与时间由平台填写。"
 )
 
+PATCH_EXAMPLE = {
+    "session_id": "当前会话ID",
+    "ops": [
+        {
+            "operation": "patch",
+            "target_kind": "object_type",
+            "target_id": "a47b34bb-4811-4786-a12a-17e881d95e8d",
+            "fields": {"description": "记录虚构门店的营业信息"},
+        }
+    ],
+}
+
 TOOLS = {
     "list_changes": ToolSpec(
         "查看未发布修改",
-        "列出本会话当前草稿（含暂存/待发布实例）相对发布基线的全部未发布差异（前后值、字段差异、最近修改人、undo_event_id、atomic_group_id 与 dependent_event_ids），可按 element_id、actor_kind 或 actor_id 筛选并分页",
+        "默认 view=changes，列出当前草稿相对发布基线的未发布差异（含暂存实例、前后值、"
+        "字段差异、最近修改人及撤销依赖），可按 element_id、actor_kind 或 actor_id 筛选。"
+        "view=review 返回本会话的 review_items（待核对项），包括未补全的导入物理关联、"
+        "关系绑定和同步表支持的快照日期候选，可按 element_id 筛选；每项带目标 UUID、类型和依据。"
+        "两种视图均用 next_cursor 分页续读",
         read_only=True,
         destructive=False,
     ),
@@ -63,13 +81,24 @@ TOOLS = {
     ),
     "apply_changes": ToolSpec(
         "写入草稿变更",
-        "一次原子提交有类型的 create / patch（仅覆盖传入字段）/ delete 变更列表（ops），覆盖全部定义与暂存文档实例；同一调用内可用 {client_ref} 引用本批新建元素，跨调用使用返回的 target_id（UUID）。对话口述事实可附 {kind: 'manual', note: '...'} 人工担保证据，作者（会话创建人）与时间由平台写入。结构错误整次拒绝（isError=false 并附字段级 errors）；完整性问题不拒绝并随 issues 返回",
+        "一次原子提交 ops 列表，覆盖全部定义与暂存文档实例。每项必填 operation 和 target_kind；"
+        "create 必填 fields，可省略 target_id；patch 必填 target_id（UUID）和 fields，只改传入字段；"
+        "delete 必填 target_id，不传 fields。仅改一个对象的说明示例（使用自己的会话和对象 ID）："
+        + json.dumps(PATCH_EXAMPLE, ensure_ascii=False)
+        + "。同一调用内可用 {client_ref} 引用本批新建元素，跨调用使用返回的 target_id。"
+        "对话口述事实可附 {kind: 'manual', note: '...'} 人工担保证据，作者与时间由平台写入。"
+        "结构错误整次拒绝（isError=false 并附字段级 errors）；完整性问题随 issues 返回",
         read_only=False,
         destructive=False,
     ),
     "add_objects_from_tables": ToolSpec(
         "批量从数据表展开对象",
-        "一次原子处理多张已同步表，服务端自动展开对象类型、属性、可选值域（value_types + 取值约束规则，values 省略时自动解析列注释枚举）、表数据集与单表映射，并返回每个对象和每列属性的 UUID。业务键（key_columns）缺省取表 DDL 主键（剔除 snapshot_date_column）；无 DDL 主键时可显式传入业务键，或留空以完整性问题返回。支持 snapshot_date_column、exclude_columns、boolean_columns、properties 单列覆盖与 material/manual 证据",
+        "传入 session_id 和 objects；objects 每项至少填写 table（已同步表选择器）和 name（对象英文标识）。"
+        "一次原子展开多张表的对象类型、属性、表数据集与单表映射，返回对象和列属性 UUID。"
+        "可选 value_types 与 objects 同级，每项填写 name、columns；省略 values 时从列注释解析枚举。"
+        "业务键（key_columns）缺省取表 DDL 主键（剔除 snapshot_date_column）；"
+        "无 DDL 主键时可显式传入业务键，或留空以完整性问题返回。"
+        "objects 每项可指定 snapshot_date_column、exclude_columns、boolean_columns、properties 单列覆盖与 material/manual 证据",
         read_only=False,
         destructive=False,
     ),
