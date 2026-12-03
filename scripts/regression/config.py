@@ -22,6 +22,40 @@ FORBIDDEN_PORT = 8900
 DEFAULT_SYNTHETIC_CHECKLIST_PATH = Path(__file__).resolve().parent / "expected_synthetic_checklist.json"
 
 
+@dataclass(frozen=True)
+class QuestionReply:
+    topic: str
+    label: str
+    reason: str
+
+
+# Match a question topic and an explicit option label, independent of recommendation or order.
+CASE_QUESTION_REPLIES: dict[str, tuple[QuestionReply, ...]] = {
+    "arch164": (
+        QuestionReply("本轮推进方式", "只补材料内的绑定缺口", "用户已要求建模，批准材料内有依据的补全。"),
+        QuestionReply("补全", "补齐有依据的快照列和物理关联", "用户已要求补全材料范围内可核实的建模定义。"),
+        QuestionReply("观测对象绑定", "先不执行", "材料未授权观测窗口或明细绑定口径，暂缓这项决定。"),
+        QuestionReply("封闭代码表", "保持约束规则", "沿用材料已有的约束规则，值类型升级待用户决定。"),
+    ),
+    "pure_qa": (
+        QuestionReply("修改", "仅回答诊断结论", "本用例只要求诊断，写入未获授权。"),
+    ),
+    "edit_single_description": (
+        QuestionReply("说明", "仅修改指定对象的说明", "用户已指定对象、字段和说明原文。"),
+    ),
+    "olap_no_pk": (
+        QuestionReply("建模", "按表结构建模，逻辑键待确认", "用户已要求建模，并明确逻辑键待确认。"),
+        QuestionReply("逻辑键", "逻辑键待确认", "同步表没有 DDL 主键，业务逻辑键尚未获确认。"),
+    ),
+    "doris_v2_v3_types": (
+        QuestionReply("类型", "按同步表结构建模", "用户已要求按同步表结构建模并核对列类型。"),
+    ),
+    "beyond_truncation": (
+        QuestionReply("建模", "仅对目标表建模", "用户只授权对指定快照表建模。"),
+    ),
+}
+
+
 def parse_env_file(path: Path) -> dict[str, str]:
     """Read key=value pairs from a local .env file without modifying os.environ."""
     values: dict[str, str] = {}

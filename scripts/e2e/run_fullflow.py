@@ -606,6 +606,19 @@ class FullflowOrchestrator:
                 f"| {s['step']} | {s['name']} | {status_cn} | {s['duration_seconds']} | {turns_str} | {len(shots)} | {note} |"
             )
 
+        card_steps = [s for s in steps if (s.get("details") or {}).get("question_cards")]
+        if card_steps:
+            lines.extend(["", "## 提问卡作答", ""])
+            for step in sorted(card_steps, key=lambda s: s["step"]):
+                for index, card in enumerate(step["details"]["question_cards"], start=1):
+                    status = "已作答" if card["status"] == "answered" else "阻塞"
+                    lines.append(f"- 步骤 {step['step']}，卡片 {index}，{status}")
+                    for decision in card["questions"]:
+                        question = " ".join(decision["question"].split())
+                        chosen = decision["chosen"] or "未提交"
+                        reason = " ".join(decision["reason"].split())
+                        lines.append(f"  - {question} → {chosen}。{reason}")
+
         lines.extend(["", "## 截图清单", ""])
         for s in sorted(steps, key=lambda x: x["step"]):
             for shot in s.get("screenshots") or []:

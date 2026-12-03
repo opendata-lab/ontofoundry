@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from .config import RegressionConfig
+from .config import CASE_QUESTION_REPLIES, RegressionConfig
 from .doris_fixtures import (
     BEYOND_TRUNCATION_TABLE,
     DELIVERY_TICKET_TABLE,
@@ -65,6 +65,33 @@ EXPECTED_EDITED_DESCRIPTION = "记录研发交付过程中的变更工单与审�
 # Matches OssieAdapter.file_extensions in ontofoundry_api/adapters/ossie/importer.py.
 SUPPORTED_OSSIE_EXTENSIONS: tuple[str, ...] = (".ossie.zip", ".zip", ".ossie.json", ".json")
 _SAFE_CODE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+_RECOMMENDATION_SUFFIX = re.compile(r"\s*[（(](推荐|recommended)[）)]\s*$", re.IGNORECASE)
+
+
+def _match_question_replies(case_name: str, questions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    replies = CASE_QUESTION_REPLIES[case_name]
+    decisions = []
+    for question in questions:
+        header = question.get("header") or ""
+        prompt = question.get("question") or ""
+        labels = [option.get("label", "") for option in question.get("options") or []]
+        matches = [
+            (reply, label)
+            for reply in replies
+            if reply.topic in header or reply.topic in prompt
+            for label in labels
+            if _RECOMMENDATION_SUFFIX.sub("", label).strip() == reply.label
+        ]
+        if prompt and len(matches) == 1:
+            reply, label = matches[0]
+            topic, reason = reply.topic, reply.reason
+        else:
+            label = None
+            topics = [reply.topic for reply in replies if reply.topic in header or reply.topic in prompt]
+            topic = "、".join(dict.fromkeys(topics)) or "未预设问题"
+            reason = "预设答复匹配到多个选项。" if len(matches) > 1 else "未找到符合预设答复的选项。"
+        decisions.append({"question": prompt, "header": header, "topic": topic, "chosen": label, "reason": reason})
+    return decisions
 
 
 def now_utc() -> datetime.datetime:
@@ -1003,6 +1030,7 @@ class RegressionRunner:
             "wall_seconds": round(phase1["wall_seconds"] + phase2["wall_seconds"], 3),
             "timed_out": bool(phase1.get("timed_out") or phase2.get("timed_out")),
             "question_cards_answered": phase1["question_cards_answered"] + phase2["question_cards_answered"],
+            "question_cards": phase1["question_cards"] + phase2["question_cards"],
             "conversation": merged_conv,
             "max_write_call_seconds": max(write_durations) if write_durations else None,
             "phases": [
@@ -1079,6 +1107,7 @@ class RegressionRunner:
 
         answered_ids: set[str] = set()
         cards_log: list[dict[str, Any]] = []
+        blocked = False
         observed_spans: dict[str, dict[str, float]] = {}
         last_progress: tuple[Any, Any, int] | None = None
         deadline = time.monotonic() + self.cfg.case_timeout_seconds
@@ -1113,35 +1142,46 @@ class RegressionRunner:
                 for block in msg.get("blocks") or []:
                     btype = block.get("type")
                     req_id = block.get("request_id")
-                    if not req_id or req_id in answered_ids or block.get("answered"):
+                    if not req_id or req_id in answered_ids:
                         continue
                     if btype == "question_request":
-                        answers = []
-                        headers_seen = []
-                        for q in block.get("questions") or []:
-                            opts = q.get("options") or []
-                            opt = next(
-                                (o for o in opts if o.get("recommended") or "推荐" in str(o.get("label", ""))),
-                                opts[0] if opts else {"label": APPROVE_TEXT},
+                        if block.get("answered") and block.get("source") != "auto_timeout":
+                            continue
+                        questions = _match_question_replies(case_name, block.get("questions") or [])
+                        deadline_answer = block.get("source") == "auto_timeout"
+                        card = {"kind": "question", "request_id": req_id, "questions": questions}
+                        cards_log.append(card)
+                        if deadline_answer or not questions or any(q["chosen"] is None for q in questions):
+                            blocked = True
+                            card["status"] = "blocked"
+                            card["reason"] = (
+                                "提问卡超时，由上游自动处理。" if deadline_answer else "整张卡没有可提交的预设答复。"
                             )
-                            text = str(q.get("header", "")) + str(q.get("question", ""))
-                            is_plan = "计划" in text
-                            chosen = APPROVE_TEXT if is_plan else opt["label"]
-                            answers.append({"question": q["question"], "selected": [chosen]})
-                            headers_seen.append({"header": q.get("header", ""), "chosen": chosen, "is_plan": is_plan})
+                            if deadline_answer:
+                                card["upstream_answers"] = block.get("answers") or []
+                            for question in questions:
+                                if deadline_answer:
+                                    question["reason"] = card["reason"]
+                                elif question["chosen"] is not None:
+                                    question["reason"] = "同卡有问题缺少唯一预设答复，整张卡未提交。"
+                                question["chosen"] = None
+                            self.log(case_name, "Blocked on a question card; see the card report")
+                            break
                         api.request(
                             sp + "/agent-conversation/interactions",
                             body={
                                 "task_id": tid,
                                 "request_id": req_id,
                                 "kind": "question",
-                                "payload": {"answers": answers},
+                                "payload": {"answers": [
+                                    {"question": q["question"], "selected": [q["chosen"]]} for q in questions
+                                ]},
                             },
                         )
                         answered_ids.add(req_id)
-                        cards_log.append({"kind": "question", "request_id": req_id, "questions": headers_seen})
-                        self.log(case_name, f"Answered question card #{len(cards_log)}")
-                    elif btype in {"permission_request", "plan_approval"}:
+                        card["status"] = "answered"
+                        self.log(case_name, "Answered a question card using the case policy")
+                    elif btype in {"permission_request", "plan_approval"} and not block.get("answered"):
                         api.request(
                             sp + "/agent-conversation/interactions",
                             body={
@@ -1154,8 +1194,19 @@ class RegressionRunner:
                         answered_ids.add(req_id)
                         cards_log.append({"kind": "permission", "request_id": req_id})
                         self.log(case_name, f"Approved permission/plan card #{len(cards_log)}")
+                if blocked:
+                    break
 
             run_status, record_status, task_status = self._extract_terminal_statuses(session, conv, current_msgs, tid)
+            if blocked:
+                timed_out = False
+                if not terminal_set.intersection((run_status, record_status, task_status)):
+                    try:
+                        api.request(sp + "/agent-conversation/cancel", body={"task_id": tid})
+                    except (ApiHttpError, OSError, http.client.HTTPException) as exc:
+                        self.log(case_name, "Could not cancel blocked task", private_detail=str(exc))
+                        cards_log[-1]["cancel_failed"] = True
+                break
             progress = (task_status, run_status, turns)
             if progress != last_progress:
                 elapsed = (now_utc() - started).total_seconds()
@@ -1175,6 +1226,7 @@ class RegressionRunner:
             time.sleep(self.cfg.poll_interval_seconds)
 
         ended = now_utc()
+        self._save_raw(f"{case_name}{phase_suffix}-cards.json", cards_log)
         # Re-read session once more after loop to ensure settled state.
         session = api.request(sp)
         conv = api.request(sp + "/agent-conversation")
@@ -1182,10 +1234,11 @@ class RegressionRunner:
 
         self._save_raw(f"{case_name}{phase_suffix}-conversation.json", {**conv, "messages": current_msgs})
         self._save_raw(f"{case_name}{phase_suffix}-session.json", session)
-        self._save_raw(f"{case_name}{phase_suffix}-cards.json", cards_log)
 
         run_status, record_status, task_status = self._extract_terminal_statuses(session, conv, current_msgs, tid)
-        if timed_out:
+        if blocked:
+            final_status = "blocked"
+        elif timed_out:
             final_status = "timeout"
         elif "failed" in {run_status, record_status, task_status}:
             final_status = "failed"
@@ -1276,7 +1329,20 @@ class RegressionRunner:
             "run_status": run_status,
             "result_state": session.get("result_state"),
             "result_warnings_count": len(session.get("result_warnings") or []),
-            "question_cards_answered": len(cards_log),
+            "question_cards_answered": sum(card.get("status") == "answered" for card in cards_log),
+            "question_cards": [
+                {
+                    "request_id": card["request_id"],
+                    "status": card["status"],
+                    "reason": card.get("reason"),
+                    "cancel_failed": card.get("cancel_failed", False),
+                    "questions": [
+                        {"question": q["topic"], "chosen": q["chosen"], "reason": q["reason"]}
+                        for q in card["questions"]
+                    ],
+                }
+                for card in cards_log if card["kind"] == "question"
+            ],
             "batches_count": len(batches_list),
             "conversation": {k: v for k, v in conv_metrics.items() if k != "write_tool_call_ids"},
             "ontology": ontology_metrics,
@@ -1298,6 +1364,15 @@ class RegressionRunner:
             "_unpublished_changes_count": unpublished_count,
             "_unpublished_changes_available": unpublished_available,
         }
+
+    def _review_case(
+        self, api: ApiClient, ws_id: str, session_id: str, case_name: str, *, mode: str, status: str
+    ) -> dict[str, Any]:
+        if status == "blocked":
+            return {}
+        if mode == "legacy":
+            return self._run_legacy_accept_and_preview(api, ws_id, session_id, case_name)
+        return self._run_simplified_preview(api, ws_id, session_id, case_name)
 
     def _run_legacy_accept_and_preview(
         self,
@@ -1644,11 +1719,7 @@ class RegressionRunner:
         res["ontology"]["snapshot_columns"] = split["final_ontology"]["snapshot_columns"]
         res["ontology"]["physical_joins"] = split["final_ontology"]["physical_joins"]
 
-        review = (
-            self._run_legacy_accept_and_preview(api, ws_id, session["id"], "arch164")
-            if mode == "legacy"
-            else self._run_simplified_preview(api, ws_id, session["id"], "arch164")
-        )
+        review = self._review_case(api, ws_id, session["id"], "arch164", mode=mode, status=res["status"])
         checklist_meta = split["checklist"]
         baseline_ok = True if not checklist_meta["available"] else bool(checklist_meta["meets_baseline"])
         notes = [
@@ -1793,11 +1864,7 @@ class RegressionRunner:
             write_tool_calls=write_tools,
             status=res["status"],
         )
-        review = (
-            self._run_legacy_accept_and_preview(api, ws_id, session["id"], "edit_single_description")
-            if mode == "legacy"
-            else self._run_simplified_preview(api, ws_id, session["id"], "edit_single_description")
-        )
+        review = self._review_case(api, ws_id, session["id"], "edit_single_description", mode=mode, status=res["status"])
         notes = [
             f"desc_updated={eval_res['description_updated']}",
             f"unrelated_changes={eval_res['unrelated_changes']}",
@@ -1841,11 +1908,7 @@ class RegressionRunner:
             prompt=prompt,
             auto_approve_plan=True,
         )
-        review = (
-            self._run_legacy_accept_and_preview(api, ws_id, session["id"], "olap_no_pk")
-            if mode == "legacy"
-            else self._run_simplified_preview(api, ws_id, session["id"], "olap_no_pk")
-        )
+        review = self._review_case(api, ws_id, session["id"], "olap_no_pk", mode=mode, status=res["status"])
         checks = evaluate_olap_no_pk(
             mode=mode,
             target_table=OLAP_NO_PK_TABLE,
@@ -1896,11 +1959,7 @@ class RegressionRunner:
             prompt=prompt,
             auto_approve_plan=True,
         )
-        review = (
-            self._run_legacy_accept_and_preview(api, ws_id, session["id"], "doris_v2_v3_types")
-            if mode == "legacy"
-            else self._run_simplified_preview(api, ws_id, session["id"], "doris_v2_v3_types")
-        )
+        review = self._review_case(api, ws_id, session["id"], "doris_v2_v3_types", mode=mode, status=res["status"])
         checks = evaluate_doris_v2_v3_types(
             mode=mode,
             target_table=DORIS_V2_V3_TABLE,
@@ -1962,11 +2021,7 @@ class RegressionRunner:
             prompt=prompt,
             auto_approve_plan=True,
         )
-        review = (
-            self._run_legacy_accept_and_preview(api, ws_id, session["id"], "beyond_truncation")
-            if mode == "legacy"
-            else self._run_simplified_preview(api, ws_id, session["id"], "beyond_truncation")
-        )
+        review = self._review_case(api, ws_id, session["id"], "beyond_truncation", mode=mode, status=res["status"])
 
         # Check whether BEYOND_TRUNCATION_TABLE dataset + snapshot column were modeled
         target_modeled = False
