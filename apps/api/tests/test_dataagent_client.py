@@ -226,3 +226,18 @@ def test_turn_prompt_without_text_or_without_attachments():
     assert "本条消息附带材料" not in header2
     assert body2 == "查看对象"
     assert parse_header_attachments(header2) == []
+
+
+def test_turn_prompt_handles_marker_inside_filename_and_trimmed_trailing_newline():
+    prompt = build_turn_prompt(
+        "",
+        session_id="sess-10",
+        attachments=[{"id": "mat-10", "name": "需求[用户消息].md"}],
+    )
+    # DataAgent trims trailing whitespace/newlines when persisting user messages.
+    stored = prompt.strip()
+    header, body = split_turn_prompt(stored)
+    assert body == ""
+    assert parse_header_attachments(header) == [
+        {"name": "需求[用户消息].md", "id": "mat-10"}
+    ]

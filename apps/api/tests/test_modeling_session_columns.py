@@ -124,17 +124,17 @@ def test_explicit_dataagent_model_columns_match_the_contract():
 
 
 @pytest.mark.parametrize("status", ACTIVE_STATUSES)
-def test_revise_refuses_draft_edits_while_a_run_is_active(session_factory, status):
-    # A session does one thing at a time: the draft a run started from is
-    # the draft its proposals are reviewed against.
+def test_revise_ignores_legacy_active_task_status_column(session_factory, status):
+    # Phase 2 stops updating task_status (dropped in Phase 3); stale values
+    # must not trap pre-upgrade sessions out of draft edits or publishing.
     with session_factory() as db:
         item = _new_record(status=status)
         db.add(item)
         db.commit()
 
-        with pytest.raises(ServiceError) as exc_info:
-            revise(db, item, item.revision, draft_json=item.draft_json)
-        assert exc_info.value.status_code == 409
+        before_revision = item.revision
+        revise(db, item, before_revision, draft_json=item.draft_json)
+        assert item.revision == before_revision + 1
 
 
 def test_revise_cas_rejects_status_changed_by_another_transaction(session_factory):

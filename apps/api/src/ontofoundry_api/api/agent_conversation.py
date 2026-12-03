@@ -15,6 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select, update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from ontofoundry_api.api.auth import Principal, current_principal
@@ -27,12 +28,13 @@ from ontofoundry_api.services.dataagent import (
     DataAgentClient,
     DataAgentError,
     build_turn_prompt,
+    has_turn_prompt_marker,
     parse_header_attachments,
     require_dataagent_configuration,
     session_client,
     split_turn_prompt,
 )
-from ontofoundry_api.services.errors import ConflictError
+from ontofoundry_api.services.errors import ConflictError, NotFoundError
 from ontofoundry_api.services.instance_store import require_open_session
 from ontofoundry_api.services.material_source import (
     MaterialSourceMissing,
@@ -50,11 +52,7 @@ router = APIRouter(
 )
 
 MATERIAL_PATH_PREFIX = "materials"
-
-# Guards against simultaneous POST /messages calls for the same session before
-# DataAgent has recorded the topic's active task status.
-_in_flight_lock = threading.Lock()
-_in_flight_sends: set[str] = set()
+_STATE_INIT_LOCK = threading.Lock()
 
 
 class ConversationSettings(BaseModel):
@@ -120,7 +118,7 @@ def _parse_material_rel_path(rel_path: str) -> str | None:
         raise HTTPException(400, "非法文件路径")
     if parts and parts[0] == MATERIAL_PATH_PREFIX:
         if len(parts) < 2:
-            raise HTTPException(404, "材料不存在")
+            raise HTTPException(404, "材料已删除或不存在")
         return parts[1]
     return None
 
@@ -205,7 +203,7 @@ def _collect_header_material_ids(messages: list[dict[str, Any]]) -> set[str]:
         if sender not in {"user", None}:
             continue
         content = message.get("content")
-        if isinstance(content, str) and "[用户消息]" in content:
+        if isinstance(content, str) and has_turn_prompt_marker(content):
             header, _ = split_turn_prompt(content)
             for att in parse_header_attachments(header):
                 ids.add(att["id"])
@@ -214,7 +212,7 @@ def _collect_header_material_ids(messages: list[dict[str, Any]]) -> set[str]:
                 if (
                     isinstance(block, dict)
                     and isinstance(block.get("text"), str)
-                    and "[用户消息]" in block["text"]
+                    and has_turn_prompt_marker(block["text"])
                 ):
                     header, _ = split_turn_prompt(block["text"])
                     for att in parse_header_attachments(header):
@@ -235,14 +233,22 @@ def present_messages(
         sender = message.get("sender_type") or message.get("role")
         content = message.get("content")
         restored_raw: list[dict[str, str]] = []
-        if (sender == "user" or sender is None) and isinstance(content, str) and "[用户消息]" in content:
+        if (
+            (sender == "user" or sender is None)
+            and isinstance(content, str)
+            and has_turn_prompt_marker(content)
+        ):
             header, body = split_turn_prompt(content)
             restored_raw = parse_header_attachments(header)
             message = {**message, "content": body}
         if sender == "user" and isinstance(message.get("blocks"), list):
             new_blocks = []
             for block in message["blocks"]:
-                if isinstance(block, dict) and isinstance(block.get("text"), str) and "[用户消息]" in block["text"]:
+                if (
+                    isinstance(block, dict)
+                    and isinstance(block.get("text"), str)
+                    and has_turn_prompt_marker(block["text"])
+                ):
                     header, body = split_turn_prompt(block["text"])
                     if not restored_raw:
                         restored_raw = parse_header_attachments(header)
@@ -358,18 +364,85 @@ def _delivery_outcome_is_unknown(exc: DataAgentError) -> bool:
     return not isinstance(exc.__cause__, httpx.ConnectError)
 
 
-def _acquire_send_slot(session_id: str) -> None:
-    with _in_flight_lock:
-        if session_id in _in_flight_sends:
+def _app_in_flight(app: Any) -> tuple[threading.Lock, set[str]]:
+    lock = getattr(app.state, "_agent_send_lock", None)
+    sends = getattr(app.state, "_agent_in_flight_sends", None)
+    if lock is not None and sends is not None:
+        return lock, sends
+    with _STATE_INIT_LOCK:
+        lock = getattr(app.state, "_agent_send_lock", None)
+        sends = getattr(app.state, "_agent_in_flight_sends", None)
+        if lock is None:
+            lock = threading.Lock()
+            app.state._agent_send_lock = lock
+        if sends is None:
+            sends = set()
+            app.state._agent_in_flight_sends = sends
+        return lock, sends
+
+
+def _acquire_send_slot(app: Any, session_id: str) -> None:
+    lock, sends = _app_in_flight(app)
+    with lock:
+        if session_id in sends:
             raise ConflictError(
                 "当前会话正在运行，请等待完成或取消后重试", code="SESSION_RUNNING"
             )
-        _in_flight_sends.add(session_id)
+        sends.add(session_id)
 
 
-def _release_send_slot(session_id: str) -> None:
-    with _in_flight_lock:
-        _in_flight_sends.discard(session_id)
+def _release_send_slot(app: Any, session_id: str) -> None:
+    lock, sends = _app_in_flight(app)
+    with lock:
+        sends.discard(session_id)
+
+
+def _open_locked_session(
+    session_factory: Any,
+    workspace_id: str,
+    session_id: str,
+) -> tuple[Session, ModelingSessionRecord]:
+    """Acquire a cross-process database lock on the session row before topic
+    creation, idle check, and message delivery.
+
+    PostgreSQL locks the single session row via `SELECT ... FOR UPDATE`.
+    SQLite ignores `FOR UPDATE`, so a no-op `UPDATE` upgrades the connection to
+    a cross-process write lock before reading the latest committed state.
+    """
+    lock_db = session_factory()
+    try:
+        if lock_db.get_bind().dialect.name == "sqlite":
+            lock_db.execute(
+                update(ModelingSessionRecord)
+                .where(
+                    ModelingSessionRecord.id == session_id,
+                    ModelingSessionRecord.workspace_id == workspace_id,
+                )
+                .values(updated_at=ModelingSessionRecord.updated_at)
+            )
+        locked = lock_db.scalar(
+            select(ModelingSessionRecord)
+            .where(
+                ModelingSessionRecord.id == session_id,
+                ModelingSessionRecord.workspace_id == workspace_id,
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if locked is None:
+            raise NotFoundError("会话不存在")
+        require_open_session(locked)
+        return lock_db, locked
+    except OperationalError as exc:
+        lock_db.rollback()
+        lock_db.close()
+        raise ConflictError(
+            "当前会话正在运行，请等待完成或取消后重试", code="SESSION_RUNNING"
+        ) from exc
+    except Exception:
+        lock_db.rollback()
+        lock_db.close()
+        raise
 
 
 @router.get("")
@@ -435,92 +508,94 @@ async def send_message(
     _require_configured(request)
 
     attached_materials = _resolve_attachments(db, workspace_id, body.attachments)
+    attachment_refs = [
+        {"id": material.id, "name": material.name}
+        for material in attached_materials
+    ]
+    dataagent = _client(request, workspace_id, session_id)
+    # Release any implicit read transaction on the request-scoped DB session
+    # before opening the dedicated row-locking transaction (avoids SQLite
+    # read-lock interference).
+    db.rollback()
 
-    _acquire_send_slot(item.id)
+    _acquire_send_slot(request.app, item.id)
     try:
-        with request.app.state.session_factory() as fresh_db:
-            fresh = fresh_db.get(ModelingSessionRecord, item.id)
-            topic_id = fresh.dataagent_topic_id if fresh is not None else item.dataagent_topic_id
-            current_title = fresh.title if fresh is not None else item.title
+        lock_db, locked = await asyncio.to_thread(
+            _open_locked_session,
+            request.app.state.session_factory,
+            workspace_id,
+            item.id,
+        )
+        committed = False
+        created_topic = False
+        topic_id = locked.dataagent_topic_id
+        current_title = locked.title
         title = (
             _session_title(body.content, attached_materials)
             if current_title in {"新的建模会话", "未命名建模会话"}
             else current_title
         )
-        dataagent = _client(request, workspace_id, session_id)
-        created_topic = False
-        if topic_id:
-            topic = await dataagent.topic(topic_id)
-            if str(topic.get("current_task_status") or "") in ACTIVE_TASK_STATUSES:
-                raise ConflictError(
-                    "当前会话正在运行，请等待完成或取消后重试", code="SESSION_RUNNING"
-                )
-        else:
-            topic = await dataagent.create_topic(
-                title, request.app.state.settings.dataagent_agent_id
-            )
-            topic_id = str(topic.get("topic_id") or "")
-            if not topic_id:
-                raise DataAgentError("DataAgent 未返回 topic_id")
-            created_topic = True
-            with request.app.state.session_factory() as topic_db:
-                topic_db.execute(
-                    update(ModelingSessionRecord)
-                    .where(ModelingSessionRecord.id == item.id)
-                    .values(
-                        dataagent_topic_id=topic_id,
-                        title=title,
-                        updated_at=utc_now(),
-                    )
-                )
-                topic_db.commit()
-
-        if not created_topic and title != current_title:
-            with request.app.state.session_factory() as title_db:
-                title_db.execute(
-                    update(ModelingSessionRecord)
-                    .where(ModelingSessionRecord.id == item.id)
-                    .values(title=title, updated_at=utc_now())
-                )
-                title_db.commit()
-
-        prompt = build_turn_prompt(
-            body.content,
-            session_id=session_id,
-            attachments=[
-                {"id": material.id, "name": material.name}
-                for material in attached_materials
-            ],
-        )
-        permission_mode = body.settings.permission_mode or "plan"
         try:
-            submitted = await dataagent.deliver(
-                topic_id=topic_id,
-                content=prompt,
-                agent_id=request.app.state.settings.dataagent_agent_id,
-                permission_mode=permission_mode,
-            )
-            task_id = str(submitted.get("task_id") or "")
-            if not task_id:
-                raise DataAgentError("DataAgent 未返回 task_id")
-            upstream_status = str(submitted.get("task_status") or "waiting")
-        except DataAgentError as exc:
-            if created_topic and not _delivery_outcome_is_unknown(exc):
-                with request.app.state.session_factory() as cleanup_db:
-                    cleanup_db.execute(
-                        update(ModelingSessionRecord)
-                        .where(
-                            ModelingSessionRecord.id == item.id,
-                            ModelingSessionRecord.dataagent_topic_id == topic_id,
-                        )
-                        .values(dataagent_topic_id=None, updated_at=utc_now())
+            if topic_id:
+                topic = await dataagent.topic(topic_id)
+                if str(topic.get("current_task_status") or "") in ACTIVE_TASK_STATUSES:
+                    raise ConflictError(
+                        "当前会话正在运行，请等待完成或取消后重试", code="SESSION_RUNNING"
                     )
-                    cleanup_db.commit()
-                with suppress(DataAgentError):
-                    await dataagent.delete_topic(topic_id)
-            _raise_dataagent(exc)
+            else:
+                topic = await dataagent.create_topic(
+                    title, request.app.state.settings.dataagent_agent_id
+                )
+                topic_id = str(topic.get("topic_id") or "")
+                if not topic_id:
+                    raise DataAgentError("DataAgent 未返回 topic_id")
+                created_topic = True
+                locked.dataagent_topic_id = topic_id
+                locked.title = title
+                locked.updated_at = utc_now()
+                await asyncio.to_thread(lock_db.flush)
+
+            if not created_topic and title != current_title:
+                locked.title = title
+                locked.updated_at = utc_now()
+                await asyncio.to_thread(lock_db.flush)
+
+            prompt = build_turn_prompt(
+                body.content,
+                session_id=session_id,
+                attachments=attachment_refs,
+            )
+            permission_mode = body.settings.permission_mode or "plan"
+            try:
+                submitted = await dataagent.deliver(
+                    topic_id=topic_id,
+                    content=prompt,
+                    agent_id=request.app.state.settings.dataagent_agent_id,
+                    permission_mode=permission_mode,
+                )
+                task_id = str(submitted.get("task_id") or "")
+                if not task_id:
+                    raise DataAgentError("DataAgent 未返回 task_id")
+                upstream_status = str(submitted.get("task_status") or "waiting")
+            except DataAgentError as exc:
+                if created_topic and _delivery_outcome_is_unknown(exc):
+                    await asyncio.to_thread(lock_db.commit)
+                    committed = True
+                else:
+                    await asyncio.to_thread(lock_db.rollback)
+                    if created_topic:
+                        with suppress(DataAgentError):
+                            await dataagent.delete_topic(topic_id)
+                _raise_dataagent(exc)
+
+            await asyncio.to_thread(lock_db.commit)
+            committed = True
+        finally:
+            if not committed:
+                await asyncio.to_thread(lock_db.rollback)
+            await asyncio.to_thread(lock_db.close)
     finally:
-        _release_send_slot(item.id)
+        _release_send_slot(request.app, item.id)
 
     return _run_ref(
         task_id,
@@ -554,6 +629,7 @@ async def events(
     session_id: str,
     request: Request,
     after_id: int = Query(default=0, ge=0),
+    task_id: str | None = Query(default=None, min_length=1),
     db: Session = Depends(get_db),
     user: Principal = Depends(current_principal),
 ) -> StreamingResponse:
@@ -564,10 +640,16 @@ async def events(
         raise HTTPException(404, "当前会话没有 DataAgent 任务")
 
     dataagent = _client(request, workspace_id, session_id)
-    topic = await dataagent.topic(item.dataagent_topic_id)
-    task_id = str(topic.get("current_task_id") or "")
-    if not task_id:
-        raise HTTPException(404, "当前会话没有 DataAgent 任务")
+    if task_id is not None:
+        task_info = await dataagent.task(task_id)
+        if str(task_info.get("topic_id") or "") != item.dataagent_topic_id:
+            raise HTTPException(409, "任务不属于当前会话")
+        resolved_task_id = task_id
+    else:
+        topic = await dataagent.topic(item.dataagent_topic_id)
+        resolved_task_id = str(topic.get("current_task_id") or "")
+        if not resolved_task_id:
+            raise HTTPException(404, "当前会话没有 DataAgent 任务")
 
     async def stream_events():
         cursor = after_id
@@ -576,7 +658,7 @@ async def events(
             buffer = ""
             decoder = codecs.getincrementaldecoder("utf-8")()
             saw_event = False
-            async for chunk in dataagent.stream(task_id, cursor):
+            async for chunk in dataagent.stream(resolved_task_id, cursor):
                 buffer += decoder.decode(chunk)
                 frames, buffer = _event_frames(buffer)
                 for frame in frames:
@@ -599,7 +681,7 @@ async def events(
                 yield f"event: agent-event\ndata: {redact_credentials(payload)}\n\n"
 
             yield ": ping\n\n"
-            task = await dataagent.task(task_id)
+            task = await dataagent.task(resolved_task_id)
             upstream_status = str(task.get("task_status") or "")
             if upstream_status in ACTIVE_TASK_STATUSES:
                 delay = 0.25 if saw_event else reconnect_delay
@@ -608,7 +690,7 @@ async def events(
                 continue
             yield _done_frame(
                 _run_ref(
-                    task_id,
+                    resolved_task_id,
                     to_run_status(upstream_status),
                     detail=_detail(upstream_status, task.get("error")),
                     finished_at=task.get("finished_at"),
@@ -705,7 +787,7 @@ async def download_file(
     if material_id is not None:
         material = db.get(MaterialRecord, material_id)
         if material is None or material.workspace_id != workspace_id:
-            raise HTTPException(404, "材料不存在")
+            raise HTTPException(404, "材料已删除或不存在")
         try:
             path = material_source_path(db, request.app.state.settings, material)
         except MaterialSourceMissing:

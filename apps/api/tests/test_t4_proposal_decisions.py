@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from copy import deepcopy
 from uuid import uuid4
 
 from dataset_binding import bind_datasets
@@ -285,19 +284,6 @@ def test_items_of_another_session_are_refused(client):
     response = decide(client, mine, [(item["id"], "accept")])
     assert response.status_code == 422
     assert response.json()["error"]["code"] == "PROPOSAL_NOT_FOUND"
-
-
-def test_edits_are_blocked_during_a_modeling_run(client):
-    session = create_session(client)
-    with client.app.state.session_factory() as db:
-        row = db.get(ModelingSessionRecord, session["id"])
-        row.task_status = "running"
-        db.commit()
-    edited = deepcopy(session["draft"])
-    edited["object_types"][0]["description"] = "运行中编辑"
-    response = save(client, session, edited)
-    assert response.status_code == 409
-    assert response.json()["error"]["code"] == "SESSION_RUNNING"
 
 
 def test_batches_page_by_keyset_cursor(client):

@@ -327,6 +327,11 @@ SESSION_HEADER_MARK = "[OntoFoundry 会话]"
 ATTACHMENT_HEADER_MARK = "本条消息附带材料："
 USER_MESSAGE_MARK = "[用户消息]\n"
 _ATTACHMENT_LINE_RE = re.compile(r"^-\s*《(.+)》（([^（）\s]+)）\s*$")
+# Match `[用户消息]` only as a standalone line (with or without a trailing
+# newline, since DataAgent trims trailing whitespace on attachment-only turns),
+# so a filename containing `[用户消息]` inside the attachment list never splits
+# the platform header.
+_USER_MESSAGE_LINE_RE = re.compile(r"(?:^|\r?\n)\[用户消息\](?:\r?\n|$)")
 
 
 def build_turn_prompt(
@@ -347,18 +352,16 @@ def build_turn_prompt(
     return f"{header}\n\n{USER_MESSAGE_MARK}{content}"
 
 
+def has_turn_prompt_marker(raw: str) -> bool:
+    return _USER_MESSAGE_LINE_RE.search(raw) is not None
+
+
 def split_turn_prompt(raw: str) -> tuple[str, str]:
     """Split a forwarded prompt into (platform_header, user_content)."""
-    if USER_MESSAGE_MARK in raw:
-        header, body = raw.split(USER_MESSAGE_MARK, 1)
-        return header, body
-    if "[用户消息]\r\n" in raw:
-        header, body = raw.split("[用户消息]\r\n", 1)
-        return header, body
-    if "[用户消息]" in raw:
-        header, rest = raw.split("[用户消息]", 1)
-        return header, rest.lstrip("\r\n")
-    return "", raw
+    match = _USER_MESSAGE_LINE_RE.search(raw)
+    if match is None:
+        return "", raw
+    return raw[: match.start()], raw[match.end() :]
 
 
 def parse_header_attachments(header: str) -> list[dict[str, str]]:

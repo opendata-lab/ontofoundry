@@ -77,24 +77,3 @@ def test_unchecking_materials_releases_stale_upload_bookkeeping(client):
         assert row.run_manifest_json["materials"] == []
     assert overview(client)[material_id]["usage"]["can_delete"] is True
     assert client.delete(ROOT + f"/materials/{material_id}").status_code == 204
-
-
-def test_active_run_keeps_upload_bookkeeping(client):
-    material = upload(client)
-    session = create_session(client)
-    material_id = material["id"]
-    with client.app.state.session_factory() as db:
-        row = db.get(ModelingSessionRecord, session["id"])
-        row.task_status = "running"
-        row.uploaded_material_ids = [material_id]
-        row.run_manifest_json = {
-            "materials": [{"id": material_id, "sha256": material["sha256"]}]
-        }
-        db.commit()
-
-    saved = save_materials(client, session, [])
-    assert saved.status_code == 200, saved.text
-    with client.app.state.session_factory() as db:
-        row = db.get(ModelingSessionRecord, session["id"])
-        assert row.uploaded_material_ids == [material_id]
-    assert overview(client)[material_id]["usage"]["can_delete"] is False

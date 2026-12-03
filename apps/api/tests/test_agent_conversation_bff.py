@@ -1153,3 +1153,286 @@ def test_present_messages_restores_attachments_from_blocks_without_db():
             "mediaType": "text/markdown",
         }
     ]
+
+
+def test_legacy_running_session_with_finished_upstream_can_edit_and_publish(
+    client, monkeypatch
+):
+    _configure(client)
+    session = _create_session(client)
+    _set_session(
+        client,
+        session["id"],
+        task_status="running",
+        result_state="",
+        dataagent_topic_id="topic-legacy",
+        dataagent_task_id="task-legacy",
+        dataagent_task_mode="model",
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/topics/topic-legacy"):
+            return _topic_response(
+                "topic-legacy",
+                current_task_id="task-legacy",
+                current_task_status="finished",
+            )
+        if request.url.path.endswith("/messages"):
+            return _messages_response([])
+        if request.url.path.endswith("/tasks/task-legacy"):
+            return httpx.Response(
+                200, json={"task_id": "task-legacy", "task_status": "finished"}
+            )
+        raise AssertionError(request.url.path)
+
+    _install_transport(monkeypatch, handler)
+
+    from test_modeling import publish, save
+
+    snap = client.get(_endpoint(session["id"]))
+    assert snap.status_code == 200, snap.text
+    assert snap.json()["run"]["status"] == "finished"
+
+    draft = session["draft"]
+    draft["object_types"][0]["description"] = "旧会话恢复后编辑"
+    saved = save(client, session, draft)
+    assert saved.status_code == 200, saved.text
+    updated = saved.json()
+
+    published = publish(client, updated)
+    assert published.status_code == 200, published.text
+    assert published.json()["version"]["status"] == "published"
+
+
+def test_read_material_on_deleted_attachment_returns_clear_non_fatal_message(
+    client, monkeypatch
+):
+    _configure(client)
+    client.app.state.settings.modeling_mcp_token = "test-modeling-token"
+    session = _create_session(client)
+    material = _upload_material(client, "待删除附件.md", b"# \xe5\x86\x85\xe5\xae\xb9\n")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/topics"):
+            return httpx.Response(200, json={"topic_id": "topic-del"})
+        if request.url.path.endswith("/deliver-message"):
+            return httpx.Response(200, json={"task_id": "task-del", "task_status": "waiting"})
+        raise AssertionError(request.url.path)
+
+    _install_transport(monkeypatch, handler)
+    sent = client.post(
+        _endpoint(session["id"]) + "/messages",
+        json={"content": "请读这份材料", "attachments": [material["id"]]},
+    )
+    assert sent.status_code == 202, sent.text
+
+    deleted = client.delete(ROOT + f"/materials/{material['id']}")
+    assert deleted.status_code == 204, deleted.text
+
+    mcp_resp = client.post(
+        "/api/v1/mcp/modeling",
+        headers={
+            "Authorization": "Bearer test-modeling-token",
+            "Accept": "application/json, text/event-stream",
+            "MCP-Protocol-Version": "2025-11-25",
+        },
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "read_material",
+                "arguments": {
+                    "session_id": session["id"],
+                    "material_id": material["id"],
+                },
+            },
+        },
+    )
+    assert mcp_resp.status_code == 200, mcp_resp.text
+    result = mcp_resp.json()["result"]
+    assert result["isError"] is False
+    error = result["structuredContent"]["errors"][0]
+    assert error["code"] == "material_not_found"
+    assert "材料已删除" in error["message"]
+
+
+def test_two_independent_workers_serialize_send_via_db_lock(client, monkeypatch):
+    """Two separate FastAPI app instances sharing one DB cannot both deliver."""
+    from fastapi.testclient import TestClient
+
+    from ontofoundry_api.main import create_app
+
+    _configure(client)
+    session = _create_session(client)
+    # Create a second independent app instance (distinct app.state) on the same DB.
+    worker_b_app = create_app(client.app.state.settings)
+    worker_b = TestClient(worker_b_app)
+
+    state_lock = threading.Lock()
+    topic_created = 0
+    deliveries: list[dict] = []
+    topic_status: str | None = None
+    first_deliver_entered = threading.Event()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal topic_created, topic_status
+        path = request.url.path
+        if request.method == "POST" and path.endswith("/topics"):
+            with state_lock:
+                topic_created += 1
+                tid = f"topic-{topic_created}"
+            return httpx.Response(200, json={"topic_id": tid})
+        if request.method == "GET" and "/topics/topic-" in path:
+            with state_lock:
+                status = topic_status
+            return _topic_response(
+                "topic-1",
+                current_task_id="task-1" if status else None,
+                current_task_status=status,
+            )
+        if path.endswith("/deliver-message"):
+            first_deliver_entered.set()
+            time.sleep(0.15)
+            payload = _json_request(request)
+            with state_lock:
+                deliveries.append(payload)
+                topic_status = "waiting"
+            return httpx.Response(
+                200, json={"task_id": f"task-{len(deliveries)}", "task_status": "waiting"}
+            )
+        raise AssertionError(path)
+
+    _install_transport(monkeypatch, handler)
+    url = _endpoint(session["id"]) + "/messages"
+
+    def send_plan():
+        return client.post(
+            url, json={"content": "计划模式请求", "settings": {"permission_mode": "plan"}}
+        )
+
+    def send_accept():
+        first_deliver_entered.wait(timeout=2.0)
+        return worker_b.post(
+            url,
+            json={"content": "自动写入请求", "settings": {"permission_mode": "acceptEdits"}},
+        )
+
+    with worker_b, ThreadPoolExecutor(max_workers=2) as executor:
+        f1 = executor.submit(send_plan)
+        f2 = executor.submit(send_accept)
+        r1, r2 = f1.result(), f2.result()
+
+    assert r1.status_code == 202, r1.text
+    assert r2.status_code == 409, r2.text
+    assert r2.json()["error"]["code"] == "SESSION_RUNNING"
+    assert topic_created == 1
+    assert len(deliveries) == 1
+    assert deliveries[0]["permission_mode"] == "plan"
+
+
+def test_events_with_task_id_reconnects_to_original_task_and_rejects_foreign_topic(
+    client, monkeypatch
+):
+    _configure(client)
+    session = _create_session(client)
+    _set_session(client, session["id"], dataagent_topic_id="topic-1")
+    streamed_tasks: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/tasks/task-a"):
+            return httpx.Response(
+                200,
+                json={
+                    "task_id": "task-a",
+                    "topic_id": "topic-1",
+                    "task_status": "finished",
+                },
+            )
+        if path.endswith("/tasks/task-foreign"):
+            return httpx.Response(
+                200,
+                json={
+                    "task_id": "task-foreign",
+                    "topic_id": "topic-other",
+                    "task_status": "running",
+                },
+            )
+        if path.endswith("/tasks/task-a/sdk-events/stream"):
+            streamed_tasks.append(("task-a", str(request.url.params.get("after_id"))))
+            return httpx.Response(200, content=b'data: {"seq_id":6,"type":"delta"}\n\n')
+        if path.endswith("/topics/topic-1"):
+            return _topic_response(
+                "topic-1", current_task_id="task-b", current_task_status="running"
+            )
+        raise AssertionError(path)
+
+    _install_transport(monkeypatch, handler)
+    base = _endpoint(session["id"])
+
+    # Reconnecting with task_id=task-a streams task-a even though topic moved to task-b.
+    res = client.get(base + "/events", params={"task_id": "task-a", "after_id": 5})
+    assert res.status_code == 200, res.text
+    assert streamed_tasks == [("task-a", "5")]
+    done = json.loads(res.text.split("event: done\ndata: ", 1)[1].split("\n\n", 1)[0])
+    assert done["task_id"] == "task-a"
+    assert done["status"] == "finished"
+
+    # A task from another topic is refused with 409.
+    foreign = client.get(base + "/events", params={"task_id": "task-foreign"})
+    assert foreign.status_code == 409
+
+
+def test_attachment_only_filename_containing_marker_survives_dataagent_trim(
+    client, monkeypatch
+):
+    _configure(client)
+    session = _create_session(client)
+    material = _upload_material(client, "需求[用户消息].md", b"# \xe8\x99\x9a\xe6\x9e\x84\n")
+    messages: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "POST" and path.endswith("/topics"):
+            return httpx.Response(200, json={"topic_id": "topic-mark"})
+        if request.method == "GET" and path.endswith("/topics/topic-mark"):
+            return _topic_response("topic-mark")
+        if path.endswith("/deliver-message"):
+            payload = _json_request(request)
+            # Simulate DataAgent trimming trailing newline from persisted user message.
+            messages.append(
+                {
+                    "message_id": "msg-mark",
+                    "topic_id": "topic-mark",
+                    "sender_type": "user",
+                    "type": "text",
+                    "content": payload["content"].strip(),
+                    "seq_id": 1,
+                }
+            )
+            return httpx.Response(200, json={"task_id": "task-mark", "task_status": "waiting"})
+        if path.endswith("/topics/topic-mark/messages"):
+            return _messages_response(messages)
+        raise AssertionError(path)
+
+    _install_transport(monkeypatch, handler)
+    base = _endpoint(session["id"])
+    sent = client.post(
+        base + "/messages",
+        json={"content": "", "attachments": [material["id"]]},
+    )
+    assert sent.status_code == 202, sent.text
+
+    refreshed = client.get(base)
+    assert refreshed.status_code == 200, refreshed.text
+    msg = refreshed.json()["messages"][0]
+    assert msg["content"] == ""
+    assert msg["attachments"] == [
+        {
+            "name": "需求[用户消息].md",
+            "relPath": f"materials/{material['id']}/需求[用户消息].md",
+            "mediaType": "text/markdown",
+            "size": material["byte_size"],
+        }
+    ]

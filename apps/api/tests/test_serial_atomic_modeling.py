@@ -34,30 +34,6 @@ def test_revising_a_proposal_to_an_existing_name_is_atomic(client):
         assert db.get(ProposalItemRecord, item["id"]).after_json == item["after"]
 
 
-@pytest.mark.parametrize("status", ["submitting", "queued", "running", "waiting_input", "waiting_permission", "finished"])
-def test_occupied_session_blocks_draft_and_decisions(client, status):
-    session = create_session(client)
-    batch = seed_batch(client, session, chain(session))
-    with client.app.state.session_factory() as db:
-        record = db.get(ModelingSessionRecord, session["id"])
-        record.task_status = status
-        record.dataagent_task_mode = "model"
-        record.dataagent_task_id = TASK_ID
-        record.result_state = "processing" if status == "finished" else ""
-        db.commit()
-    edited = deepcopy(session["draft"])
-    edited["object_types"][0]["description"] = "运行中编辑"
-    assert save(client, session, edited).status_code == 409
-    for decision in ("accept", "reject", "restore"):
-        response = decide(client, session, [(batch["items"][0]["id"], decision)])
-        assert response.status_code == 409
-        assert response.json()["error"]["code"] in {"SESSION_RUNNING", "RESULT_PROCESSING"}
-    response = client.patch(ROOT + f"/sessions/{session['id']}/proposals/{batch['items'][0]['id']}/after", json={
-        "expected_session_revision": session["revision"], "fields": {"description": "修订"},
-    })
-    assert response.status_code == 409
-
-
 @pytest.mark.parametrize("decision", ["accept", "reject", "restore"])
 def test_old_batch_is_read_only_after_a_new_run_starts(client, decision):
     session = create_session(client)
@@ -315,26 +291,6 @@ def test_migration_rejects_pending_proposals_left_in_read_only_batches(client):
         db.commit()
         db.expire_all()
         assert db.get(ProposalItemRecord, batch["items"][0]["id"]).status == "rejected"
-
-
-def test_unselecting_materials_keeps_the_run_manifest_until_the_result_settles(client):
-    session, manifest = proposals_run(client)
-    from test_materials import save_materials
-
-    with client.app.state.session_factory() as db:
-        record = db.get(ModelingSessionRecord, session["id"])
-        record.result_state = ""
-        db.commit()
-        before = deepcopy(record.run_manifest_json)
-    current_session = client.get(ROOT + f"/sessions/{session['id']}").json()
-    with client.app.state.session_factory() as db:
-        # The read may settle the run; put it back to unsettled for the check.
-        record = db.get(ModelingSessionRecord, session["id"])
-        record.result_state, record.task_status = "", "finished"
-        db.commit()
-    saved = save_materials(client, current_session, [])
-    assert saved.status_code == 200, saved.text
-    assert row(client, session["id"]).run_manifest_json == before
 
 
 def test_trial_checks_relations_an_instance_change_breaks(client):
