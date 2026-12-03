@@ -29,17 +29,33 @@ class EvidenceError(ValueError):
 
 
 def check_material_evidence(evidence: dict, lookup: MaterialLookup, where: str) -> None:
-    found = lookup(str(evidence["material_id"]))
+    material_id = evidence.get("material_id")
+    if not isinstance(material_id, str) or not material_id.strip():
+        raise EvidenceError("EVIDENCE_INVALID", f"{where}：材料证据缺少有效的 material_id")
+    found = lookup(material_id)
     if found is None:
         raise EvidenceError(
-            "EVIDENCE_INVALID", f"{where}：材料 {evidence['material_id']} 不属于当前空间"
+            "EVIDENCE_INVALID", f"{where}：材料 {material_id} 不属于当前空间"
         )
     sha, lines = found
     if evidence.get("material_sha256") != sha:
         raise EvidenceError(
             "EVIDENCE_INVALID", f"{where}：材料哈希缺失或与已保存的材料不一致"
         )
-    start, end = evidence["locator"]["line_start"], evidence["locator"]["line_end"]
+    locator = evidence.get("locator")
+    if not isinstance(locator, dict):
+        raise EvidenceError("EVIDENCE_INVALID", f"{where}：材料证据缺少有效的 locator")
+    start, end = locator.get("line_start"), locator.get("line_end")
+    if (
+        isinstance(start, bool)
+        or not isinstance(start, int)
+        or isinstance(end, bool)
+        or not isinstance(end, int)
+    ):
+        raise EvidenceError(
+            "EVIDENCE_INVALID",
+            f"{where}：材料证据 locator 缺少有效的整数 line_start / line_end",
+        )
     if start < 1 or end < start or end > len(lines):
         raise EvidenceError("EVIDENCE_INVALID", f"{where}：证据行号超出材料范围")
     quote = " ".join((evidence.get("quote") or "").split())

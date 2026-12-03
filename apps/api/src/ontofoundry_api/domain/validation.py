@@ -512,62 +512,71 @@ def validate_core_graph(draft: CoreDraft) -> CoreDraft:
         len(set(ids + evidence_ids)) == len(ids) + len(evidence_ids),
         "证据 UUID 重复或与元素冲突",
     )
+    # Reuse one DraftIndex and memoized bindings across this read-only validation pass,
+    # then detach it so mutable drafts never retain stale cached lookups.
+    had_index = getattr(draft, "_published_index", None) is not None
     index = draft_index(draft)
-    _names(draft.object_types, "对象")
-    _names(draft.datasets, "数据集", technical=False)
-    _names(draft.metrics, "指标")
-    _names(draft.actions, "动作")
-    for obj in draft.object_types:
-        seen = {obj.id}
-        current = obj
-        while current.extends is not None:
-            _require(current.extends in index.objects, "继承父对象不存在")
-            _require(current.extends not in seen, "继承关系不能成环")
-            seen.add(current.extends)
-            current = index.objects[current.extends]
-    _value_types(draft, index)
-    for prop in draft.properties:
-        _require(prop.owner_type_id in index.objects, "属性归属对象不存在")
-    for link in draft.link_types:
-        _require(
-            link.source_type_id in index.objects and link.target_type_id in index.objects,
-            "关系端点不存在",
-        )
-    problems = _Problems()
-    for obj in draft.object_types:
-        props = index.effective_properties(obj.id)
-        _names([*props, *index.outgoing_links(obj.id)], "属性与关系共享命名空间")
-        if obj.title_property_id is not None:
+    if not had_index:
+        object.__setattr__(draft, "_published_index", index)
+    try:
+        _names(draft.object_types, "对象")
+        _names(draft.datasets, "数据集", technical=False)
+        _names(draft.metrics, "指标")
+        _names(draft.actions, "动作")
+        for obj in draft.object_types:
+            seen = {obj.id}
+            current = obj
+            while current.extends is not None:
+                _require(current.extends in index.objects, "继承父对象不存在")
+                _require(current.extends not in seen, "继承关系不能成环")
+                seen.add(current.extends)
+                current = index.objects[current.extends]
+        _value_types(draft, index)
+        for prop in draft.properties:
+            _require(prop.owner_type_id in index.objects, "属性归属对象不存在")
+        for link in draft.link_types:
             _require(
-                obj.title_property_id in {p.id for p in props},
-                "标题属性必须属于本对象或祖先",
+                link.source_type_id in index.objects and link.target_type_id in index.objects,
+                "关系端点不存在",
             )
-        identifiers = index.identifier(obj.id)
-        if len(identifiers) == 1:
-            _require(identifiers[0].unique, "单属性标识必须声明 unique")
-        if obj.extends and index.identifier(obj.extends):
-            _require(
-                not any(p.identifier and p.owner_type_id == obj.id for p in props),
-                "子对象不能增加已有父标识",
-            )
-        if obj.derived_by:
-            problems.check(f"对象 {obj.name} 的派生条件", _derived, draft, index, obj)
-    rule_keys = set()
-    for rule in draft.rules:
-        key = (rule.owner_kind, rule.owner_id, rule.name.casefold())
-        _require(key not in rule_keys, "同一归属下规则英文标识重复")
-        rule_keys.add(key)
-        problems.check(f"规则 {rule.name}", _rule, draft, rule)
-    _mappings(draft, index, problems)
-    for link in draft.link_types:
-        if link.data_join is not None:
-            problems.check(f"关系 {link.name}", _join, draft, index, link, link.data_join)
-    for dataset in draft.datasets:
-        problems.check(f"数据集 {dataset.name}", _dataset, index, dataset)
-    metrics = {metric.id: metric for metric in draft.metrics}
-    for metric in draft.metrics:
-        problems.check(f"指标 {metric.name}", _metric, draft, index, metrics, metric)
-    for action in draft.actions:
-        problems.check(f"动作 {action.name}", _action, index, action)
-    problems.raise_any()
+        problems = _Problems()
+        for obj in draft.object_types:
+            props = index.effective_properties(obj.id)
+            _names([*props, *index.outgoing_links(obj.id)], "属性与关系共享命名空间")
+            if obj.title_property_id is not None:
+                _require(
+                    obj.title_property_id in {p.id for p in props},
+                    "标题属性必须属于本对象或祖先",
+                )
+            identifiers = index.identifier(obj.id)
+            if len(identifiers) == 1:
+                _require(identifiers[0].unique, "单属性标识必须声明 unique")
+            if obj.extends and index.identifier(obj.extends):
+                _require(
+                    not any(p.identifier and p.owner_type_id == obj.id for p in props),
+                    "子对象不能增加已有父标识",
+                )
+            if obj.derived_by:
+                problems.check(f"对象 {obj.name} 的派生条件", _derived, draft, index, obj)
+        rule_keys = set()
+        for rule in draft.rules:
+            key = (rule.owner_kind, rule.owner_id, rule.name.casefold())
+            _require(key not in rule_keys, "同一归属下规则英文标识重复")
+            rule_keys.add(key)
+            problems.check(f"规则 {rule.name}", _rule, draft, rule)
+        _mappings(draft, index, problems)
+        for link in draft.link_types:
+            if link.data_join is not None:
+                problems.check(f"关系 {link.name}", _join, draft, index, link, link.data_join)
+        for dataset in draft.datasets:
+            problems.check(f"数据集 {dataset.name}", _dataset, index, dataset)
+        metrics = {metric.id: metric for metric in draft.metrics}
+        for metric in draft.metrics:
+            problems.check(f"指标 {metric.name}", _metric, draft, index, metrics, metric)
+        for action in draft.actions:
+            problems.check(f"动作 {action.name}", _action, index, action)
+        problems.raise_any()
+    finally:
+        if not had_index:
+            object.__delattr__(draft, "_published_index")
     return draft

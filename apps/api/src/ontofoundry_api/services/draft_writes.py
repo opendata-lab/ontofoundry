@@ -57,6 +57,7 @@ from ontofoundry_api.domain.evidence import (
     check_material_evidence,
     reconcile_draft_evidence,
 )
+from ontofoundry_api.domain.graph import read_only_index
 from ontofoundry_api.domain.instances import (
     INSTANCE_KINDS,
     combined_snapshot,
@@ -193,11 +194,60 @@ def _prepare_evidence(
     old_by_id = {
         str(ev["id"]): ev for ev in (before_elem or {}).get("evidence") or [] if "id" in ev
     }
-    for entry in raw_list:
+    for ev_idx, entry in enumerate(raw_list):
         if not isinstance(entry, dict):
             continue
         kind = entry.get("kind")
         if kind == "material":
+            material_id = entry.get("material_id")
+            if not isinstance(material_id, str) or not material_id.strip():
+                raise ServiceError(
+                    "材料证据缺少有效的 material_id",
+                    code="VALIDATION_FAILED",
+                    status_code=422,
+                    details={
+                        "errors": [
+                            {
+                                "path": f"evidence.{ev_idx}.material_id",
+                                "code": "evidence_invalid",
+                                "message": "材料证据缺少有效的 material_id",
+                            }
+                        ]
+                    },
+                )
+            locator = entry.get("locator")
+            if not isinstance(locator, dict):
+                raise ServiceError(
+                    "材料证据缺少有效的 locator",
+                    code="VALIDATION_FAILED",
+                    status_code=422,
+                    details={
+                        "errors": [
+                            {
+                                "path": f"evidence.{ev_idx}.locator",
+                                "code": "evidence_invalid",
+                                "message": "材料证据缺少有效的 locator",
+                            }
+                        ]
+                    },
+                )
+            for bound_field in ("line_start", "line_end"):
+                bound_val = locator.get(bound_field)
+                if isinstance(bound_val, bool) or not isinstance(bound_val, int):
+                    raise ServiceError(
+                        f"材料证据 locator 缺少有效的整数 {bound_field}",
+                        code="VALIDATION_FAILED",
+                        status_code=422,
+                        details={
+                            "errors": [
+                                {
+                                    "path": f"evidence.{ev_idx}.locator.{bound_field}",
+                                    "code": "evidence_invalid",
+                                    "message": f"材料证据 locator 缺少有效的整数 {bound_field}",
+                                }
+                            ]
+                        },
+                    )
             _fill_material_sha(entry, lookup)
             if not entry.get("id"):
                 entry["id"] = str(uuid5(UUID(target_id), canonical(entry)))
@@ -219,6 +269,7 @@ def _check_datasets_for_write(
     """Reject unauthorized sources, bad dialects, unsafe SQL and known missing columns;
     return unbound/unsynced datasets as non-blocking completeness issues (MM-02)."""
     issues: list[dict[str, str]] = []
+    snapshot_tables_cache: dict[tuple[str, str], dict[str, dict[str, Any]] | None] = {}
     for index, dataset in datasets_to_check(before_defs, after_defs):
         label = dataset.display_name or dataset.name
         if not dataset.connection_id:
@@ -260,19 +311,16 @@ def _check_datasets_for_write(
                 raise DatasetSourceError(
                     "来源不在连接允许的业务范围", code="SOURCE_NOT_REGISTERED"
                 )
-            snapshot = db.get(MetadataSnapshotRecord, (source.connection.id, schema))
-            table = (
-                next(
-                    (
-                        t
-                        for t in snapshot.snapshot_json.get("tables", [])
-                        if t["name"] == ref.name
-                    ),
-                    None,
+            snap_key = (source.connection.id, schema)
+            if snap_key not in snapshot_tables_cache:
+                snapshot = db.get(MetadataSnapshotRecord, snap_key)
+                snapshot_tables_cache[snap_key] = (
+                    {t["name"]: t for t in snapshot.snapshot_json.get("tables", [])}
+                    if snapshot
+                    else None
                 )
-                if snapshot
-                else None
-            )
+            snap_tables = snapshot_tables_cache[snap_key]
+            table = snap_tables.get(ref.name) if snap_tables is not None else None
             if table is None:
                 unsynced = True
                 issues.append(
@@ -975,9 +1023,11 @@ def apply_changes(
                 if item.after is not None and item.target_kind not in INSTANCE_KINDS:
                     item.after = normalized[item.target_id]
 
-            group_items(before_combined, items, references_resolved=True)
+            group_items(
+                before_combined, items, references_resolved=True, validate_per_group=False
+            )
             candidate = apply_items(before_combined, items)
-            model = OntologyDraft.model_validate(definitions(candidate))
+            model = read_only_index(OntologyDraft.model_validate(definitions(candidate)))
             _no_required_rules(model, items)
             _validate_instance_structures(
                 model, definitions(before_combined), candidate, items, baseline

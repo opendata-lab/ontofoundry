@@ -262,7 +262,7 @@ class TableValueTypeSpec(Strict):
         max_length=100,
         description="绑定该值域的列，支持 '对象名.列名'、'表名.列名'、'schema.表名.列名' 或 {object/table, column}",
     )
-    values: list[str | int | float] | None = Field(
+    values: list[bool | int | float | str] | None = Field(
         default=None,
         min_length=1,
         max_length=200,
@@ -1650,6 +1650,8 @@ _COMMENT_SEPARATORS_RE = re.compile(r"[：:，,（(；;]")
 _COMMENT_VALUES_RE = re.compile(r"[：:]\s*([^，,；;。（(]+)")
 _COMMENT_VALUE_SPLIT_RE = re.compile(r"[/／、]")
 _NUMERIC_LITERAL_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
+_BOOL_TRUE_TOKENS = frozenset({"true", "1", "yes", "y", "t", "是", "真"})
+_BOOL_FALSE_TOKENS = frozenset({"false", "0", "no", "n", "f", "否", "假"})
 _SNAPSHOT_ALLOWED_KINDS = frozenset(
     {
         None,
@@ -1659,6 +1661,25 @@ _SNAPSHOT_ALLOWED_KINDS = frozenset(
         ValueKind.INTEGER,
     }
 )
+
+
+def _normalize_boolean_value(value: Any) -> bool | None:
+    """Normalize explicit boolean values (bool, 1/0, true/false, yes/no, 是/否)."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        if value == 1:
+            return True
+        if value == 0:
+            return False
+        return None
+    if isinstance(value, str):
+        token = value.strip().casefold()
+        if token in _BOOL_TRUE_TOKENS:
+            return True
+        if token in _BOOL_FALSE_TOKENS:
+            return False
+    return None
 
 
 def _split_comment(comment: str | None, *, covered: bool = False) -> tuple[str, str]:
@@ -2187,7 +2208,14 @@ def _add_objects_from_tables(
                 targets.append(pair)
             col_metas.append(col_meta)
 
-        kinds = {_inferred_value_kind(c.get("type")) for c in col_metas}
+        kinds: set[str] = set()
+        for pair in targets:
+            oi, cname = pair
+            if cname in args.objects[oi].boolean_columns:
+                kinds.add("boolean")
+            else:
+                table_cols = {c["name"]: c for c in resolved_tables_by_obj[oi]["columns"]}
+                kinds.add(_inferred_value_kind(table_cols[cname].get("type")))
         if len(kinds) > 1:
             raise _field_error(
                 f"值类型 {vt.name} 引用的列基础类型不一致（{', '.join(sorted(kinds))}）",
@@ -2197,8 +2225,8 @@ def _add_objects_from_tables(
             )
         base_kind = next(iter(kinds))
         first_col = col_metas[0]
-        raw_values = (
-            list(dict.fromkeys(vt.values))
+        raw_values: list[Any] | None = (
+            list(vt.values)
             if vt.values is not None
             else _comment_values(first_col.get("comment"))
         )
@@ -2210,23 +2238,36 @@ def _add_objects_from_tables(
                 status_code=422,
             )
         numeric = base_kind in {"integer", "decimal", "float"}
-        if numeric and not all(
-            not isinstance(v, bool) and _NUMERIC_LITERAL_RE.fullmatch(str(v)) for v in raw_values
-        ):
-            raise _field_error(
-                f"值类型 {vt.name} 是数值列（{base_kind}），取值 {raw_values} 不全是数字，请显式传入数值列表 values",
-                code="VALUE_TYPE_VALUES_INVALID",
-                path=f"/value_types/{vt_idx}/values",
-                status_code=422,
-            )
         if base_kind == "boolean":
-            quoted = ", ".join(
-                "TRUE" if (v is True or str(v).lower() == "true") else "FALSE"
-                for v in raw_values
-            )
+            normalized_bools: list[bool] = []
+            for v in raw_values:
+                norm = _normalize_boolean_value(v)
+                if norm is None:
+                    raise _field_error(
+                        f"值类型 {vt.name} 是布尔列，无法识别布尔取值 {v!r}（支持 true/false、1/0、yes/no、是/否）",
+                        code="VALUE_TYPE_VALUES_INVALID",
+                        path=f"/value_types/{vt_idx}/values",
+                        status_code=422,
+                    )
+                if norm not in normalized_bools:
+                    normalized_bools.append(norm)
+            raw_values = normalized_bools
+            quoted = ", ".join("TRUE" if v else "FALSE" for v in raw_values)
         elif numeric:
+            if not all(
+                not isinstance(v, bool) and _NUMERIC_LITERAL_RE.fullmatch(str(v))
+                for v in raw_values
+            ):
+                raise _field_error(
+                    f"值类型 {vt.name} 是数值列（{base_kind}），取值 {raw_values} 不全是数字，请显式传入数值列表 values",
+                    code="VALUE_TYPE_VALUES_INVALID",
+                    path=f"/value_types/{vt_idx}/values",
+                    status_code=422,
+                )
+            raw_values = list(dict.fromkeys(raw_values))
             quoted = ", ".join(str(v) for v in raw_values)
         else:
+            raw_values = list(dict.fromkeys(raw_values))
             quoted = ", ".join("'" + str(v).replace("'", "''") + "'" for v in raw_values)
 
         vt_ref = f"vt_{vt_idx}"

@@ -2729,6 +2729,214 @@ def test_add_objects_from_tables_structural_rejections(mcp_client):
     assert current["revision"] == before_rev
 
 
+def test_material_evidence_missing_fields_returns_business_error_not_500(mcp_client):
+    session = create_session(mcp_client)
+    mat = mcp_client.post(
+        ROOT + "/materials",
+        params={"name": "星港校验材料.md"},
+        content="第一行正文\n第二行正文".encode(),
+    ).json()
+    _seed_tables(
+        mcp_client,
+        "星港证据校验仓",
+        "doris",
+        "dw_ev",
+        [
+            {
+                "name": "dim_ev_case",
+                "kind": "table",
+                "comment": "证据校验表",
+                "primary_key": ["id"],
+                "columns": [
+                    {"name": "id", "type": "BIGINT", "nullable": False, "comment": "主键"},
+                    {"name": "status", "type": "VARCHAR(32)", "nullable": True, "comment": "状态：A/B"},
+                ],
+            }
+        ],
+    )
+
+    # 1. apply_changes: missing locator, missing material_id, missing line_end -> isError=False + field path.
+    apply_cases = [
+        (
+            {"kind": "material", "material_id": mat["id"]},
+            "evidence/0/locator",
+        ),
+        (
+            {"kind": "material", "locator": {"line_start": 1, "line_end": 1}},
+            "evidence/0/material_id",
+        ),
+        (
+            {"kind": "material", "material_id": mat["id"], "locator": {"line_start": 1}},
+            "evidence/0/locator/line_end",
+        ),
+    ]
+    for bad_ev, expected_path_suffix in apply_cases:
+        res = _call(
+            mcp_client,
+            "apply_changes",
+            {
+                "session_id": session["id"],
+                "ops": [
+                    {
+                        "operation": "create",
+                        "target_kind": "object_type",
+                        "fields": {"name": "fiction_bad_ev", "evidence": [bad_ev]},
+                    }
+                ],
+            },
+        )
+        assert res["isError"] is False, res
+        sc = res["structuredContent"]
+        assert sc["ok"] is False
+        assert sc["errors"][0]["path"].endswith(expected_path_suffix)
+
+    # 2. add_objects_from_tables: missing locator on object evidence and value_type evidence -> isError=False.
+    obj_ev_res = _call(
+        mcp_client,
+        "add_objects_from_tables",
+        {
+            "session_id": session["id"],
+            "objects": [
+                {
+                    "table": "dw_ev.dim_ev_case",
+                    "name": "ev_case_obj",
+                    "evidence": [{"kind": "material", "material_id": mat["id"]}],
+                }
+            ],
+        },
+    )
+    assert obj_ev_res["isError"] is False
+    assert obj_ev_res["structuredContent"]["ok"] is False
+    assert obj_ev_res["structuredContent"]["errors"][0]["path"].endswith("evidence/0/locator")
+
+    vt_ev_res = _call(
+        mcp_client,
+        "add_objects_from_tables",
+        {
+            "session_id": session["id"],
+            "objects": [{"table": "dw_ev.dim_ev_case", "name": "ev_case_obj2"}],
+            "value_types": [
+                {
+                    "name": "ev_case_status_vt",
+                    "columns": ["ev_case_obj2.status"],
+                    "evidence": [{"kind": "material", "material_id": mat["id"]}],
+                }
+            ],
+        },
+    )
+    assert vt_ev_res["isError"] is False
+    assert vt_ev_res["structuredContent"]["ok"] is False
+    assert vt_ev_res["structuredContent"]["errors"][0]["path"].endswith("evidence/0/locator")
+
+
+def test_add_objects_from_tables_boolean_value_domain_normalization(mcp_client):
+    session = create_session(mcp_client)
+    _seed_tables(
+        mcp_client,
+        "星港布尔值域仓",
+        "doris",
+        "dw_bool",
+        [
+            {
+                "name": "dim_feature_flag",
+                "kind": "table",
+                "comment": "功能开关表",
+                "primary_key": ["flag_id"],
+                "columns": [
+                    {"name": "flag_id", "type": "BIGINT", "nullable": False, "comment": "开关编号"},
+                    {"name": "is_enabled", "type": "BOOLEAN", "nullable": False, "comment": "启用：是/否"},
+                    {"name": "is_default", "type": "TINYINT", "nullable": False, "comment": "是否默认：1/0"},
+                    {"name": "is_legacy", "type": "BOOLEAN", "nullable": False, "comment": "状态：开启/关闭"},
+                ],
+            }
+        ],
+    )
+
+    # 1. Unrecognizable boolean enum in comment or explicit values -> rejected at /value_types/0/values.
+    bad_comment = _call(
+        mcp_client,
+        "add_objects_from_tables",
+        {
+            "session_id": session["id"],
+            "objects": [{"table": "dw_bool.dim_feature_flag", "name": "feature_flag_bad"}],
+            "value_types": [
+                {"name": "legacy_flag_vt", "columns": ["feature_flag_bad.is_legacy"]}
+            ],
+        },
+    )
+    assert bad_comment["isError"] is False
+    assert bad_comment["structuredContent"]["ok"] is False
+    assert bad_comment["structuredContent"]["code"] == "value_type_values_invalid"
+    assert bad_comment["structuredContent"]["errors"][0]["path"] == "/value_types/0/values"
+
+    bad_explicit = _call(
+        mcp_client,
+        "add_objects_from_tables",
+        {
+            "session_id": session["id"],
+            "objects": [{"table": "dw_bool.dim_feature_flag", "name": "feature_flag_bad2"}],
+            "value_types": [
+                {
+                    "name": "legacy_flag_vt2",
+                    "columns": ["feature_flag_bad2.is_enabled"],
+                    "values": ["开启", "关闭"],
+                }
+            ],
+        },
+    )
+    assert bad_explicit["isError"] is False
+    assert bad_explicit["structuredContent"]["ok"] is False
+    assert bad_explicit["structuredContent"]["code"] == "value_type_values_invalid"
+    assert bad_explicit["structuredContent"]["errors"][0]["path"] == "/value_types/0/values"
+
+    # 2. Valid boolean comment ("启用：是/否") and boolean_columns with explicit [1, 0]
+    # both normalize to [True, False], matching the persisted IN (TRUE, FALSE) rule.
+    ok_res = _call(
+        mcp_client,
+        "add_objects_from_tables",
+        {
+            "session_id": session["id"],
+            "objects": [
+                {
+                    "table": "dw_bool.dim_feature_flag",
+                    "name": "feature_flag",
+                    "boolean_columns": ["is_default"],
+                }
+            ],
+            "value_types": [
+                {"name": "enabled_bool_vt", "columns": ["feature_flag.is_enabled"]},
+                {
+                    "name": "default_bool_vt",
+                    "columns": ["feature_flag.is_default"],
+                    "values": [1, 0],
+                },
+            ],
+        },
+    )
+    assert ok_res["isError"] is False
+    sc = ok_res["structuredContent"]
+    assert sc["ok"] is True
+    vts = {v["name"]: v for v in sc["value_types"]}
+    assert vts["enabled_bool_vt"]["value_kind"] == "boolean"
+    assert vts["enabled_bool_vt"]["values"] == [True, False]
+    assert vts["default_bool_vt"]["value_kind"] == "boolean"
+    assert vts["default_bool_vt"]["values"] == [True, False]
+
+    enabled_rule = _call(
+        mcp_client,
+        "get_element",
+        {"session_id": session["id"], "id": vts["enabled_bool_vt"]["rule_id"]},
+    )["structuredContent"]["definition"]
+    assert enabled_rule["expression"] == "enabled_bool_vt IN (TRUE, FALSE)"
+
+    default_rule = _call(
+        mcp_client,
+        "get_element",
+        {"session_id": session["id"], "id": vts["default_bool_vt"]["rule_id"]},
+    )["structuredContent"]["definition"]
+    assert default_rule["expression"] == "default_bool_vt IN (TRUE, FALSE)"
+
+
 def test_add_objects_from_tables_164_tables_scale(mcp_client):
     import time
 
@@ -2737,17 +2945,25 @@ def test_add_objects_from_tables_164_tables_scale(mcp_client):
     object_specs = []
     for i in range(164):
         table_name = f"fct_starport_biz_{i:03d}"
+        columns = [
+            {"name": "biz_id", "type": "BIGINT", "nullable": False, "comment": "业务编号"},
+            {"name": "biz_name", "type": "VARCHAR(128)", "nullable": False, "comment": "业务名称"},
+            {"name": "biz_amt", "type": "DECIMALV3(18,2)", "nullable": True, "comment": "业务金额"},
+            {"name": "biz_dt", "type": "DATEV2", "nullable": False, "comment": "业务日期"},
+            {"name": "created_ts", "type": "DATETIMEV2(0)", "nullable": False, "comment": "创建时间"},
+            {"name": "is_active", "type": "BOOLEAN", "nullable": False, "comment": "是否有效"},
+            {"name": "region_code", "type": "VARCHAR(32)", "nullable": True, "comment": "大区编码"},
+            {"name": "channel_code", "type": "VARCHAR(32)", "nullable": True, "comment": "渠道编码"},
+            {"name": "qty", "type": "INT", "nullable": True, "comment": "业务数量"},
+            {"name": "remark", "type": "VARCHAR(255)", "nullable": True, "comment": "业务备注"},
+        ]
         tables.append(
             {
                 "name": table_name,
                 "kind": "table",
                 "comment": f"虚构星港业务宽表_{i:03d}",
                 "primary_key": ["biz_id"],
-                "columns": [
-                    {"name": "biz_id", "type": "BIGINT", "nullable": False, "comment": "业务编号"},
-                    {"name": "biz_name", "type": "VARCHAR(128)", "nullable": False, "comment": "业务名称"},
-                    {"name": "biz_amt", "type": "DECIMALV3(18,2)", "nullable": True, "comment": "业务金额"},
-                ],
+                "columns": columns,
             }
         )
         object_specs.append(
@@ -2774,20 +2990,30 @@ def test_add_objects_from_tables_164_tables_scale(mcp_client):
     assert sc["issues"] == []
     assert sc["summary"] == {
         "object_types": 164,
-        "properties": 492,
+        "properties": 1640,
         "value_types": 0,
         "rules": 0,
         "datasets": 164,
         "mappings": 164,
     }
     assert len(sc["objects"]) == 164
+    expected_cols = {
+        "biz_id",
+        "biz_name",
+        "biz_amt",
+        "biz_dt",
+        "created_ts",
+        "is_active",
+        "region_code",
+        "channel_code",
+        "qty",
+        "remark",
+    }
     for obj in sc["objects"]:
         assert obj["object_type_id"]
         assert obj["dataset_id"]
         assert obj["mapping_id"]
-        assert set(obj["properties"]) == {"biz_id", "biz_name", "biz_amt"}
+        assert set(obj["properties"]) == expected_cols
         assert obj["title_property_id"] == obj["properties"]["biz_name"]["property_id"]
-    # Recorded for handoff benchmark report; target is <= 20s once Track A removes
-    # per-item O(N^2) group_items validation in contracts/proposals.py.
-    assert elapsed > 0
-    print(f"\n[benchmark] add_objects_from_tables 164 tables (984 ops): {elapsed:.2f}s")
+    assert elapsed < 20.0, f"164x10 add_objects_from_tables took {elapsed:.2f}s (limit 20s)"
+    print(f"\n[benchmark] add_objects_from_tables 164x10 tables (2132 ops): {elapsed:.2f}s")
