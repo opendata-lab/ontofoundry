@@ -682,6 +682,7 @@ export type OntologySearchHit = {
 export type OntologySearchResult = {
   workspace_id: UUID;
   version_id: UUID | null;
+  version_number?: number | null;
   retrieval: { keyword: boolean; vector: boolean };
   items: OntologySearchHit[];
   unmatched_terms: string[];
