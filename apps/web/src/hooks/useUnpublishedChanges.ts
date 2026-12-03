@@ -66,6 +66,11 @@ export function useUnpublishedChanges(
   const loadedRevisionRef = useRef<number | null>(loadedRevision);
   loadedRevisionRef.current = loadedRevision;
 
+  const onStaleRef = useRef(onStale);
+  onStaleRef.current = onStale;
+
+  const syncedRevisionRef = useRef<{ sessionId: string; revision: number } | null>(null);
+
   const sessionId = session?.id ?? null;
   const workspaceId = session?.workspace_id ?? null;
   const revision = session?.revision;
@@ -73,7 +78,27 @@ export function useUnpublishedChanges(
 
   const reload = useCallback(() => setRefresh((n) => n + 1), []);
 
+  const recheck = useCallback(() => {
+    syncedRevisionRef.current = null;
+    onStaleRef.current();
+    setRefresh((n) => n + 1);
+  }, []);
+
+  const syncIfSessionBehind = useCallback(
+    (targetSessionId: string, pageRevision: number | undefined, requestedRevision: number | null) => {
+      if (pageRevision === undefined) return;
+      const currentRevision = sessionRef.current?.revision ?? requestedRevision;
+      if (currentRevision === null || pageRevision <= currentRevision) return;
+      const last = syncedRevisionRef.current;
+      if (last && last.sessionId === targetSessionId && last.revision >= pageRevision) return;
+      syncedRevisionRef.current = { sessionId: targetSessionId, revision: pageRevision };
+      onStaleRef.current();
+    },
+    [],
+  );
+
   useEffect(() => {
+    syncedRevisionRef.current = null;
     setItemErrors({});
     setError("");
     setIssuesError("");
@@ -123,6 +148,7 @@ export function useUnpublishedChanges(
         }
         setNextCursor(page.next_cursor);
         setLoadedRevision(page.session_revision ?? requestedRevision);
+        syncIfSessionBehind(sessionId, page.session_revision, requestedRevision);
       })
       .catch((e: unknown) => {
         if (changesGen.current !== gen) return;
@@ -134,18 +160,20 @@ export function useUnpublishedChanges(
     return () => {
       changesGen.current += 1;
     };
-  }, [sessionId, workspaceId, revision, draftSha, actorFilter, refresh]);
+  }, [sessionId, workspaceId, revision, draftSha, actorFilter, refresh, syncIfSessionBehind]);
 
   // Keep unfiltered total (including staged instances) accurate even while filtered by actor.
   const unfilteredGen = useRef(0);
   useEffect(() => {
     if (!sessionId || !workspaceId || actorFilter === "all") return;
     const gen = ++unfilteredGen.current;
+    const requestedRevision = revision ?? null;
     modelingApi
       .unpublishedChanges({ id: sessionId, workspace_id: workspaceId }, { limit: 1 })
       .then((page) => {
         if (unfilteredGen.current !== gen) return;
         setUnfilteredTotal(page.total);
+        syncIfSessionBehind(sessionId, page.session_revision, requestedRevision);
       })
       .catch(() => {
         // Keep last known unfiltered total when the count probe fails.
@@ -153,7 +181,7 @@ export function useUnpublishedChanges(
     return () => {
       unfilteredGen.current += 1;
     };
-  }, [sessionId, workspaceId, revision, draftSha, actorFilter, refresh]);
+  }, [sessionId, workspaceId, revision, draftSha, actorFilter, refresh, syncIfSessionBehind]);
 
   const issuesGen = useRef(0);
   useEffect(() => {
@@ -306,6 +334,7 @@ export function useUnpublishedChanges(
     loadingMore,
     issuesLoading: loadingIssues,
     reload,
+    recheck,
     loadMore,
     undo,
   };

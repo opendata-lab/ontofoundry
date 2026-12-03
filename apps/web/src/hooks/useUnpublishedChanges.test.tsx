@@ -208,4 +208,40 @@ describe("useUnpublishedChanges", () => {
     await waitFor(() => expect(result.current.total).toBe(0));
     expect(result.current.unfilteredTotal).toBe(2);
   });
+
+  it("refreshes the session immediately when unpublishedChanges returns a newer revision and on recheck", async () => {
+    const onStale = vi.fn();
+    vi.mocked(modelingApi.unpublishedChanges).mockResolvedValue({
+      items: [change()],
+      next_cursor: null,
+      total: 1,
+      session_revision: 4,
+    });
+
+    const initial = modelingSession({ id: "s1", workspace_id: "w1", revision: 3 });
+    const { result, rerender } = renderHook(
+      ({ session }) => useUnpublishedChanges(session, vi.fn(), onStale),
+      { initialProps: { session: initial } },
+    );
+
+    await waitFor(() => expect(result.current.loadedRevision).toBe(4));
+    expect(onStale).toHaveBeenCalledTimes(1);
+
+    // Once the refreshed session catches up to revision 4, no further stale refresh is triggered.
+    rerender({ session: modelingSession({ id: "s1", workspace_id: "w1", revision: 4 }) });
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(onStale).toHaveBeenCalledTimes(1);
+
+    // Explicit recheck refreshes both the session and the unpublished changes / publish issues.
+    const changesCallsBefore = vi.mocked(modelingApi.unpublishedChanges).mock.calls.length;
+    const issuesCallsBefore = vi.mocked(modelingApi.publishIssues).mock.calls.length;
+    act(() => result.current.recheck());
+    expect(onStale).toHaveBeenCalledTimes(2);
+    await waitFor(() =>
+      expect(vi.mocked(modelingApi.unpublishedChanges).mock.calls.length).toBeGreaterThan(changesCallsBefore),
+    );
+    await waitFor(() =>
+      expect(vi.mocked(modelingApi.publishIssues).mock.calls.length).toBeGreaterThan(issuesCallsBefore),
+    );
+  });
 });

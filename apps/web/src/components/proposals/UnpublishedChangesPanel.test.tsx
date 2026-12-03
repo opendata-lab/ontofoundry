@@ -1,8 +1,9 @@
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { catalogApi, modelingApi, proposalsApi } from "../../api/client";
 import type { DraftIssue, ModelingSession, UnpublishedChange } from "../../api/types";
-import type { UnpublishedChangesState } from "../../hooks/useUnpublishedChanges";
+import { useUnpublishedChanges, type UnpublishedChangesState } from "../../hooks/useUnpublishedChanges";
 import { modelingSession } from "../../test/apiRecords";
 import { renderWithProviders } from "../../test/renderWithProviders";
 import { UnpublishedChangesPanel } from "./UnpublishedChangesPanel";
@@ -12,7 +13,12 @@ vi.mock("../../api/client", async (importOriginal) => {
   return {
     ...original,
     catalogApi: { ...original.catalogApi, connections: vi.fn() },
-    modelingApi: { ...original.modelingApi, materials: vi.fn() },
+    modelingApi: {
+      ...original.modelingApi,
+      materials: vi.fn(),
+      unpublishedChanges: vi.fn(),
+      publishIssues: vi.fn(),
+    },
     proposalsApi: { ...original.proposalsApi, changeEvents: vi.fn() },
   };
 });
@@ -110,6 +116,7 @@ function makeState(overrides: Partial<UnpublishedChangesState> = {}): Unpublishe
     loadingMore: false,
     issuesLoading: false,
     reload: vi.fn(),
+    recheck: vi.fn(),
     loadMore: vi.fn(),
     undo: vi.fn().mockResolvedValue(null),
     ...overrides,
@@ -399,5 +406,43 @@ describe("UnpublishedChangesPanel", () => {
     );
     expect(screen.queryByText("当前草稿满足发布条件")).toBeNull();
     expect(screen.getByText("发布前检查失败")).toBeInTheDocument();
+  });
+
+  it("refreshes the session and re-enables undo when unpublished changes returns a newer revision, and refreshes session on recheck", async () => {
+    const item = makeChange();
+    vi.mocked(modelingApi.unpublishedChanges).mockResolvedValue({
+      items: [item],
+      next_cursor: null,
+      total: 1,
+      session_revision: 4,
+    });
+    vi.mocked(modelingApi.publishIssues).mockResolvedValue({
+      publishable: true,
+      issues: [],
+      warnings: [],
+    });
+
+    const refreshSession = vi.fn();
+    function Harness() {
+      const [session, setSession] = useState<ModelingSession>(() =>
+        modelingSession({ id: "s1", workspace_id: "w1", revision: 3 }),
+      );
+      const onStale = () => {
+        refreshSession();
+        setSession((prev) => ({ ...prev, revision: 4 }));
+      };
+      const unpublished = useUnpublishedChanges(session, setSession, onStale);
+      return <UnpublishedChangesPanel session={session} unpublished={unpublished} running={false} />;
+    }
+
+    renderWithProviders(<Harness />);
+
+    await waitFor(() => expect(refreshSession).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.getByRole("button", { name: "撤销 供应商" })).toBeEnabled());
+
+    // Clicking 「重新检查」 in the publish-issues tab also refreshes the session.
+    fireEvent.click(screen.getByRole("tab", { name: /发布前问题/ }));
+    fireEvent.click(screen.getByRole("button", { name: /重新检查/ }));
+    await waitFor(() => expect(refreshSession).toHaveBeenCalledTimes(2));
   });
 });

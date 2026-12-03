@@ -210,7 +210,7 @@ export function UnpublishedChangesPanel(props: Props) {
     return (
       <Flex vertical gap="small" className="p-6">
         <Alert type="error" showIcon message={props.unpublished.error} />
-        <Button size="small" className="self-start" onClick={props.unpublished.reload}>
+        <Button size="small" className="self-start" onClick={props.unpublished.recheck}>
           重新加载
         </Button>
       </Flex>
@@ -641,7 +641,7 @@ function UnpublishedChangesReview({
               type="text"
               loading={unpublished.issuesLoading}
               icon={<RefreshCw size={13} />}
-              onClick={unpublished.reload}
+              onClick={unpublished.recheck}
             >
               重新检查
             </Button>
@@ -655,7 +655,7 @@ function UnpublishedChangesReview({
             ) : unpublished.issuesError ? (
               <div className="flex flex-col gap-2 p-4">
                 <Alert type="error" showIcon message={unpublished.issuesError} />
-                <Button size="small" className="self-start" onClick={unpublished.reload}>
+                <Button size="small" className="self-start" onClick={unpublished.recheck}>
                   重试
                 </Button>
               </div>

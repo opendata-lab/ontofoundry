@@ -42,6 +42,7 @@ vi.mock("../hooks/useUnpublishedChanges", () => ({
     loadingMore: false,
     issuesLoading: false,
     reload: context.reloadUnpublished,
+    recheck: vi.fn(),
     loadMore: vi.fn(),
     undo: vi.fn(),
   }),

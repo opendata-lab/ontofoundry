@@ -52,6 +52,7 @@ function unpublishedState(extra: Partial<UnpublishedChangesState> = {}): Unpubli
     loadingMore: false,
     issuesLoading: false,
     reload: vi.fn(),
+    recheck: vi.fn(),
     loadMore: vi.fn(),
     undo: vi.fn(),
     ...extra,
