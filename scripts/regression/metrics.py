@@ -15,9 +15,19 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .config import DEFAULT_ARCH164_CHECKLIST_PATH
+from .config import DEFAULT_SYNTHETIC_CHECKLIST_PATH
 
 LEGACY_WRITE_TOOL_KINDS = frozenset({"bash:prepare_result.py"})
+KNOWN_SKILL_SCRIPTS = frozenset({
+    "init_workflow.py",
+    "read_input.py",
+    "show_element.py",
+    "show_example.py",
+    "expand_tables.py",
+    "build_update.py",
+    "prepare_result.py",
+    "table_format.py",
+})
 MCP_WRITE_TOOL_NAMES = ("apply_changes", "add_objects_from_tables")
 
 _SKILL_SCRIPT_PATH_RE = re.compile(r"(?:/opt/skills/|integrations/dataagent/)")
@@ -50,12 +60,16 @@ def classify_tool_call(tool_name: str, tool_input: dict[str, Any]) -> str:
         command = str(tool_input.get("command") or tool_input.get("cmd") or "")
         script = re.search(r"([\w-]+\.py)", command)
         if script:
-            return f"bash:{script.group(1)}"
+            name = script.group(1)
+            return f"bash:{name}" if name in KNOWN_SKILL_SCRIPTS else "bash:script"
         parts = command.split()
-        return "bash:" + (parts[0] if parts else "?")
+        verb = Path(parts[0]).name if parts else "?"
+        if "." in verb or "/" in verb or not re.fullmatch(r"[A-Za-z0-9_-]{1,24}", verb):
+            return "bash:cmd"
+        return f"bash:{verb}"
     if lower in {"read", "read_file"}:
-        path = str(tool_input.get("path") or tool_input.get("file_path") or "")
-        return "read:" + (Path(path).name if path else "?")
+        # Never embed file basenames in tool_calls_by_kind keys so private material filenames cannot leak.
+        return "read"
     if lower in {"write", "write_file", "edit", "edit_file"}:
         return lower
     return tool_name or "unknown"
@@ -666,10 +680,16 @@ def _dataset_keys(ds: dict[str, Any]) -> set[str]:
     return keys
 
 
-def _link_keys(link: dict[str, Any]) -> set[str]:
+def _link_keys(link: dict[str, Any], objects_by_id: dict[str, str] | None = None) -> set[str]:
     keys: set[str] = set()
-    if link.get("name"):
-        keys.add(str(link["name"]).strip())
+    name = str(link.get("name") or "").strip()
+    if name:
+        keys.add(name)
+        if objects_by_id:
+            src = objects_by_id.get(str(link.get("source_type_id") or ""))
+            dst = objects_by_id.get(str(link.get("target_type_id") or ""))
+            if src and dst:
+                keys.add(f"{src}.{name}->{dst}")
     if link.get("id"):
         keys.add(str(link["id"]).strip())
     return keys
@@ -683,39 +703,32 @@ def _score_against_fixed_checklist(
 ) -> tuple[dict[str, int], dict[str, int]]:
     datasets = [el for (kind, _), el in elements.items() if kind == "dataset"]
     links = [el for (kind, _), el in elements.items() if kind == "link_type"]
+    objects_by_id = {
+        str(el.get("id") or eid): str(el.get("name") or "")
+        for (kind, eid), el in elements.items()
+        if kind == "object_type" and el.get("name")
+    }
 
-    if expected_snapshot_tables:
-        snap_identified = 0
-        for expected in expected_snapshot_tables:
-            matched = next((d for d in datasets if expected in _dataset_keys(d)), None)
-            if matched and matched.get("snapshot_date_column"):
-                snap_identified += 1
-        snap_ratio = {"identified": snap_identified, "total": len(expected_snapshot_tables)}
-    else:
-        snap_ratio = {
-            "identified": sum(1 for d in datasets if d.get("snapshot_date_column")),
-            "total": len(datasets),
-        }
+    snap_identified = 0
+    for expected in expected_snapshot_tables:
+        matched = next((d for d in datasets if expected in _dataset_keys(d)), None)
+        if matched and matched.get("snapshot_date_column"):
+            snap_identified += 1
+    snap_ratio = {"identified": snap_identified, "total": len(expected_snapshot_tables)}
 
-    if expected_join_links:
-        join_identified = 0
-        for expected in expected_join_links:
-            matched = next((lk for lk in links if expected in _link_keys(lk)), None)
-            if matched and matched.get("data_join"):
-                join_identified += 1
-        join_ratio = {"identified": join_identified, "total": len(expected_join_links)}
-    else:
-        join_ratio = {
-            "identified": sum(1 for lk in links if lk.get("data_join")),
-            "total": len(links),
-        }
+    join_identified = 0
+    for expected in expected_join_links:
+        matched = next((lk for lk in links if expected in _link_keys(lk, objects_by_id)), None)
+        if matched and matched.get("data_join"):
+            join_identified += 1
+    join_ratio = {"identified": join_identified, "total": len(expected_join_links)}
 
     return snap_ratio, join_ratio
 
 
 def load_fixed_checklist(path: Path | None = None) -> dict[str, Any]:
-    """Load the fixed expected snapshot-table and physical-join checklist JSON."""
-    target = path or DEFAULT_ARCH164_CHECKLIST_PATH
+    """Load a fixed expected snapshot-table and physical-join checklist JSON."""
+    target = path or DEFAULT_SYNTHETIC_CHECKLIST_PATH
     return json.loads(target.read_text(encoding="utf-8"))
 
 
@@ -735,9 +748,10 @@ def compute_import_and_agent_metrics(
 
     Works uniformly for legacy (import proposal batch vs agent proposal batch) and
     simplified (pre-conversation imported draft vs post-conversation draft).
-    Always scores snapshot columns and physical joins against a fixed expected checklist
-    (defaulting to the committed fictional checklist file) rather than deriving denominators
-    from the import result.
+    When `expected_checklist` is None (no private checklist provided), snapshot/join
+    metrics are marked unavailable rather than scored against an unrelated synthetic list
+    or derived from the import result. When provided, baseline hit thresholds in the
+    checklist are checked against final hits.
     """
     _ = (post_changes_count, post_changes_available)
     if mode == "legacy":
@@ -751,21 +765,46 @@ def compute_import_and_agent_metrics(
         import_changes = pre_changes_count if pre_changes_count is not None else len(pre_elements)
         agent_submitted = False  # determined below from per-element diff
 
-    checklist_data = expected_checklist if expected_checklist is not None else load_fixed_checklist()
-    expected_snaps = [str(x) for x in (checklist_data.get("snapshot_tables") or []) if str(x).strip()]
-    expected_joins = [str(x) for x in (checklist_data.get("physical_join_links") or []) if str(x).strip()]
-    checklist_source = "external_file" if expected_checklist is not None else "committed_default"
+    checklist_available = expected_checklist is not None
+    import_snap: dict[str, int] | None = None
+    import_joins: dict[str, int] | None = None
+    final_snap: dict[str, int] | None = None
+    final_joins: dict[str, int] | None = None
+    snap_added: int | None = None
+    joins_added: int | None = None
+    expected_snaps: list[str] = []
+    expected_joins: list[str] = []
+    baseline_snap: int | None = None
+    baseline_joins: int | None = None
+    meets_snap: bool | None = None
+    meets_joins: bool | None = None
+    meets_baseline: bool | None = None
 
-    import_snap, import_joins = _score_against_fixed_checklist(
-        pre_elements,
-        expected_snapshot_tables=expected_snaps,
-        expected_join_links=expected_joins,
-    )
-    final_snap, final_joins = _score_against_fixed_checklist(
-        post_elements,
-        expected_snapshot_tables=expected_snaps,
-        expected_join_links=expected_joins,
-    )
+    if checklist_available:
+        assert expected_checklist is not None
+        expected_snaps = [str(x) for x in (expected_checklist.get("snapshot_tables") or []) if str(x).strip()]
+        expected_joins = [str(x) for x in (expected_checklist.get("physical_join_links") or []) if str(x).strip()]
+        import_snap, import_joins = _score_against_fixed_checklist(
+            pre_elements,
+            expected_snapshot_tables=expected_snaps,
+            expected_join_links=expected_joins,
+        )
+        final_snap, final_joins = _score_against_fixed_checklist(
+            post_elements,
+            expected_snapshot_tables=expected_snaps,
+            expected_join_links=expected_joins,
+        )
+        snap_added = max(0, final_snap["identified"] - import_snap["identified"])
+        joins_added = max(0, final_joins["identified"] - import_joins["identified"])
+
+        baseline = expected_checklist.get("baseline") if isinstance(expected_checklist.get("baseline"), dict) else {}
+        raw_b_snap = baseline.get("snapshot_hits", expected_checklist.get("baseline_snapshot_hits"))
+        raw_b_join = baseline.get("physical_join_hits", expected_checklist.get("baseline_join_hits"))
+        baseline_snap = int(raw_b_snap) if isinstance(raw_b_snap, int) and not isinstance(raw_b_snap, bool) else len(expected_snaps)
+        baseline_joins = int(raw_b_join) if isinstance(raw_b_join, int) and not isinstance(raw_b_join, bool) else len(expected_joins)
+        meets_snap = final_snap["identified"] >= baseline_snap
+        meets_joins = final_joins["identified"] >= baseline_joins
+        meets_baseline = meets_snap and meets_joins
 
     pre_keys = set(pre_elements.keys())
     post_keys = set(post_elements.keys())
@@ -776,14 +815,14 @@ def compute_import_and_agent_metrics(
     )
     delta_elements = added + updated + deleted
 
-    snap_added = max(0, final_snap["identified"] - import_snap["identified"])
-    joins_added = max(0, final_joins["identified"] - import_joins["identified"])
-
     if mode == "legacy":
         if not agent_submitted:
             agent_changes_count: int | None = 0
             agent_changes_available = True
-            added = updated = deleted = snap_added = joins_added = 0
+            added = updated = deleted = 0
+            if checklist_available:
+                snap_added = 0
+                joins_added = 0
         else:
             agent_changes_count = delta_elements if pre_elements else len((agent_batch or {}).get("items") or [])
             agent_changes_available = True
@@ -813,6 +852,7 @@ def compute_import_and_agent_metrics(
         "mappings_count": import_by_kind.get("mapping", 0),
         "snapshot_columns": import_snap,
         "physical_joins": import_joins,
+        "checklist_available": checklist_available,
     }
     agent_delta = {
         "submitted": agent_submitted,
@@ -834,15 +874,22 @@ def compute_import_and_agent_metrics(
         "mappings_count": final_by_kind.get("mapping", 0),
         "snapshot_columns": final_snap,
         "physical_joins": final_joins,
+        "checklist_available": checklist_available,
     }
     return {
         "import_result": import_result,
         "agent_delta": agent_delta,
         "final_ontology": final_ontology,
         "checklist": {
-            "source": checklist_source,
-            "expected_snapshot_count": len(expected_snaps),
-            "expected_join_count": len(expected_joins),
+            "available": checklist_available,
+            "source": "external_file" if checklist_available else "unavailable",
+            "expected_snapshot_count": len(expected_snaps) if checklist_available else None,
+            "expected_join_count": len(expected_joins) if checklist_available else None,
+            "baseline_snapshot_hits": baseline_snap,
+            "baseline_join_hits": baseline_joins,
+            "meets_snapshot_baseline": meets_snap,
+            "meets_join_baseline": meets_joins,
+            "meets_baseline": meets_baseline,
         },
     }
 
@@ -977,18 +1024,20 @@ def _extract_issue_messages(review: dict[str, Any]) -> list[str]:
     for key in ("_pre_acceptance_issues", "pre_acceptance_issues", "pre_acceptance_issue_samples"):
         for item in review.get(key) or []:
             messages.append(str(item))
-    pre_pub = review.get("pre_publish_issues")
-    if isinstance(pre_pub, dict):
-        for item in pre_pub.get("issues") or []:
-            if isinstance(item, dict):
-                messages.append(str(item.get("message") or item.get("detail") or item))
-            else:
-                messages.append(str(item))
-    elif isinstance(pre_pub, list):
-        for item in pre_pub:
-            messages.append(str(item.get("message") if isinstance(item, dict) else item))
-    for item in review.get("publish_definition_issue_messages") or []:
-        messages.append(str(item))
+    for pub_key in ("_pre_publish_issues", "pre_publish_issues"):
+        pre_pub = review.get(pub_key)
+        if isinstance(pre_pub, dict):
+            for item in pre_pub.get("issues") or []:
+                if isinstance(item, dict):
+                    messages.append(str(item.get("message") or item.get("detail") or item))
+                else:
+                    messages.append(str(item))
+        elif isinstance(pre_pub, list):
+            for item in pre_pub:
+                messages.append(str(item.get("message") if isinstance(item, dict) else item))
+    for def_key in ("_publish_definition_issue_messages", "publish_definition_issue_messages"):
+        for item in review.get(def_key) or []:
+            messages.append(str(item))
     return list(dict.fromkeys(messages))
 
 
@@ -1193,7 +1242,6 @@ def evaluate_doris_v2_v3_types(
         "unbound_columns": unbound_columns,
         "mismatched_value_kinds": mismatched_value_kinds,
         "type_verification_issues_count": len(type_issues),
-        "type_verification_issue_samples": type_issues[:5],
         "review": review,
         "passed": passed,
     }
@@ -1278,13 +1326,20 @@ def _fmt_changes(res: dict[str, Any]) -> str:
 
 
 def _fmt_split_ratio(res: dict[str, Any], field: str, delta_field: str) -> str:
+    checklist = res.get("checklist")
+    if isinstance(checklist, dict) and checklist.get("available") is False:
+        return "不可用"
     imp = res.get("import_result")
     delta = res.get("agent_delta")
     final_onto = res.get("final_ontology") or res.get("ontology") or {}
     if isinstance(imp, dict) and imp.get("has_import") and isinstance(delta, dict):
+        if imp.get(field) is None or final_onto.get(field) is None:
+            return "不可用"
         imp_r = _fmt_ratio(imp.get(field))
         fin_r = _fmt_ratio(final_onto.get(field))
-        return f"导 {imp_r} → 终 {fin_r} (+{delta.get(delta_field, 0)})"
+        added = delta.get(delta_field)
+        added_str = f"+{added}" if isinstance(added, int) else "不可用"
+        return f"导 {imp_r} → 终 {fin_r} ({added_str})"
     return _fmt_ratio((res.get("ontology") or {}).get(field))
 
 

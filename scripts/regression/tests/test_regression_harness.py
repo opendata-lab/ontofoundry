@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import http.client
 import json
 import urllib.error
 from pathlib import Path
@@ -10,7 +11,7 @@ from pathlib import Path
 import pytest
 from regression.config import (
     ALL_CASES,
-    DEFAULT_ARCH164_CHECKLIST_PATH,
+    DEFAULT_SYNTHETIC_CHECKLIST_PATH,
     RegressionConfig,
     parse_env_file,
 )
@@ -730,12 +731,57 @@ def test_import_vs_agent_delta_zero_agent_submission_and_fixed_checklist():
     assert split_done["final_ontology"]["snapshot_columns"] == {"identified": 1, "total": 2}
     assert split_done["final_ontology"]["physical_joins"] == {"identified": 2, "total": 2}
 
-    # Committed default checklist file exists, is fictional, and is used when no override is passed.
-    assert DEFAULT_ARCH164_CHECKLIST_PATH.is_file()
-    split_default = compute_import_and_agent_metrics(mode="legacy", import_batch=import_batch, agent_batch=None)
-    assert split_default["checklist"]["source"] == "committed_default"
-    assert split_default["checklist"]["expected_snapshot_count"] == 5
-    assert split_default["checklist"]["expected_join_count"] == 5
+    # Committed synthetic checklist exists (for synthetic fixture only); without a private checklist,
+    # arch164 marks snapshot/join metrics unavailable rather than scoring 0/5 against a fictional list.
+    assert DEFAULT_SYNTHETIC_CHECKLIST_PATH.is_file()
+    split_unavail = compute_import_and_agent_metrics(mode="legacy", import_batch=import_batch, agent_batch=None)
+    assert split_unavail["checklist"]["available"] is False
+    assert split_unavail["checklist"]["source"] == "unavailable"
+    assert split_unavail["import_result"]["snapshot_columns"] is None
+    assert split_unavail["final_ontology"]["snapshot_columns"] is None
+    assert split_unavail["final_ontology"]["physical_joins"] is None
+    md_unavail = render_markdown_report({
+        "meta": {"label": "no-chk", "mode": "legacy", "cases_requested": ["arch164"]},
+        "cases": {
+            "arch164": {
+                "status": "finished",
+                "wall_seconds": 10.0,
+                "conversation": {"turns": 2, "tool_calls": 2, "write_tool_calls": 0, "temp_scripts_written": 0},
+                "ontology": {"changes_count": 0, "changes_available": True},
+                "import_result": split_unavail["import_result"],
+                "agent_delta": split_unavail["agent_delta"],
+                "final_ontology": split_unavail["final_ontology"],
+                "checklist": split_unavail["checklist"],
+                "checks": {"passed": True},
+                "notes": [],
+            }
+        },
+    })
+    assert "| 不可用 | 不可用 |" in md_unavail
+
+    # With baseline thresholds in checklist, hits below baseline fail meets_baseline and >= baseline pass.
+    chk_thresh = {
+        "snapshot_tables": ["tbl_a", "tbl_b"],
+        "physical_join_links": ["rel_1", "rel_2"],
+        "baseline": {"snapshot_hits": 2, "physical_join_hits": 2},
+    }
+    split_below = compute_import_and_agent_metrics(
+        mode="legacy",
+        import_batch=import_batch,
+        agent_batch=agent_batch,
+        expected_checklist=chk_thresh,
+    )
+    assert split_below["checklist"]["meets_snapshot_baseline"] is False
+    assert split_below["checklist"]["meets_join_baseline"] is True
+    assert split_below["checklist"]["meets_baseline"] is False
+    chk_met = {**chk_thresh, "baseline": {"snapshot_hits": 1, "physical_join_hits": 2}}
+    split_met = compute_import_and_agent_metrics(
+        mode="legacy",
+        import_batch=import_batch,
+        agent_batch=agent_batch,
+        expected_checklist=chk_met,
+    )
+    assert split_met["checklist"]["meets_baseline"] is True
 
 
 # --- Review #6: edit_single_description uses element_id and enforces description-only exact match ---
@@ -1319,9 +1365,10 @@ def test_fix2_partial_items_transport_errors_missing_timestamps_and_error_redact
     cfg.resolve_paths_and_env()
     runner = RegressionRunner(cfg)
 
-    # #2: Transport error, TimeoutError, and bad JSON on /unpublished-changes -> unavailable, not case error.
+    # #2: Transport error, IncompleteRead, TimeoutError, and bad JSON on /unpublished-changes -> unavailable.
     for exc in (
         urllib.error.URLError("connection refused"),
+        http.client.IncompleteRead(b'{"items":['),
         TimeoutError("read timed out"),
         json.JSONDecodeError("bad json", "{", 1),
     ):
@@ -1409,5 +1456,9 @@ def test_fix2_partial_items_transport_errors_missing_timestamps_and_error_redact
     pub_all = (cfg.output_dir / "report.json").read_text(encoding="utf-8") + (cfg.output_dir / "report.md").read_text(encoding="utf-8")
     assert "real_intranet_table_xyz" not in pub_all
     priv_err = json.loads((cfg.private_dir / "pure_qa-error.json").read_text(encoding="utf-8"))
-    assert "real_intranet_table_xyz" in priv_err["error"]
+    assert priv_err["error"] and "real_intranet_table_xyz" in priv_err["error"]
     assert report["summary"]["ok"] is False
+
+    # Read tool classification never embeds file basenames in tool_calls_by_kind keys.
+    assert classify_tool_call("read", {"path": "/mnt/workspace/private-sample.ossie.json"}) == "read"
+    assert classify_tool_call("read_file", {"file_path": "secret.ossie.zip"}) == "read"

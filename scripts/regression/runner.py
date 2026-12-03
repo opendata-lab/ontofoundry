@@ -17,8 +17,10 @@ Orchestrates:
 from __future__ import annotations
 
 import datetime
+import http.client
 import json
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -32,7 +34,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from .config import DEFAULT_ARCH164_CHECKLIST_PATH, RegressionConfig
+from .config import RegressionConfig
 from .doris_fixtures import (
     BEYOND_TRUNCATION_TABLE,
     DELIVERY_TICKET_TABLE,
@@ -60,6 +62,9 @@ from .metrics import (
 
 APPROVE_TEXT = "可以，按计划继续。"
 EXPECTED_EDITED_DESCRIPTION = "记录研发交付过程中的变更工单与审批流转状态"
+# Matches OssieAdapter.file_extensions in ontofoundry_api/adapters/ossie/importer.py.
+SUPPORTED_OSSIE_EXTENSIONS: tuple[str, ...] = (".ossie.zip", ".zip", ".ossie.json", ".json")
+_SAFE_CODE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 
 
 def now_utc() -> datetime.datetime:
@@ -457,12 +462,12 @@ class IsolatedRuntime:
             try:
                 self.doris.drop_user(self.ro_user)
             except RuntimeError as exc:
-                self.log("cleanup", f"Warning dropping Doris user {self.ro_user}: {exc}")
+                self.log("cleanup", f"Warning dropping Doris user ({_classify_error_code(exc)})", private_detail=str(exc))
         if self.synthetic_created and self.cfg.synthetic_schema:
             try:
                 self.doris.drop_synthetic_schema(self.cfg.synthetic_schema)
             except RuntimeError as exc:
-                self.log("cleanup", f"Warning dropping synthetic schema: {exc}")
+                self.log("cleanup", f"Warning dropping synthetic schema ({_classify_error_code(exc)})", private_detail=str(exc))
         if self.temp_worktree and self.temp_worktree.exists():
             subprocess.run(
                 ["git", "-C", str(self.cfg.repo_path), "worktree", "remove", "--force", str(self.temp_worktree)],
@@ -495,13 +500,15 @@ class RegressionRunner:
             sql_host=cfg.doris_sql_host,
         )
 
-    def log(self, step: str, note: str) -> None:
-        line = f"{now_utc():%Y-%m-%d %H:%M:%S} [{step}] {note}"
+    def log(self, step: str, note: str, *, private_detail: str | None = None) -> None:
+        ts = f"{now_utc():%Y-%m-%d %H:%M:%S}"
+        public_line = f"{ts} [{step}] {note}"
+        private_line = f"{public_line} | detail={private_detail}" if private_detail else public_line
         assert self.cfg.private_dir is not None
         self.cfg.private_dir.mkdir(parents=True, exist_ok=True)
         with (self.cfg.private_dir / "progress.log").open("a", encoding="utf-8") as fh:
-            fh.write(line + "\n")
-        print(line, flush=True)
+            fh.write(private_line + "\n")
+        print(public_line, flush=True)
 
     def _sensitive_tokens(self, runtime: IsolatedRuntime | None = None) -> tuple[str, ...]:
         tokens: list[str] = list(self.cfg.doris_schemas)
@@ -510,9 +517,9 @@ class RegressionRunner:
         if self.cfg.material_path is not None:
             tokens.append(str(self.cfg.material_path))
             tokens.append(self.cfg.material_path.name)
-        if self.cfg.expected_checklist_path is not None:
-            tokens.append(str(self.cfg.expected_checklist_path))
-            tokens.append(self.cfg.expected_checklist_path.name)
+        if self.cfg.arch164_checklist_path is not None:
+            tokens.append(str(self.cfg.arch164_checklist_path))
+            tokens.append(self.cfg.arch164_checklist_path.name)
         if self.cfg.env_file is not None:
             tokens.append(str(self.cfg.env_file))
         if self.cfg.private_dir is not None:
@@ -556,6 +563,7 @@ class RegressionRunner:
             except (
                 ApiHttpError,
                 urllib.error.URLError,
+                http.client.HTTPException,
                 TimeoutError,
                 OSError,
                 json.JSONDecodeError,
@@ -1267,7 +1275,7 @@ class RegressionRunner:
             "timed_out": timed_out,
             "run_status": run_status,
             "result_state": session.get("result_state"),
-            "result_warnings": session.get("result_warnings") or [],
+            "result_warnings_count": len(session.get("result_warnings") or []),
             "question_cards_answered": len(cards_log),
             "batches_count": len(batches_list),
             "conversation": {k: v for k, v in conv_metrics.items() if k != "write_tool_call_ids"},
@@ -1314,10 +1322,10 @@ class RegressionRunner:
                     for iss in item.get("acceptance_issues") or []:
                         pre_issues.append(str(iss.get("message") if isinstance(iss, dict) else iss))
 
+        self._save_raw(f"{case_name}-pre-acceptance-issues.json", pre_issues)
         out: dict[str, Any] = {
             "pending_before_accept": len(pending_items),
             "pre_acceptance_issues_count": len(pre_issues),
-            "pre_acceptance_issue_samples": pre_issues[:5],
             "_pre_acceptance_issues": pre_issues,
             "accepted_count": 0,
             "still_pending_count": len(pending_items),
@@ -1379,7 +1387,7 @@ class RegressionRunner:
             if isinstance(preview, dict):
                 def_issues = list(preview.get("definition_issues") or [])
                 out["publish_definition_issues"] = len(def_issues)
-                out["publish_definition_issue_messages"] = [str(x) for x in def_issues[:10]]
+                out["_publish_definition_issue_messages"] = [str(x) for x in def_issues]
         except ApiHttpError as exc:
             self._save_raw(
                 f"{case_name}-publish-preview-error.json",
@@ -1397,12 +1405,31 @@ class RegressionRunner:
     ) -> dict[str, Any]:
         sp = f"/api/v1/workspaces/{ws_id}/sessions/{session_id}"
         session = api.request(sp)
-        out: dict[str, Any] = {"pre_publish_issues": None, "publish_preview_ok": False, "publish_preview_error": None}
+        out: dict[str, Any] = {
+            "pre_publish_issues_count": None,
+            "pre_publish_issue_codes": [],
+            "publishable": None,
+            "publish_preview_ok": False,
+            "publish_preview_error": None,
+        }
         for path in ("/publish-issues", "/pre-publish-issues"):
             try:
                 issues = api.request(sp + path)
                 self._save_raw(f"{case_name}-pre-publish-issues.json", issues)
-                out["pre_publish_issues"] = issues
+                out["_pre_publish_issues"] = issues
+                if isinstance(issues, dict):
+                    raw_items = issues.get("issues") or []
+                    out["pre_publish_issues_count"] = len(raw_items) if isinstance(raw_items, list) else 0
+                    if isinstance(issues.get("publishable"), bool):
+                        out["publishable"] = issues["publishable"]
+                    codes = [
+                        str(it.get("code"))
+                        for it in (raw_items if isinstance(raw_items, list) else [])
+                        if isinstance(it, dict) and isinstance(it.get("code"), str) and _SAFE_CODE_RE.fullmatch(it["code"])
+                    ]
+                    out["pre_publish_issue_codes"] = sorted(set(codes))
+                elif isinstance(issues, list):
+                    out["pre_publish_issues_count"] = len(issues)
                 break
             except ApiHttpError:
                 continue
@@ -1420,7 +1447,7 @@ class RegressionRunner:
             if isinstance(preview, dict):
                 def_issues = list(preview.get("definition_issues") or [])
                 out["publish_definition_issues"] = len(def_issues)
-                out["publish_definition_issue_messages"] = [str(x) for x in def_issues[:10]]
+                out["_publish_definition_issue_messages"] = [str(x) for x in def_issues]
         except ApiHttpError as exc:
             self._save_raw(
                 f"{case_name}-publish-preview-error.json",
@@ -1443,8 +1470,10 @@ class RegressionRunner:
         cleaned["notes"] = notes
         return cleaned
 
-    def _load_expected_checklist(self) -> dict[str, Any]:
-        return load_fixed_checklist(self.cfg.expected_checklist_path or DEFAULT_ARCH164_CHECKLIST_PATH)
+    def _load_arch164_checklist(self) -> dict[str, Any] | None:
+        if self.cfg.arch164_checklist_path is None:
+            return None
+        return load_fixed_checklist(self.cfg.arch164_checklist_path)
 
     def _run_simplified_explicit_import(
         self,
@@ -1454,10 +1483,13 @@ class RegressionRunner:
     ) -> tuple[dict[str, Any] | None, str | None, bool, str | None]:
         """Run explicit Ossie import preview + confirm in simplified mode.
 
-        Returns `(session, material_id, import_performed, error_code)`. Never falls back
+        Accepts all file formats supported by OntoFoundry's OssieAdapter
+        (`.ossie.zip`, `.zip`, `.ossie.json`, `.json`). Returns
+        `(session, material_id, import_performed, error_code)`. Never falls back
         to a passable non-import path on failure.
         """
-        if not material_path.name.endswith(".ossie.json"):
+        lower_name = material_path.name.lower()
+        if not any(lower_name.endswith(ext) for ext in SUPPORTED_OSSIE_EXTENSIONS):
             return None, None, False, "UNSUPPORTED_MATERIAL_FORMAT"
         mat_name = urllib.parse.quote(material_path.name)
         try:
@@ -1492,7 +1524,11 @@ class RegressionRunner:
                     "traceback": traceback.format_exc(),
                 },
             )
-            self.log("arch164", f"Explicit Ossie import failed ({err_code}); marking case failed")
+            self.log(
+                "arch164",
+                f"Explicit Ossie import failed ({err_code}); marking case failed",
+                private_detail=str(exc),
+            )
             return None, None, False, err_code
 
     def run_case_arch164(self, api: ApiClient, runtime: IsolatedRuntime, *, mode: str) -> dict[str, Any]:
@@ -1587,7 +1623,7 @@ class RegressionRunner:
             attachments=attachments,
             auto_approve_plan=True,
         )
-        expected_checklist = self._load_expected_checklist()
+        expected_checklist = self._load_arch164_checklist()
         split = compute_import_and_agent_metrics(
             mode=mode,
             import_batch=res.get("_import_batch") if mode == "legacy" else None,
@@ -1613,11 +1649,16 @@ class RegressionRunner:
             if mode == "legacy"
             else self._run_simplified_preview(api, ws_id, session["id"], "arch164")
         )
+        checklist_meta = split["checklist"]
+        baseline_ok = True if not checklist_meta["available"] else bool(checklist_meta["meets_baseline"])
         notes = [
             f"同步表={len(reg)}（主键={keys_populated}），准备耗时={setup_sec}s",
             f"agent_submitted={split['agent_delta']['submitted']}",
+            f"checklist_available={checklist_meta['available']}",
             f"result_state={res.get('result_state')}",
         ]
+        if checklist_meta["available"]:
+            notes.append(f"meets_baseline={checklist_meta['meets_baseline']}")
         if mode == "legacy":
             notes.append(
                 f"accept={review.get('accepted_count')}/{review.get('pending_before_accept')}, "
@@ -1632,7 +1673,7 @@ class RegressionRunner:
             "explicit_import_performed": explicit_import_performed,
             "import_result": split["import_result"],
             "agent_delta": split["agent_delta"],
-            "checklist": split["checklist"],
+            "checklist": checklist_meta,
             "snapshot_columns": split["final_ontology"]["snapshot_columns"],
             "physical_joins": split["final_ontology"]["physical_joins"],
             "review": review,
@@ -1640,6 +1681,7 @@ class RegressionRunner:
                 res["status"] == "finished"
                 and bool(split["agent_delta"]["submitted"])
                 and (mode == "legacy" or explicit_import_performed)
+                and baseline_ok
             ),
         }
         return self._finalize_case(res, notes=notes, checks=checks)
@@ -2002,7 +2044,11 @@ class RegressionRunner:
                     report["cases"][case_name] = dispatch[case_name](api, runtime, mode=detected)
                 except Exception as exc:  # noqa: BLE001 - isolate per-case failures so remaining cases still run
                     error_code = _classify_error_code(exc)
-                    self.log(case_name, f"ERROR ({type(exc).__name__}/{error_code}): {exc}")
+                    self.log(
+                        case_name,
+                        f"ERROR ({type(exc).__name__}/{error_code})",
+                        private_detail=str(exc),
+                    )
                     self._save_raw(
                         f"{case_name}-error.json",
                         {

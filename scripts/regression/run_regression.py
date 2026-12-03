@@ -60,10 +60,12 @@ def _add_common_flags(parser: argparse.ArgumentParser, all_cases: tuple[str, ...
     )
     parser.add_argument("--material", type=Path, default=None, help="Path to external Ossie material file")
     parser.add_argument(
+        "--arch164-checklist",
         "--expected-checklist",
+        dest="arch164_checklist",
         type=Path,
         default=None,
-        help="Optional JSON file with fixed expected snapshot_tables and physical_join_links for arch164",
+        help="Private JSON checklist file (outside repo) with snapshot_tables, physical_join_links, and baseline thresholds for arch164",
     )
     parser.add_argument("--permission-mode", default=None, choices=(None, "default", "acceptEdits", "plan"))
     parser.add_argument(
@@ -105,7 +107,7 @@ def _build_config(args: argparse.Namespace):
         doris_schemas=schemas,
         synthetic_schema=args.synthetic_schema,
         material_path=args.material,
-        expected_checklist_path=args.expected_checklist,
+        arch164_checklist_path=args.arch164_checklist,
         permission_mode=args.permission_mode,
         cases=cases,
         output_dir=args.output_dir,

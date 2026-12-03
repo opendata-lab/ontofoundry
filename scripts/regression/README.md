@@ -5,8 +5,8 @@
 ## 隐私与隔离约定
 
 - 仓库内**不包含**任何真实内网表名、真实材料内容或访问凭据。
-- 164 表 Doris 模拟的库名清单与外部材料文件通过环境变量或命令行参数传入；`arch164` 快照列与物理关联默认按仓库内固定虚构清单 `scripts/regression/expected_arch164_checklist.json` 计分（本地私库运行可通过 `--expected-checklist` / `REGRESSION_EXPECTED_CHECKLIST_PATH` 指定仓库外固定清单，保证旧版与新版使用同一分母）；5 个专项用例默认生成每次运行唯一的虚构临时库 `of_reg_synth_<hex>`（遇同名库立即报错拒绝覆盖，运行结束后仅清理本次新建的库）。
-- 原始对话、提案批次、授权明细、进度日志、异常堆栈与服务端日志写入本机仓库外目录（默认 `~/.local/share/ontofoundry-regression/<run_id>/raw`，权限 `0700`）；输出目录仅包含白名单脱敏后的 `report.json` 与 `report.md`（公开报告仅保留异常类型与白名单短码），不含真实库名、表名、临时账号或凭据。
+- 164 表 Doris 模拟的库名清单、外部材料文件与私有核对清单通过环境变量或命令行参数（`--arch164-checklist` / `REGRESSION_ARCH164_CHECKLIST_PATH`）从仓库外传入；仓库内仅保留覆盖合成夹具的虚构清单 `scripts/regression/expected_synthetic_checklist.json`。未提供私有核对清单时，`arch164` 会将快照列与物理关联记为「不可用」；提供私有清单后，命中数需达到清单中的基线阈值方判通过。5 个专项用例默认生成每次运行唯一的虚构临时库 `of_reg_synth_<hex>`（遇同名库立即报错拒绝覆盖，运行结束后仅清理本次新建的库）。
+- 原始对话、提案批次、授权明细、诊断原文、进度日志、异常堆栈与服务端日志写入本机仓库外目录（默认 `~/.local/share/ontofoundry-regression/<run_id>/raw`，权限 `0700`）；输出目录仅包含白名单脱敏后的 `report.json` 与 `report.md`（公开报告仅保留计数、异常类型与白名单短码，标准输出也不打印原始异常文本），不含真实库名、表名、材料文件名、临时账号或凭据。
 - 禁止使用 `:8900`（脚本会直接拒绝以 `:8900` 作为平台或 DataAgent 端口）。默认在独立端口 `:18060` 启动临时平台 API，并用独立临时 PostgreSQL 容器（`:15432`）和临时只读 Doris 账号，运行后自动清理。
 
 ## 回归用例清单

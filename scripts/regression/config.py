@@ -19,7 +19,7 @@ ALL_CASES: tuple[str, ...] = (
 )
 
 FORBIDDEN_PORT = 8900
-DEFAULT_ARCH164_CHECKLIST_PATH = Path(__file__).resolve().parent / "expected_arch164_checklist.json"
+DEFAULT_SYNTHETIC_CHECKLIST_PATH = Path(__file__).resolve().parent / "expected_synthetic_checklist.json"
 
 
 def parse_env_file(path: Path) -> dict[str, str]:
@@ -93,7 +93,7 @@ class RegressionConfig:
     synthetic_filler_count: int = 120
 
     material_path: Path | None = None
-    expected_checklist_path: Path | None = None
+    arch164_checklist_path: Path | None = None
     permission_mode: str | None = None
     cases: tuple[str, ...] = ALL_CASES
     poll_interval_seconds: float = 2.0
@@ -157,12 +157,13 @@ class RegressionConfig:
             mat_raw = os.environ.get("REGRESSION_MATERIAL_PATH")
             if mat_raw:
                 self.material_path = Path(mat_raw).expanduser()
-        if self.expected_checklist_path is None:
-            chk_raw = os.environ.get("REGRESSION_EXPECTED_CHECKLIST_PATH")
+        if self.arch164_checklist_path is None:
+            chk_raw = (
+                os.environ.get("REGRESSION_ARCH164_CHECKLIST_PATH")
+                or os.environ.get("REGRESSION_EXPECTED_CHECKLIST_PATH")
+            )
             if chk_raw:
-                self.expected_checklist_path = Path(chk_raw).expanduser()
-            else:
-                self.expected_checklist_path = DEFAULT_ARCH164_CHECKLIST_PATH
+                self.arch164_checklist_path = Path(chk_raw).expanduser()
 
         if self.python_bin is None:
             venv_py = self.repo_path / "apps" / "api" / ".venv" / "bin" / "python"
@@ -202,5 +203,5 @@ class RegressionConfig:
             )
         if self.material_path is not None and not self.material_path.is_file():
             raise FileNotFoundError(f"Material file not found: {self.material_path}")
-        if self.expected_checklist_path is not None and not self.expected_checklist_path.is_file():
-            raise FileNotFoundError(f"Expected checklist file not found: {self.expected_checklist_path}")
+        if self.arch164_checklist_path is not None and not self.arch164_checklist_path.is_file():
+            raise FileNotFoundError(f"arch164 checklist file not found: {self.arch164_checklist_path}")
