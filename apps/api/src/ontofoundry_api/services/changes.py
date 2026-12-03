@@ -1,4 +1,4 @@
-"""Shared proposal/acceptance checks and direct draft human saves (MM-01, MM-05)."""
+"""Direct draft human saves and diff item helpers (MM-01, MM-05)."""
 
 from uuid import uuid4
 
@@ -20,19 +20,9 @@ from ontofoundry_api.services.element_save import (
     check_confirmations,
 )
 from ontofoundry_api.services.errors import ConflictError, ServiceError
+from ontofoundry_api.services.instance_store import require_open_session
 from ontofoundry_api.services.materials_lookup import material_lookup
-from ontofoundry_api.services.proposal_apply import trial_apply
-from ontofoundry_api.services.session_gate import lock_session, require_draft_edit
-
-
-def check_proposal(db, workspace_id, session, items, settings, **kwargs):
-    """Structure, references, graph and boolean conditions, allowing incompleteness."""
-    return trial_apply(db, workspace_id, session, items, settings, **kwargs)
-
-
-def check_accept(db, workspace_id, session, items, settings, **kwargs):
-    """The proposal checks plus the existing AC acceptance rules."""
-    return trial_apply(db, workspace_id, session, items, settings, accepting=True, **kwargs)
+from ontofoundry_api.services.sessions import lock_session
 
 
 def _items(before, after):
@@ -107,7 +97,7 @@ def _ops_from_diff(before, after) -> list[DraftChangeOp]:
 def _calculate(db, workspace_id, session, body, settings, actor):
     if session.revision != body.expected_session_revision:
         raise ConflictError("草稿已更新，请重新打开后再保存", code="SESSION_REVISION_CHANGED")
-    require_draft_edit(db, session)
+    require_open_session(session)
     try:
         if body.draft.get("schema_version") != "core-1":
             raise ValueError("只接受 core-1 草稿")

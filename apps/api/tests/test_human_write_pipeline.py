@@ -18,9 +18,7 @@ from test_modeling import ONTOLOGY, ROOT, create_session, publish, published_sna
 from ontofoundry_api.contracts.session_writes import session_writes_schema
 from ontofoundry_api.db_models import (
     ChangeEventRecord,
-    ElementSaveRequestRecord,
     ModelingSessionRecord,
-    ProposalBatchRecord,
     UserRecord,
 )
 from ontofoundry_api.services.workspaces import DEV_USER_ID
@@ -48,7 +46,6 @@ def test_save_writes_directly_to_draft_and_never_publishes(client):
     assert saved["revision"] == session["revision"] + 1
     assert saved["unpublished_change_count"] == 1
     assert saved["base_version_id"] == session["base_version_id"]
-    assert saved["pending_proposal_count"] == 0
     assert saved["write_issues"] == []
     assert client.get(ONTOLOGY + "/version").json() == before
 
@@ -61,9 +58,6 @@ def test_save_writes_directly_to_draft_and_never_publishes(client):
     assert event["after"] == saved["draft"]["object_types"][0]
     assert event["undo_event_id"] is not None
     assert event["undoable_event_ids"] == [event["undo_event_id"]]
-    with client.app.state.session_factory() as db:
-        assert db.scalar(sa.select(sa.func.count()).select_from(ProposalBatchRecord)) == 0
-        assert db.scalar(sa.select(sa.func.count()).select_from(ElementSaveRequestRecord)) == 0
 
 
 def test_repeated_save_records_each_change_and_return_to_original_clears_diff(client):
@@ -166,10 +160,10 @@ def test_patch_settings_rejects_draft_and_put_is_removed(client):
     body = {"revision": session["revision"], "draft": session["draft"]}
     assert client.put(endpoint, json=body).status_code == 405
     assert client.patch(endpoint, json=body).status_code == 422
-    response = client.patch(endpoint, json={"revision": session["revision"], "title": "仅改设置", "mode": "chat"})
+    response = client.patch(endpoint, json={"revision": session["revision"], "title": "仅改设置"})
     assert response.status_code == 200, response.text
     assert response.json()["draft"] == session["draft"]
-    assert response.json()["title"] == "仅改设置" and response.json()["mode"] == "chat"
+    assert response.json()["title"] == "仅改设置"
     assert client.post(ROOT + "/element-saves", json={}).status_code == 404
     assert client.post(ROOT + "/element-saves/preview", json={}).status_code == 404
 

@@ -177,3 +177,58 @@ def test_legacy_fixture_checks_source_columns(client):
     response = save(client, session, invalid)
     assert response.status_code == 200, response.text
     assert not response.json()["validation"]["publishable"]
+
+
+def test_publish_rechecks_the_merged_result(client):
+    """Session A binds a table while session B adds an unbound property; merge is incomplete."""
+    from uuid import uuid4
+
+    from pr23_fixtures import example_session
+
+    # Publish a base version where `customer` is not yet bound to any table.
+    seed = example_session(client, "01-basic-sales", published=False)
+    bound_draft = deepcopy(seed["draft"])
+    customer = next(o for o in bound_draft["object_types"] if o["name"] == "customer")
+    customer_mapping = next(m for m in bound_draft["mappings"] if m["type_id"] == customer["id"])
+    unbound_draft = deepcopy(bound_draft)
+    unbound_draft["mappings"] = [
+        m for m in unbound_draft["mappings"] if m["type_id"] != customer["id"]
+    ]
+    base_saved = save(client, seed, unbound_draft)
+    assert base_saved.status_code == 200, base_saved.text
+    assert publish(client, base_saved.json()).status_code == 200
+
+    # Session A binds `customer` to the registered dataset and publishes cleanly.
+    session_a = create_session(client)
+    session_b = create_session(client)
+    a_draft = deepcopy(session_a["draft"])
+    a_draft["mappings"].append(deepcopy(customer_mapping))
+    a_saved = save(client, session_a, a_draft)
+    assert a_saved.status_code == 200, a_saved.text
+    assert publish(client, a_saved.json()).status_code == 200
+
+    # Session B (based on the earlier unbound version) adds a new property on `customer`.
+    b_draft = deepcopy(session_b["draft"])
+    b_draft["properties"].append(
+        {
+            "id": str(uuid4()),
+            "owner_type_id": customer["id"],
+            "name": "vip_level",
+            "display_name": "会员等级",
+            "value_kind": "string",
+        }
+    )
+    b_saved = save(client, session_b, b_draft)
+    assert b_saved.status_code == 200, b_saved.text
+
+    # Three-way merge succeeds structurally, but publishing re-checks the merged result
+    # and rejects because `vip_level` has no column binding on the now-bound `customer`.
+    refused = publish(client, b_saved.json())
+    assert refused.status_code == 422, refused.text
+    body = refused.json()["error"]
+    assert body["code"] == "ACCEPT_CHECK_FAILED"
+    assert any("vip_level" in issue and "未绑定" in issue for issue in body["issues"])
+
+    # A fresh session with no changes publishes cleanly without re-check errors.
+    unchanged = create_session(client)
+    assert publish(client, unchanged).status_code == 200

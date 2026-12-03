@@ -129,7 +129,7 @@ Ossie 导入按英文标识匹配；原生导入先全量按 UUID 与种类锁�
 
 outcome 为 converted、dropped、error；severity 为 info、warning、error。结构保留但有执行风险可为 converted + warning。目标必填信息不能推导时本项 error，不生成伪有效对象。输出须过官方 schema 与语义校验，但校验不证明执行等价。
 
-通用错误如原生缺材料时 rule_id=null、outcome=dropped；JSON 无法解析或版本不支持时 rule_id=null、outcome=error，target_element_ids=[]，source_locator 只记录实际可取得的文件及行列，不伪造 JSON pointer。历史报告不随补齐依赖改写，AI 补全仍可发起；预览与确认使用同一产物与哈希。
+通用错误如原生缺材料时 rule_id=null、outcome=dropped；JSON 无法解析或版本不支持时 rule_id=null、outcome=error，target_element_ids=[]，source_locator 只记录实际可取得的文件及行列，不伪造 JSON pointer。历史报告不随补齐依赖改写，未转换条目可在编辑器或原会话对话中继续补齐；预览与确认使用同一产物与哈希。
 
 以下两条是报告条目的完整形状，分别说明原生缺材料与文件解析错误：
 
@@ -191,7 +191,7 @@ outcome 为 converted、dropped、error；severity 为 info、warning、error。
 | 文档事实与证据 | 不输出，逐项报告，使用完整原生包保存。 |
 | 无可导出本体元素 | 空模型或只有数据集指标的模型均不满足当前 Ossie 的 ontology 最小项数，导出 error，不交付文件，不伪造对象；原生格式可保存。 |
 
-导入指标只在登记数据集上使用列，不生成反查属性的 reference_bindings。逻辑字段只有定位到物理登记列才可按列结构化；计算字段不得伪装为列，原文及字段定义保留供补全。指标始终引用数据集列，不建立本体归属。未解析或超出单数据集边界的表达式原文保留报告待补全，不直接生成 expression 指标；新建规则引用不能解析则拒绝。AI 补全须由用户在原会话的对话中发起，写入草稿后在发布前审阅；它不是导入时的隐式猜测。
+导入指标只在登记数据集上使用列，不生成反查属性的 reference_bindings。逻辑字段只有定位到物理登记列才可按列结构化；计算字段不得伪装为列，原文及字段定义保留供补全。指标始终引用数据集列，不建立本体归属。未解析或超出单数据集边界的表达式原文保留报告待补全，不直接生成 expression 指标；新建规则引用不能解析则拒绝。未转换条目不设专用补全流程，由用户在编辑器或对话中按需补齐并直接写入草稿，在发布前审阅；它不是导入时的隐式猜测。
 
 首版未承载能力集中见[主设计 §7 例外表](../design/2026-10-14-core-model-and-format-adapters.md#首版不承载的-ossie-能力)，值类型独立域、多父、关系标识、读法、元组重化结构、映射和时间边界不能因原文留材料而称无损。
 

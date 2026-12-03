@@ -29,6 +29,21 @@ ACTIVE_TASK_STATUSES = {
 SUCCESS_TASK_STATUSES = {"finished", "success", "completed"}
 CANCELLED_TASK_STATUSES = {"cancelled", "canceled", "suspended"}
 
+_TASK_TO_RUN_STATUS = {
+    "waiting": "queued",
+    "running": "running",
+    "waiting_input": "waiting_input",
+    "waiting_permission": "waiting_permission",
+    "finished": "finished",
+    "error": "failed",
+    "suspended": "cancelled",
+}
+
+
+def to_run_status(task_status: str | None) -> str:
+    """Translate a DataAgent task state into the Agent Conversation SDK run state."""
+    return _TASK_TO_RUN_STATUS.get(str(task_status or "").strip().lower(), "failed")
+
 
 class DataAgentError(RuntimeError):
     def __init__(self, message: str, *, status_code: int = 502, hint: str = "") -> None:

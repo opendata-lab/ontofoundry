@@ -1604,36 +1604,6 @@
       "title": "LinkType",
       "type": "object"
     },
-    "LinkedTable": {
-      "additionalProperties": false,
-      "description": "A registered table a modeling session works from (not a dataset yet).",
-      "properties": {
-        "connection_id": {
-          "maxLength": 36,
-          "minLength": 1,
-          "title": "Connection Id",
-          "type": "string"
-        },
-        "schema_name": {
-          "default": "",
-          "maxLength": 240,
-          "title": "Schema Name",
-          "type": "string"
-        },
-        "table_name": {
-          "maxLength": 240,
-          "minLength": 1,
-          "title": "Table Name",
-          "type": "string"
-        }
-      },
-      "required": [
-        "connection_id",
-        "table_name"
-      ],
-      "title": "LinkedTable",
-      "type": "object"
-    },
     "ManualEvidence": {
       "additionalProperties": false,
       "description": "A member vouching for a fact. Author and time are written by the server.",
@@ -2471,72 +2441,10 @@
     "SessionPatch": {
       "additionalProperties": false,
       "properties": {
-        "linked_tables": {
-          "anyOf": [
-            {
-              "items": {
-                "$ref": "#/$defs/LinkedTable"
-              },
-              "type": "array"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Linked Tables"
-        },
-        "material_ids": {
-          "anyOf": [
-            {
-              "items": {
-                "type": "string"
-              },
-              "type": "array"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Material Ids"
-        },
-        "mode": {
-          "anyOf": [
-            {
-              "enum": [
-                "model",
-                "chat"
-              ],
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Mode"
-        },
         "revision": {
           "minimum": 0,
           "title": "Revision",
           "type": "integer"
-        },
-        "table_scope": {
-          "anyOf": [
-            {
-              "enum": [
-                "all",
-                "selected"
-              ],
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Table Scope"
         },
         "title": {
           "anyOf": [
@@ -2614,39 +2522,6 @@
           "title": "Created By",
           "type": "string"
         },
-        "dataagent_run_token": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "title": "Dataagent Run Token"
-        },
-        "dataagent_task_id": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "title": "Dataagent Task Id"
-        },
-        "dataagent_task_mode": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "title": "Dataagent Task Mode"
-        },
         "dataagent_topic_id": {
           "anyOf": [
             {
@@ -2690,97 +2565,9 @@
           ],
           "title": "Import Source"
         },
-        "last_result_task_id": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "title": "Last Result Task Id"
-        },
-        "latest_batch_id": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "title": "Latest Batch Id"
-        },
-        "linked_tables": {
-          "items": {
-            "$ref": "#/$defs/LinkedTable"
-          },
-          "title": "Linked Tables",
-          "type": "array"
-        },
-        "material_ids": {
-          "items": {
-            "type": "string"
-          },
-          "title": "Material Ids",
-          "type": "array"
-        },
-        "mode": {
-          "enum": [
-            "model",
-            "chat"
-          ],
-          "title": "Mode",
-          "type": "string"
-        },
-        "pending_proposal_count": {
-          "minimum": 0,
-          "title": "Pending Proposal Count",
-          "type": "integer"
-        },
-        "result_claimed_at": {
-          "anyOf": [
-            {
-              "format": "date-time",
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "title": "Result Claimed At"
-        },
-        "result_state": {
-          "title": "Result State",
-          "type": "string"
-        },
-        "result_warnings": {
-          "items": {
-            "type": "string"
-          },
-          "title": "Result Warnings",
-          "type": "array"
-        },
         "revision": {
           "title": "Revision",
           "type": "integer"
-        },
-        "table_scope": {
-          "enum": [
-            "all",
-            "selected"
-          ],
-          "title": "Table Scope",
-          "type": "string"
-        },
-        "task_detail": {
-          "title": "Task Detail",
-          "type": "string"
-        },
-        "task_status": {
-          "title": "Task Status",
-          "type": "string"
         },
         "title": {
           "title": "Title",
@@ -2795,13 +2582,6 @@
           "format": "date-time",
           "title": "Updated At",
           "type": "string"
-        },
-        "uploaded_material_ids": {
-          "items": {
-            "type": "string"
-          },
-          "title": "Uploaded Material Ids",
-          "type": "array"
         },
         "workspace_id": {
           "title": "Workspace Id",
@@ -2825,28 +2605,12 @@
         "base_version_sha256",
         "draft_sha256",
         "draft",
-        "material_ids",
-        "table_scope",
-        "linked_tables",
-        "mode",
-        "task_status",
-        "task_detail",
         "dataagent_topic_id",
-        "dataagent_task_id",
-        "dataagent_task_mode",
-        "dataagent_run_token",
-        "uploaded_material_ids",
-        "last_result_task_id",
-        "result_state",
-        "result_warnings",
-        "result_claimed_at",
         "updated_at",
         "abandoned_at",
         "abandoned_by",
         "graph",
         "import_source",
-        "pending_proposal_count",
-        "latest_batch_id",
         "base_diff",
         "unpublished_change_count"
       ],

@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-from sqlalchemy import update
 from test_modeling import ROOT, create_session, save
 
-from ontofoundry_api.db_models import ProposalItemRecord
 from ontofoundry_api.services import sessions
 from ontofoundry_api.services.read_cache import ReadCache, session_reads
 
@@ -33,12 +31,11 @@ def test_repeated_reads_reuse_derived_parts(client, monkeypatch):
     session_reads.clear()
     views = _count(monkeypatch, "_derived_views")
     diffs = _count(monkeypatch, "element_changes")
-    summaries = _count(monkeypatch, "pending_summary")
 
     first = _read(client, session["id"])
     second = _read(client, session["id"])
     assert second == first
-    assert (views[0], diffs[0], summaries[0]) == (1, 1, 1)
+    assert (views[0], diffs[0]) == (1, 1)
 
 
 def test_a_new_revision_recomputes_every_derived_part(client, monkeypatch):
@@ -65,28 +62,6 @@ def test_a_new_revision_recomputes_every_derived_part(client, monkeypatch):
     views[0] = diffs[0] = 0
     assert _read(client, session["id"]) == after
     assert (views[0], diffs[0]) == (0, 0)
-
-
-def test_a_decision_without_a_draft_change_recomputes_the_summary(client):
-    from run_helpers import submit
-    from test_t3_proposal_results import proposals_run, result, some_items
-
-    session, manifest = proposals_run(client)
-    assert submit(client, session["id"], result(manifest, some_items(session["draft"]))).passed
-    assert _read(client, session["id"])["pending_proposal_count"] == 3
-
-    # A rejection changes no draft and no revision, only an item's status.
-    with client.app.state.session_factory() as db:
-        db.execute(
-            update(ProposalItemRecord)
-            .where(
-                ProposalItemRecord.session_id == session["id"],
-                ProposalItemRecord.ordinal == 0,
-            )
-            .values(status="rejected")
-        )
-        db.commit()
-    assert _read(client, session["id"])["pending_proposal_count"] < 3
 
 
 def test_read_cache_evicts_least_recently_used():

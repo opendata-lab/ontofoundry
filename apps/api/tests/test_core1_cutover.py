@@ -28,11 +28,6 @@ def migration():
 
 def test_old_head_cutover_sqlite_is_idempotent_preserves_unrelated_rows(client):
     session = create_session(client)
-    from test_t4_proposal_decisions import chain, decide, seed_batch
-
-    batch = seed_batch(client, session, chain(session))
-    accepted = decide(client, session, [(item["id"], "accept") for item in batch["items"]])
-    assert accepted.status_code == 200, accepted.text
     material = client.post(
         f"/api/v1/workspaces/{session['workspace_id']}/materials",
         params={"name": "虚构迁移材料.md"},
@@ -44,7 +39,15 @@ def test_old_head_cutover_sqlite_is_idempotent_preserves_unrelated_rows(client):
         conn.exec_driver_sql("PRAGMA foreign_keys=ON")
         for table in ("change_events", "instance_history", "instance_evidence", "instance_links", "document_instances"):
             conn.exec_driver_sql(f"DELETE FROM {table}")
-        conn.exec_driver_sql("ALTER TABLE proposal_items DROP COLUMN atomic_group_id")
+        # Recreate the pre-cutover proposal tables that the 20261016 migration expects.
+        conn.exec_driver_sql("CREATE TABLE proposal_batches (id VARCHAR(36) PRIMARY KEY)")
+        conn.exec_driver_sql("CREATE TABLE proposal_items (id VARCHAR(36) PRIMARY KEY)")
+        conn.exec_driver_sql("CREATE TABLE proposal_item_dependencies (id VARCHAR(36) PRIMARY KEY)")
+        conn.exec_driver_sql("CREATE TABLE proposal_decision_requests (id VARCHAR(36) PRIMARY KEY)")
+        conn.exec_driver_sql("CREATE TABLE proposal_decision_items (id VARCHAR(36) PRIMARY KEY)")
+        conn.exec_driver_sql("INSERT INTO proposal_batches (id) VALUES ('b1')")
+        conn.exec_driver_sql("INSERT INTO proposal_items (id) VALUES ('i1')")
+        conn.exec_driver_sql("INSERT INTO proposal_decision_requests (id) VALUES ('r1')")
         conn.exec_driver_sql(
             "ALTER TABLE ontology_versions ADD COLUMN ossie_json JSON NOT NULL DEFAULT '{}'"
         )

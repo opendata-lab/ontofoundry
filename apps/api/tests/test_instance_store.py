@@ -1,7 +1,6 @@
 """IS-01–12: independent persistence, optimistic decisions and publication."""
 
 import importlib.util
-import json
 from copy import deepcopy
 from pathlib import Path
 from uuid import uuid4
@@ -13,10 +12,8 @@ from alembic.operations import Operations
 from test_core1_mcp import call
 from test_element_save import submit
 from test_modeling import ONTOLOGY, ROOT, create_session, preview, publish, save
-from test_t4_proposal_decisions import create, decide, seed_batch
 
 from ontofoundry_api.contracts.instances import InstanceBaseline
-from ontofoundry_api.contracts.proposals import RunContext, parse_result
 from ontofoundry_api.db_models import (
     DocumentInstanceRecord,
     InstanceHistoryRecord,
@@ -24,11 +21,41 @@ from ontofoundry_api.db_models import (
     OntologyVersionRecord,
 )
 from ontofoundry_api.domain.canonical import snapshot_sha256
-from ontofoundry_api.domain.instances import instance_hash
-from ontofoundry_api.services import instance_store
+from ontofoundry_api.services import draft_writes, instance_store
 from ontofoundry_api.services.errors import ServiceError
-from ontofoundry_api.services.proposals import proposal_context
+from ontofoundry_api.services.sessions import session_response
 from ontofoundry_api.services.workspaces import DEV_USER_ID
+
+
+def create(ref, kind, after, **extra):
+    return {
+        "client_ref": ref,
+        "operation": "create",
+        "target_kind": kind,
+        "after": after,
+        **extra,
+    }
+
+
+def _to_draft_ops(items):
+    ops = []
+    for item in items:
+        op = "patch" if item["operation"] == "update" else item["operation"]
+        entry = {
+            "operation": op,
+            "target_kind": item["target_kind"],
+            "reason": item.get("reason", ""),
+        }
+        if item.get("target_id"):
+            entry["target_id"] = item["target_id"]
+        if item.get("client_ref"):
+            entry["client_ref"] = item["client_ref"]
+        if op != "delete":
+            after = deepcopy(item.get("after") or {})
+            after.pop("id", None)
+            entry["fields"] = after
+        ops.append(entry)
+    return ops
 
 
 def baseline(client, session):
@@ -50,14 +77,37 @@ def instance_update(entry, **changes):
 
 
 def accept_all(client, session, items):
-    batch = seed_batch(client, session, items)
-    response = decide(client, session, [(i["id"], "accept") for i in batch["items"]])
-    assert response.status_code == 200, response.text
-    return response.json()["session"], batch
+    """Apply typed item fixtures directly into the session draft via draft_writes."""
+    with client.app.state.session_factory() as db, draft_writes.serialized_session(
+        db, session["workspace_id"], session["id"]
+    ) as row:
+        result = draft_writes.apply_changes(
+            db,
+            row,
+            _to_draft_ops(items),
+            DEV_USER_ID,
+            settings=client.app.state.settings,
+            commit=True,
+        )
+        db.refresh(row)
+        updated = session_response(db, row)
+    return updated, {
+        "items": [
+            {
+                "id": w["event_id"],
+                "client_ref": w["client_ref"],
+                "target_kind": w["target_kind"],
+                "target_id": w["target_id"],
+                "operation": w["operation"],
+            }
+            for w in result["written"]
+        ],
+        "issues": result["issues"],
+    }
 
 
 def accept_and_publish(client, session, items):
-    """Accepted instances are visible to others only once the session publishes (AI-11)."""
+    """Staged instances become visible to others only once the session publishes (AI-11)."""
     session, batch = accept_all(client, session, items)
     published = publish(client, session)
     assert published.status_code == 200, published.text
@@ -130,7 +180,10 @@ def test_update_undo_history_and_revision_aba_protection(client):
     # Others still read the published content until this session publishes (AI-11).
     public = next(i for i in client.get(ROOT + "/instances").json()["items"] if i["target_id"] == entry["target_id"])
     assert public["element"] == entry["element"] and public["hash"] == old_hash
-    response = decide(client, session, [(batch["items"][0]["id"], "reject")])
+    response = client.post(
+        ROOT + f"/sessions/{session['id']}/unpublished-changes/{batch['items'][0]['id']}/undo",
+        json={"expected_session_revision": session["revision"]},
+    )
     assert response.status_code == 200, response.text
     final = baseline(client, response.json()["session"])["items"][0]
     # Undone before publishing: the published instance is shown again, unchanged.
@@ -142,44 +195,34 @@ def test_update_undo_history_and_revision_aba_protection(client):
     history = client.get(url, params={"session_id": session["id"]}).json()["items"]
     assert [i["operation"] for i in history] == ["create", "update", "undo"]
     assert [i["revision"] for i in history] == [1, 2, 3]
-    assert history[1]["proposal_item_id"] == batch["items"][0]["id"]
     assert history[-1]["after"]["element"] == entry["element"]
 
 
 def test_two_sessions_cannot_overwrite_or_undo_each_other(client):
     first, other = create_session(client), create_session(client)
     entry = baseline(client, first)["items"][0]
-    one = seed_batch(
+    first, one = accept_all(
         client, first, [instance_update(entry, values={"label": "第一位修改"})]
     )
-    two = seed_batch(
-        client, other, [instance_update(entry, values={"label": "另一位修改"})]
-    )
-    response = decide(client, first, [(one["items"][0]["id"], "accept")])
-    assert response.status_code == 200, response.text
-    first = response.json()["session"]
     # One pending change per instance: the other session waits (AI-11).
-    refused = decide(client, other, [(two["items"][0]["id"], "accept")])
-    assert (
-        refused.status_code == 409 and refused.json()["error"]["code"] == "INSTANCE_PENDING_ELSEWHERE"
-    )
+    with pytest.raises(ServiceError) as exc_info:
+        accept_all(client, other, [instance_update(entry, values={"label": "另一位修改"})])
+    assert exc_info.value.status_code == 409 and exc_info.value.code == "INSTANCE_PENDING_ELSEWHERE"
     assert baseline(client, other)["items"][0]["element"] == entry["element"]
-    # The first session publishes; the other's proposal was made on older content.
+    # The first session publishes; the other sees the updated instance and can edit it.
     published = publish(client, first)
     assert published.status_code == 200, published.text
-    refused = decide(client, other, [(two["items"][0]["id"], "accept")])
-    assert (
-        refused.status_code == 409 and refused.json()["error"]["code"] == "PROPOSAL_TARGET_CHANGED"
-    )
-    assert decide(client, other, [(two["items"][0]["id"], "reject")]).status_code == 200
     current = baseline(client, other)["items"][0]
     assert current["element"]["values"]["label"] == "第一位修改"
     other, _ = accept_all(
         client, other, [instance_update(current, values={"label": "重新审阅后修改"})]
     )
     # Published work is closed; the first session cannot undo it any more.
-    refused = decide(client, published.json()["session"], [(one["items"][0]["id"], "reject")])
-    assert refused.status_code == 409
+    refused = client.post(
+        ROOT + f"/sessions/{first['id']}/unpublished-changes/{one['items'][0]['id']}/undo",
+        json={"expected_session_revision": published.json()["session"]["revision"]},
+    )
+    assert refused.status_code in {404, 409, 422}
     assert (
         baseline(client, other)["items"][0]["element"]["values"]["label"]
         == "重新审阅后修改"
@@ -567,65 +610,6 @@ def test_direct_store_rejects_stale_revision_and_preserves_manual_evidence(clien
         assert error.value.code == "MANUAL_EVIDENCE_IMMUTABLE"
 
 
-def test_baseline_context_and_parser_supply_the_revision_hash(client):
-    # SC-08: the agent no longer copies before or the target hash; the
-    # platform takes both from the pinned instance baseline.
-    session = create_session(client)
-    b = baseline(client, session)
-    manifest = {
-        "run_token": "fictional-run",
-        "workspace_id": session["workspace_id"],
-        "session_id": session["id"],
-        "base_version_id": session["base_version_id"],
-        "base_version_sha256": session["base_version_sha256"],
-        "source_session_revision": session["revision"],
-        "source_draft_sha256": session["draft_sha256"],
-        "instance_baseline": b,
-    }
-    context = proposal_context(manifest, session["draft"])
-    assert context["instance_baseline"] == b and "element_hashes" not in context
-    run = RunContext(
-        **{k: manifest[k] for k in ("workspace_id", "session_id", "run_token", "base_version_id",
-                                    "base_version_sha256", "source_session_revision", "source_draft_sha256")},
-        draft=session["draft"],
-        instance_baseline=b,
-    )
-    item = {k: v for k, v in instance_update(b["items"][0], values={"label": "解析更新"}).items()
-            if k not in ("before", "expected_target_hash")}
-    parsed = parse_result(json.dumps({"items": [item]}).encode(), run, lambda _: None)
-    entry = b["items"][0]
-    assert parsed.items[0].expected_instance_revision == entry["revision"]
-    assert parsed.items[0].expected_target_hash == instance_hash(entry["element"], entry["revision"])
-    assert parsed.items[0].before == entry["element"]
-
-
-def test_run_credentials_have_all_fixed_read_scopes(client):
-    from starlette.requests import Request
-
-    from ontofoundry_api.api.auth import _run_principal
-    from ontofoundry_api.services.run_credentials import RunGrant, issue
-
-    session = create_session(client)
-    token = issue(
-        client.app.state.settings.session_secret,
-        RunGrant(
-            session["workspace_id"],
-            session["id"],
-            "fictional-token",
-            session["base_version_id"],
-            DEV_USER_ID,
-        ),
-    )
-    with client.app.state.session_factory() as db:
-        row = db.get(ModelingSessionRecord, session["id"])
-        row.dataagent_run_token, row.task_status = "fictional-token", "running"
-        db.commit()
-        principal = _run_principal(
-            Request({"type": "http", "app": client.app}), db, token, session["workspace_id"]
-        )
-    assert principal.scopes == {"ontology:read", "instances:read", "mappings:read"}
-
-
 def test_instance_migration_strips_content_rehashes_and_invalidates_old_context(client):
     session = create_session(client)
     from core1_fixtures import EXAMPLES_DIR
@@ -656,13 +640,11 @@ def test_instance_migration_strips_content_rehashes_and_invalidates_old_context(
             "material_links": [],
         }
         row.draft_json = legacy
-        row.run_manifest_json = {"pinned_draft": legacy, "result_contract": "proposals"}
-        row.task_status, row.dataagent_run_token = "running", "old-run"
         version = db.get(OntologyVersionRecord, session["base_version_id"])
         version.snapshot_json = legacy
         db.commit()
     with client.app.state.engine.begin() as connection:
-        # Reconstruct the immediately preceding schema, then run the actual DDL.
+        # Reconstruct the immediately preceding schema (including dropped legacy columns/tables).
         for table in (
             "instance_history",
             "instance_evidence",
@@ -673,12 +655,54 @@ def test_instance_migration_strips_content_rehashes_and_invalidates_old_context(
         for table, columns in {
             "workspaces": ["instance_change_sequence"],
             "modeling_sessions": ["abandoned_at", "abandoned_by"],
-            "proposal_items": ["expected_instance_revision", "accepted_instance_revision"],
         }.items():
             for column in columns:
                 connection.exec_driver_sql(f"ALTER TABLE {table} DROP COLUMN {column}")
+        connection.exec_driver_sql(
+            "ALTER TABLE modeling_sessions ADD COLUMN run_manifest_json JSON"
+        )
+        connection.exec_driver_sql(
+            "ALTER TABLE modeling_sessions ADD COLUMN task_status VARCHAR(24) NOT NULL DEFAULT 'idle'"
+        )
+        connection.exec_driver_sql(
+            "ALTER TABLE modeling_sessions ADD COLUMN task_detail TEXT NOT NULL DEFAULT ''"
+        )
+        connection.exec_driver_sql(
+            "ALTER TABLE modeling_sessions ADD COLUMN dataagent_run_token VARCHAR(32)"
+        )
+        connection.exec_driver_sql(
+            "ALTER TABLE modeling_sessions ADD COLUMN result_state VARCHAR(20) NOT NULL DEFAULT ''"
+        )
+        connection.exec_driver_sql(
+            "ALTER TABLE modeling_sessions ADD COLUMN result_claimed_at DATETIME"
+        )
+        connection.exec_driver_sql(
+            "UPDATE modeling_sessions SET run_manifest_json = :manifest, task_status = 'running', dataagent_run_token = 'old-run' WHERE id = :id",
+            {
+                "manifest": '{"pinned_draft": {}, "result_contract": "proposals"}',
+                "id": session["id"],
+            },
+        )
+        connection.exec_driver_sql(
+            "CREATE TABLE proposal_items (id VARCHAR(36) PRIMARY KEY, status VARCHAR(16) NOT NULL DEFAULT 'pending')"
+        )
         migration.op = Operations(MigrationContext.configure(connection))
         migration.upgrade()
+        raw_session = (
+            connection.execute(
+                sa.text(
+                    "SELECT run_manifest_json, task_status, dataagent_run_token "
+                    "FROM modeling_sessions WHERE id = :id"
+                ),
+                {"id": session["id"]},
+            )
+            .mappings()
+            .one()
+        )
+        assert "pinned_draft" not in str(raw_session["run_manifest_json"])
+        assert "INSTANCE_STORE_CUTOVER" in str(raw_session["run_manifest_json"])
+        assert raw_session["task_status"] == "cancelled"
+        assert raw_session["dataagent_run_token"] is None
     with client.app.state.session_factory() as db:
         row = db.get(ModelingSessionRecord, session["id"])
         imported = db.get(ImportRecord, pending_import["import_id"])
@@ -691,11 +715,6 @@ def test_instance_migration_strips_content_rehashes_and_invalidates_old_context(
         )
         assert row.draft_sha256 == snapshot_sha256(row.draft_json)
         assert row.base_version_sha256 == snapshot_sha256(row.draft_json)
-        assert (
-            "pinned_draft" not in row.run_manifest_json
-            and row.run_manifest_json["invalidated"] == "INSTANCE_STORE_CUTOVER"
-        )
-        assert row.task_status == "cancelled" and row.dataagent_run_token is None
         assert (
             db.scalar(sa.select(sa.func.count()).select_from(DocumentInstanceRecord)) == 0
         )
@@ -774,38 +793,32 @@ def test_relation_reads_and_endpoint_delete_preserve_evidence_and_history(client
     assert client.get(ONTOLOGY + f"/objects/doc.{customer['target_id']}/neighborhood").status_code == 404
 
 
-def test_mixed_batch_failure_rolls_back_definition_instances_history_and_decision(client):
+def test_mixed_batch_failure_rolls_back_definition_instances_and_history(client):
     session = create_session(client)
-    batch = seed_batch(
-        client,
-        session,
-        [
-            create("warehouse", "object_type", {"name": "fictional_warehouse"}),
-            create("one", "material_object", {"type_id": {"client_ref": "warehouse"}}),
-        ],
-    )
-    from ontofoundry_api.db_models import ProposalItemRecord
-
     with client.app.state.session_factory() as db:
-        # Simulate an intervening semantic edit after result validation.
-        item = db.get(ProposalItemRecord, batch["items"][1]["id"])
-        item.after_json = {**item.after_json, "values": {"unknown": "值"}}
-        db.commit()
         before_history = db.scalar(
             sa.select(sa.func.count()).select_from(InstanceHistoryRecord)
         )
-    response = decide(client, session, [(i["id"], "accept") for i in batch["items"]])
-    assert response.status_code == 422, response.text
+    with pytest.raises(ServiceError) as exc_info:
+        accept_all(
+            client,
+            session,
+            [
+                create("warehouse", "object_type", {"name": "fictional_warehouse"}),
+                create(
+                    "one",
+                    "material_object",
+                    {"type_id": {"client_ref": "warehouse"}, "values": {"unknown": "值"}},
+                ),
+            ],
+        )
+    assert exc_info.value.status_code == 422
     with client.app.state.session_factory() as db:
         assert db.get(ModelingSessionRecord, session["id"]).draft_json == session["draft"]
-        assert db.get(DocumentInstanceRecord, batch["items"][1]["target_id"]) is None
         assert (
             db.scalar(sa.select(sa.func.count()).select_from(InstanceHistoryRecord))
             == before_history
         )
-        assert {db.get(ProposalItemRecord, i["id"]).status for i in batch["items"]} == {
-            "pending"
-        }
 
 
 def test_parallel_sessions_compare_and_set_on_postgres(pg_client):
@@ -813,27 +826,25 @@ def test_parallel_sessions_compare_and_set_on_postgres(pg_client):
 
     first, second = create_session(pg_client), create_session(pg_client)
     entry = baseline(pg_client, first)["items"][0]
-    batches = [
-        seed_batch(pg_client, s, [instance_update(entry, values={"label": str(index)})])
-        for index, s in enumerate((first, second))
-    ]
+
+    def run_one(pair):
+        index, session_obj = pair
+        try:
+            accept_all(pg_client, session_obj, [instance_update(entry, values={"label": str(index)})])
+            return 200
+        except ServiceError as exc:
+            return exc.status_code
+
     with ThreadPoolExecutor(max_workers=2) as pool:
-        responses = list(
-            pool.map(
-                lambda pair: decide(
-                    pg_client, pair[0], [(pair[1]["items"][0]["id"], "accept")]
-                ),
-                zip((first, second), batches, strict=True),
-            )
-        )
-    assert sorted(r.status_code for r in responses) == [200, 409]
+        statuses = list(pool.map(run_one, enumerate((first, second))))
+    assert sorted(statuses) == [200, 409]
     # The winner's change waits in its own draft (AI-11); the loser still sees the published row.
-    winner, loser = (first, second) if responses[0].status_code == 200 else (second, first)
+    winner, loser = (first, second) if statuses[0] == 200 else (second, first)
     assert baseline(pg_client, winner)["items"][0]["revision"] == entry["revision"] + 1
     assert baseline(pg_client, loser)["items"][0]["revision"] == entry["revision"]
 
 
-def test_delete_proposal_cascades_relations_and_undo_restores_them(client):
+def test_delete_cascades_relations_and_undo_restores_them(client):
     session = create_session(client)
     customer = baseline(client, session)["items"][0]
     order = next(t for t in session["draft"]["object_types"] if t["name"] == "order")
@@ -862,7 +873,10 @@ def test_delete_proposal_cascades_relations_and_undo_restores_them(client):
     assert not any(
         i["target_kind"] == "material_link" for i in baseline(client, session)["items"]
     )
-    undone = decide(client, session, [(batch["items"][0]["id"], "reject")])
+    undone = client.post(
+        ROOT + f"/sessions/{session['id']}/unpublished-changes/{batch['items'][0]['id']}/undo",
+        json={"expected_session_revision": session["revision"]},
+    )
     assert undone.status_code == 200, undone.text
     result = baseline(client, undone.json()["session"])
     assert any(

@@ -1,6 +1,6 @@
 from typing import Any
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -9,10 +9,10 @@ from ontofoundry_api.contracts.instances import AbandonSessionRead
 from ontofoundry_api.contracts.read_models import ElementSaveImpact
 from ontofoundry_api.contracts.session_writes import (
     ActorKind,
+    ChangeEventPageRead,
     ElementSave,
     ElementSavePreview,
     PublishIssuesRead,
-    SessionMode,
     SessionPatch,
     SessionRead,
     UndoChangeRead,
@@ -21,7 +21,7 @@ from ontofoundry_api.contracts.session_writes import (
 )
 from ontofoundry_api.database import get_db
 from ontofoundry_api.domain.models import Strict
-from ontofoundry_api.services import changes, draft_writes
+from ontofoundry_api.services import change_log, changes, draft_writes
 from ontofoundry_api.services import sessions as session_service
 from ontofoundry_api.services.access import require_edit, require_read
 
@@ -30,7 +30,6 @@ router = APIRouter(prefix="/api/v1/workspaces/{workspace_id}", tags=["sessions"]
 
 class SessionCreate(BaseModel):
     title: str = Field(default="新的建模会话", min_length=1, max_length=240)
-    mode: SessionMode = "model"
 
 
 class SessionPublish(Strict):
@@ -55,16 +54,6 @@ class MergeResolution(Strict):
     resolutions: dict[str, dict[str, Any]]
 
 
-def schedule_run_sync(request: Request, background: BackgroundTasks, items) -> None:
-    """Let reads converge a run nobody is watching: after the response, sync
-    each session whose stored run state may lag DataAgent."""
-    from ontofoundry_api.services.modeling_runs import needs_run_sync, sync_session_run
-
-    for item in items:
-        if needs_run_sync(request.app, item):
-            background.add_task(sync_session_run, request.app, item.workspace_id, item.id)
-
-
 @router.post("/sessions/{session_id}/resolve-merge")
 def resolve_merge(
     workspace_id: str,
@@ -86,14 +75,11 @@ def resolve_merge(
 @router.get("/sessions")
 def sessions(
     workspace_id: str,
-    request: Request,
-    background: BackgroundTasks,
     db: Session = Depends(get_db),
     user: Principal = Depends(current_principal),
 ):
     require_read(db, str(workspace_id), user)
-    rows, result = session_service.sessions(workspace_id=workspace_id, db=db)
-    schedule_run_sync(request, background, rows)
+    _, result = session_service.sessions(workspace_id=workspace_id, db=db)
     return result
 
 
@@ -121,24 +107,14 @@ def personal_session(
 
 
 @router.get("/sessions/{session_id}")
-async def read_session(
+def read_session(
     workspace_id: str,
     session_id: str,
-    request: Request,
     db: Session = Depends(get_db),
     user: Principal = Depends(current_principal),
 ):
-    """The session as it stands now: a run that has finished gets its result
-    settled before the answer, so the page reading it after the conversation
-    ends sees the new proposals."""
     require_read(db, str(workspace_id), user)
-    from ontofoundry_api.services.modeling_runs import needs_run_sync, settle_session_run
-
     item = session_service.get_modeling_session(db, workspace_id, session_id)
-    if needs_run_sync(request.app, item):
-        await settle_session_run(request.app, workspace_id, session_id)
-        db.expire(item)
-        item = session_service.get_modeling_session(db, workspace_id, session_id)
     return session_service.session_response(db, item)
 
 
@@ -159,19 +135,6 @@ def save_session(
         settings=request.app.state.settings,
         db=db,
         user=user,
-    )
-
-
-@router.post("/sessions/{session_id}/validate")
-def validate_session(
-    workspace_id: str,
-    session_id: str,
-    db: Session = Depends(get_db),
-    user: Principal = Depends(current_principal),
-):
-    require_read(db, str(workspace_id), user)
-    return session_service.validate_session(
-        workspace_id=workspace_id, session_id=session_id, db=db
     )
 
 
@@ -330,4 +293,26 @@ def read_publish_issues(
     session = session_service.get_modeling_session(db, workspace_id, session_id)
     return draft_writes.collect_publish_issues(
         db, session, settings=request.app.state.settings
+    )
+
+
+@router.get("/sessions/{session_id}/change-events", response_model=ChangeEventPageRead)
+def list_change_events(
+    workspace_id: str,
+    session_id: str,
+    target_id: str | None = None,
+    limit: int = Query(default=20, ge=1, le=100),
+    cursor: str | None = None,
+    db: Session = Depends(get_db),
+    user: Principal = Depends(current_principal),
+):
+    require_read(db, str(workspace_id), user)
+    session_service.get_modeling_session(db, workspace_id, session_id)
+    return change_log.list_events(
+        db,
+        workspace_id,
+        session_id,
+        target_id=target_id,
+        limit=limit,
+        cursor=cursor,
     )

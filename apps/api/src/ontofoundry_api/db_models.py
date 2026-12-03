@@ -103,8 +103,8 @@ class OntologyVersionRecord(Base):
 
 class ModelingSessionRecord(Base):
     __tablename__ = "modeling_sessions"
-    # Target of composite foreign keys, so proposal rows can only ever point at
-    # a session of their own workspace.
+    # Target of composite foreign keys, so session-scoped rows can only ever
+    # point at a session of their own workspace.
     __table_args__ = (
         UniqueConstraint("workspace_id", "id", name="uq_modeling_sessions_ws_id"),
         UniqueConstraint("workspace_id", "personal_owner_id", name="uq_personal_session"),
@@ -112,11 +112,7 @@ class ModelingSessionRecord(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     workspace_id: Mapped[str] = mapped_column(ForeignKey("workspaces.id"), index=True)
     created_by: Mapped[str] = mapped_column(ForeignKey("users.id"))
-    # AI-03/AI-08 workflow bookkeeping, outside the semantic model.
     personal_owner_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"), nullable=True)
-    human_batch_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
-    # Session revision right after its last publish; batches from before it are closed.
-    published_revision: Mapped[int | None] = mapped_column(Integer, nullable=True)
     abandoned_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     abandoned_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
     title: Mapped[str] = mapped_column(String(240), default="新的建模会话")
@@ -127,33 +123,7 @@ class ModelingSessionRecord(Base):
     # the domain hash of draft_json, kept in step with every draft write.
     base_version_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     draft_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
-    # What the current run was pinned to when it was claimed (design §6.2).
-    run_manifest_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
-    candidates_json: Mapped[list] = mapped_column(JSON, default=list)
-    material_ids: Mapped[list] = mapped_column(JSON, default=list)
-    # Resolve all registered tables at run start, or retain an explicit selection.
-    table_scope: Mapped[str] = mapped_column(String(16), nullable=False, server_default="all")
-    linked_tables: Mapped[list] = mapped_column(JSON, nullable=False, server_default="[]")
-    # model: builds and refines the ontology; chat: asks about it. Fixed once
-    # the conversation starts.
-    mode: Mapped[str] = mapped_column(String(8), nullable=False, server_default="model")
-    task_status: Mapped[str] = mapped_column(String(24), default="idle")
-    task_detail: Mapped[str] = mapped_column(Text, default="")
     dataagent_topic_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    dataagent_task_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    dataagent_task_mode: Mapped[str] = mapped_column(
-        String(8), nullable=False, server_default=""
-    )
-    dataagent_run_token: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    uploaded_material_ids: Mapped[list] = mapped_column(
-        JSON, nullable=False, server_default="[]"
-    )
-    last_result_task_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    result_state: Mapped[str] = mapped_column(String(20), nullable=False, server_default="")
-    result_warnings: Mapped[list] = mapped_column(JSON, nullable=False, server_default="[]")
-    result_claimed_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True
-    )
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
@@ -240,190 +210,6 @@ class OntologyElementIdentityRecord(Base):
     )
 
 
-class ProposalBatchRecord(Base):
-    __tablename__ = "proposal_batches"
-    __table_args__ = (
-        UniqueConstraint("workspace_id", "session_id", "run_token", name="uq_batch_run"),
-        UniqueConstraint(
-            "workspace_id", "session_id", "result_sha256", name="uq_batch_result"
-        ),
-        UniqueConstraint("workspace_id", "session_id", "id", name="uq_batch_scope"),
-        ForeignKeyConstraint(
-            ["workspace_id", "session_id"],
-            ["modeling_sessions.workspace_id", "modeling_sessions.id"],
-            name="fk_batch_session",
-        ),
-    )
-    id: Mapped[str] = mapped_column(String(36), primary_key=True)
-    workspace_id: Mapped[str] = mapped_column(ForeignKey("workspaces.id"), index=True)
-    session_id: Mapped[str] = mapped_column(String(36), index=True)
-    dataagent_task_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    run_token: Mapped[str] = mapped_column(String(128))
-    schema_version: Mapped[str] = mapped_column(String(64))
-    base_version_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
-    base_version_sha256: Mapped[str] = mapped_column(String(64))
-    source_session_revision: Mapped[int] = mapped_column(Integer)
-    source_draft_sha256: Mapped[str] = mapped_column(String(64))
-    material_manifest_json: Mapped[list | None] = mapped_column(
-        JSON, nullable=True, default=list
-    )
-    producer_json: Mapped[dict | None] = mapped_column(JSON, nullable=True, default=dict)
-    result_sha256: Mapped[str] = mapped_column(String(64))
-    # Available batches contain only validated proposals.
-    status: Mapped[str] = mapped_column(String(16))
-    error_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
-    created_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True, default=utc_now
-    )
-
-
-class ProposalItemRecord(Base):
-    __tablename__ = "proposal_items"
-    __table_args__ = (
-        UniqueConstraint("batch_id", "ordinal", name="uq_item_ordinal"),
-        UniqueConstraint("batch_id", "fingerprint", name="uq_item_fingerprint"),
-        UniqueConstraint(
-            "workspace_id", "session_id", "batch_id", "id", name="uq_item_scope"
-        ),
-        ForeignKeyConstraint(
-            ["workspace_id", "session_id", "batch_id"],
-            [
-                "proposal_batches.workspace_id",
-                "proposal_batches.session_id",
-                "proposal_batches.id",
-            ],
-            name="fk_item_batch",
-        ),
-    )
-    id: Mapped[str] = mapped_column(String(36), primary_key=True)
-    batch_id: Mapped[str] = mapped_column(String(36), index=True)
-    workspace_id: Mapped[str] = mapped_column(String(36), index=True)
-    session_id: Mapped[str] = mapped_column(String(36), index=True)
-    ordinal: Mapped[int] = mapped_column(Integer)
-    client_ref: Mapped[str | None] = mapped_column(String(80), nullable=True)
-    atomic_group_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
-    fingerprint: Mapped[str] = mapped_column(String(64))
-    operation: Mapped[str] = mapped_column(String(8))
-    target_kind: Mapped[str] = mapped_column(String(24))
-    target_id: Mapped[str] = mapped_column(String(36), index=True)
-    expected_instance_revision: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    accepted_instance_revision: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    expected_target_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    before_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
-    after_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
-    field_changes_json: Mapped[list | None] = mapped_column(
-        JSON, nullable=True, default=list
-    )
-    evidence_json: Mapped[list | None] = mapped_column(JSON, nullable=True, default=list)
-    reason: Mapped[str | None] = mapped_column(Text, nullable=True, default="")
-    # Stored decision state: pending | accepted | rejected.
-    status_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
-    status: Mapped[str] = mapped_column(String(16), default="pending")
-    decided_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"), nullable=True)
-    decided_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True
-    )
-    accepted_revision: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    created_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True, default=utc_now
-    )
-
-
-class ProposalItemDependencyRecord(Base):
-    __tablename__ = "proposal_item_dependencies"
-    __table_args__ = (
-        PrimaryKeyConstraint("item_id", "depends_on_item_id"),
-        ForeignKeyConstraint(
-            ["workspace_id", "session_id", "batch_id", "item_id"],
-            [
-                "proposal_items.workspace_id",
-                "proposal_items.session_id",
-                "proposal_items.batch_id",
-                "proposal_items.id",
-            ],
-            name="fk_dependency_item",
-        ),
-        # Both ends in the same batch, enforced by the database.
-        ForeignKeyConstraint(
-            ["workspace_id", "session_id", "batch_id", "depends_on_item_id"],
-            [
-                "proposal_items.workspace_id",
-                "proposal_items.session_id",
-                "proposal_items.batch_id",
-                "proposal_items.id",
-            ],
-            name="fk_dependency_target",
-        ),
-        CheckConstraint("item_id <> depends_on_item_id", name="ck_dependency_not_self"),
-    )
-    workspace_id: Mapped[str] = mapped_column(String(36))
-    session_id: Mapped[str] = mapped_column(String(36))
-    batch_id: Mapped[str] = mapped_column(String(36))
-    item_id: Mapped[str] = mapped_column(String(36))
-    depends_on_item_id: Mapped[str] = mapped_column(String(36))
-
-
-class ProposalDecisionRequestRecord(Base):
-    """One successful decision request; replays return `response_json`."""
-
-    __tablename__ = "proposal_decision_requests"
-    __table_args__ = (
-        UniqueConstraint(
-            "workspace_id", "session_id", "idempotency_key", name="uq_decision_idempotency"
-        ),
-        UniqueConstraint("workspace_id", "session_id", "id", name="uq_decision_scope"),
-        ForeignKeyConstraint(
-            ["workspace_id", "session_id"],
-            ["modeling_sessions.workspace_id", "modeling_sessions.id"],
-            name="fk_decision_session",
-        ),
-    )
-    id: Mapped[str] = mapped_column(String(36), primary_key=True)
-    workspace_id: Mapped[str] = mapped_column(String(36), index=True)
-    session_id: Mapped[str] = mapped_column(String(36), index=True)
-    idempotency_key: Mapped[str] = mapped_column(String(64))
-    request_sha256: Mapped[str] = mapped_column(String(64))
-    expected_session_revision: Mapped[int] = mapped_column(Integer)
-    result_session_revision: Mapped[int] = mapped_column(Integer)
-    response_json: Mapped[dict] = mapped_column(JSON)
-    actor_id: Mapped[str] = mapped_column(ForeignKey("users.id"))
-    created_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True, default=utc_now
-    )
-
-
-class ProposalDecisionItemRecord(Base):
-    __tablename__ = "proposal_decision_items"
-    __table_args__ = (
-        PrimaryKeyConstraint("request_id", "item_id"),
-        ForeignKeyConstraint(
-            ["workspace_id", "session_id", "request_id"],
-            [
-                "proposal_decision_requests.workspace_id",
-                "proposal_decision_requests.session_id",
-                "proposal_decision_requests.id",
-            ],
-            name="fk_decision_item_request",
-        ),
-        ForeignKeyConstraint(
-            ["workspace_id", "session_id", "batch_id", "item_id"],
-            [
-                "proposal_items.workspace_id",
-                "proposal_items.session_id",
-                "proposal_items.batch_id",
-                "proposal_items.id",
-            ],
-            name="fk_decision_item_target",
-        ),
-    )
-    workspace_id: Mapped[str] = mapped_column(String(36))
-    session_id: Mapped[str] = mapped_column(String(36))
-    request_id: Mapped[str] = mapped_column(String(36))
-    batch_id: Mapped[str] = mapped_column(String(36))
-    item_id: Mapped[str] = mapped_column(String(36))
-    decision: Mapped[str] = mapped_column(String(8))
-
-
 class ImportRecord(Base):
     """Immutable import preview; confirmation and completion history are separate."""
 
@@ -453,28 +239,10 @@ class ImportRecord(Base):
     base_version_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     base_version_sha256: Mapped[str] = mapped_column(String(64))
     session_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
-    batch_id: Mapped[str | None] = mapped_column(
-        ForeignKey("proposal_batches.id"), nullable=True
-    )
+    batch_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     confirmation_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     completions_json: Mapped[list] = mapped_column(JSON, default=list)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
-
-
-class SessionMaterialImportRecord(Base):
-    """A modeling session's pre-run conversion of one material digest."""
-
-    __tablename__ = "session_material_imports"
-    __table_args__ = (
-        UniqueConstraint("session_id", "material_sha256", name="uq_session_material_import"),
-    )
-    id: Mapped[str] = mapped_column(String(36), primary_key=True)
-    session_id: Mapped[str] = mapped_column(ForeignKey("modeling_sessions.id", ondelete="CASCADE"))
-    material_sha256: Mapped[str] = mapped_column(String(64))
-    report_json: Mapped[dict] = mapped_column(JSON)
-    batch_id: Mapped[str | None] = mapped_column(
-        ForeignKey("proposal_batches.id", ondelete="SET NULL")
-    )
 
 
 class MetadataSyncJobRecord(Base):
@@ -679,26 +447,6 @@ class OntologyFeedbackRecord(Base):
     element_ids: Mapped[list] = mapped_column(JSON)
     version_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     extra: Mapped[dict | None] = mapped_column(JSON, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
-
-
-class ElementSaveRequestRecord(Base):
-    __tablename__ = "element_save_requests"
-    __table_args__ = (
-        UniqueConstraint("workspace_id", "session_id", "idempotency_key", name="uq_element_save_key"),
-        ForeignKeyConstraint(
-            ["workspace_id", "session_id"],
-            ["modeling_sessions.workspace_id", "modeling_sessions.id"],
-            name="fk_element_save_session",
-        ),
-    )
-    id: Mapped[str] = mapped_column(String(36), primary_key=True)
-    workspace_id: Mapped[str] = mapped_column(String(36))
-    session_id: Mapped[str] = mapped_column(String(36))
-    idempotency_key: Mapped[str] = mapped_column(String(64))
-    request_sha256: Mapped[str] = mapped_column(String(64))
-    response_json: Mapped[dict] = mapped_column(JSON)
-    actor_id: Mapped[str] = mapped_column(ForeignKey("users.id"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 

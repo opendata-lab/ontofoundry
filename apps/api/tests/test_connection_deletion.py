@@ -16,8 +16,6 @@ from ontofoundry_api.db_models import (
     MetadataSyncJobRecord,
     ModelingSessionRecord,
     OntologyVersionRecord,
-    ProposalBatchRecord,
-    ProposalItemRecord,
     WorkspaceMemberRecord,
     WorkspaceRecord,
 )
@@ -48,32 +46,15 @@ def dataset(connection, display_name="虚构订单"):
             "table_name": "fiction_orders"}
 
 
-def add_session(db, *, workspace_id=WID, datasets=None, tables=None):
+def add_session(db, *, workspace_id=WID, datasets=None):
     session = ModelingSessionRecord(
         id=str(uuid4()), workspace_id=workspace_id, created_by=DEV_USER_ID, title="虚构青禾建模",
         draft_json={"schema_version": "core-1", "datasets": datasets or []},
-        base_version_sha256="", draft_sha256="", linked_tables=tables or [],
+        base_version_sha256="", draft_sha256="",
     )
     db.add(session)
     db.flush()
     return session
-
-
-def add_proposal(db, session, value, *, status="pending", operation="create"):
-    batch = ProposalBatchRecord(
-        id=str(uuid4()), workspace_id=session.workspace_id, session_id=session.id,
-        run_token=str(uuid4()), schema_version="proposals-1", base_version_sha256="",
-        source_session_revision=0, source_draft_sha256="", result_sha256=str(uuid4()), status="available",
-    )
-    db.add(batch)
-    db.flush()
-    db.add(ProposalItemRecord(
-        id=str(uuid4()), batch_id=batch.id, workspace_id=session.workspace_id,
-        session_id=session.id, ordinal=0, fingerprint=str(uuid4()), operation=operation,
-        target_kind="dataset", target_id=value["id"], status=status,
-        before_json=value if operation == "delete" else None,
-        after_json=None if operation == "delete" else value,
-    ))
 
 
 def add_metadata(db, connection, state="succeeded", schema="fiction_sales"):
@@ -165,37 +146,17 @@ def test_draft_dataset_blocks_deletion_with_name_fallback(client, connection):
     assert_in_use(client, connection, [{"type": "dataset", "name": "fiction_orders", "location": "虚构青禾建模"}])
 
 
-@pytest.mark.parametrize("operation", ["create", "update", "delete"])
-def test_pending_dataset_proposal_blocks_deletion(client, connection, operation):
-    with client.app.state.session_factory() as db:
-        session = add_session(db)
-        add_proposal(db, session, dataset(connection), operation=operation)
-        db.commit()
-    assert_in_use(client, connection, [{"type": "dataset_proposal", "name": "虚构订单", "location": "虚构青禾建模"}])
-
-
-def test_linked_table_does_not_block_deletion(client, connection):
-    with client.app.state.session_factory() as db:
-        add_session(db, tables=[{"connection_id": connection, "schema_name": "fiction_sales", "table_name": "fiction_orders"}])
-        db.commit()
-    assert client.delete(ROOT + f"/connections/{connection}").status_code == 204
-
-
 def test_all_reference_categories_are_returned_together_and_metadata_is_untouched(client, connection):
     with client.app.state.session_factory() as db:
         workspace = db.get(WorkspaceRecord, WID)
         version = db.get(OntologyVersionRecord, workspace.current_version_id)
         version.snapshot_json = {**version.snapshot_json, "datasets": [dataset(connection)]}
-        session = add_session(db, datasets=[dataset(connection)], tables=[{
-            "connection_id": connection, "schema_name": "fiction_sales", "table_name": "fiction_orders",
-        }])
-        add_proposal(db, session, dataset(connection))
+        add_session(db, datasets=[dataset(connection)])
         job_id, batch_id = add_metadata(db, connection)
         db.commit()
     assert_in_use(client, connection, [
         {"type": "dataset", "name": "虚构订单", "location": "已发布版本"},
         {"type": "dataset", "name": "虚构订单", "location": "虚构青禾建模"},
-        {"type": "dataset_proposal", "name": "虚构订单", "location": "虚构青禾建模"},
     ])
     with client.app.state.session_factory() as db:
         assert db.get(MetadataSnapshotRecord, (connection, "fiction_sales")) is not None
@@ -234,15 +195,13 @@ def test_connection_deletion_requires_manage_permission(client, connection, role
         assert (db.get(ConnectionRecord, connection) is not None) == (expected == 403)
 
 
-def test_historical_versions_and_decided_proposals_do_not_block_deletion(client, connection):
+def test_historical_versions_do_not_block_deletion(client, connection):
     with client.app.state.session_factory() as db:
         db.add(OntologyVersionRecord(
             id=str(uuid4()), workspace_id=WID, version_number=999, snapshot_json={"datasets": [dataset(connection)]},
             validation_json={}, sha256="fiction", published_by=DEV_USER_ID,
         ))
-        session = add_session(db)
-        for status in ["accepted", "rejected"]:
-            add_proposal(db, session, dataset(connection), status=status)
+        add_session(db)
         db.commit()
     assert client.delete(ROOT + f"/connections/{connection}").status_code == 204
 
@@ -264,8 +223,7 @@ def test_abandoned_session_does_not_block_deletion(client, connection):
     from ontofoundry_api.db_models import utc_now
 
     with client.app.state.session_factory() as db:
-        session = add_session(db, datasets=[dataset(connection)],
-                              tables=[{"connection_id": connection, "schema_name": "fiction_sales", "table_name": "fiction_orders"}])
+        session = add_session(db, datasets=[dataset(connection)])
         session.abandoned_at = utc_now()
         db.commit()
     assert client.delete(ROOT + f"/connections/{connection}").status_code == 204
