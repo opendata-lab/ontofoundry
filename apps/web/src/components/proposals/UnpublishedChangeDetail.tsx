@@ -1,6 +1,14 @@
 import { Alert, Button, Descriptions, Modal, Tag, Typography } from "antd";
 import { RotateCcw } from "lucide-react";
-import type { Draft, DraftIssue, EvidenceView, TargetKind, UnpublishedChange } from "../../api/types";
+import type {
+  Draft,
+  DraftIssue,
+  DraftIssueCategory,
+  EvidenceView,
+  ImportProvenance,
+  TargetKind,
+  UnpublishedChange,
+} from "../../api/types";
 import { useConnectionNames } from "../../hooks/useConnectionNames";
 import type { UndoItemError } from "../../hooks/useUnpublishedChanges";
 import { ActionDefinitionTag } from "../elements/ActionPanel";
@@ -19,12 +27,24 @@ import {
 
 const { Text } = Typography;
 
+function issueCategoryLabel(category?: string): string {
+  if (!category) return "待完善";
+  return ISSUE_CATEGORY_LABEL[category as DraftIssueCategory] ?? category;
+}
+
+function formatLineRange(start?: number | null, end?: number | null): string {
+  if (start == null) return "";
+  if (end != null && end !== start) return `第 ${start}–${end} 行`;
+  return `第 ${start} 行`;
+}
+
 export function UnpublishedChangeDetail({
   item,
   items,
   draft,
   technical,
   evidence,
+  provenance = [],
   issues,
   error,
   busy,
@@ -42,6 +62,7 @@ export function UnpublishedChangeDetail({
   draft: Draft;
   technical: string;
   evidence: EvidenceView[];
+  provenance?: ImportProvenance[];
   issues: DraftIssue[];
   error?: UndoItemError;
   busy: boolean;
@@ -88,16 +109,18 @@ export function UnpublishedChangeDetail({
         <div className="flex items-center gap-3">
           <Text type="secondary" className="mr-auto text-left text-xs">
             {canUndo
-              ? dependents > 0
-                ? `撤销将恢复该元素，并级联撤销 ${dependents} 条关联变更。`
-                : "撤销将恢复该元素到修改前状态。"
+              ? busy && !undoing
+                ? "正在刷新修改清单，确认最新内容后再撤销。"
+                : dependents > 0
+                  ? `撤销将恢复该元素，并级联撤销 ${dependents} 条关联变更。`
+                  : "撤销将恢复该元素到修改前状态。"
               : canEdit
                 ? "该修改不可逐条撤销（如合并或升级前的历史变更）。"
                 : "只读模式下不可撤销修改。"}
           </Text>
           {item.action !== "removed" && onInspect && (
             <Button disabled={busy} onClick={() => onInspect(item.target_kind, item.target_id)}>
-              查看元素
+              {item.target_kind === "value_type" ? "打开值类型目录" : "查看元素"}
             </Button>
           )}
           {canUndo && (
@@ -141,7 +164,7 @@ export function UnpublishedChangeDetail({
             <ul className="m-0 flex list-none flex-col gap-1 p-0">
               {issues.map((issue, index) => (
                 <li key={`${issue.code}:${index}`} className="flex flex-wrap items-center gap-2 text-xs">
-                  <Tag className="m-0">{ISSUE_CATEGORY_LABEL[issue.category]}</Tag>
+                  <Tag className="m-0">{issueCategoryLabel(issue.category)}</Tag>
                   <StatusMark state="partial" label={issue.message} />
                 </li>
               ))}
@@ -191,6 +214,31 @@ export function UnpublishedChangeDetail({
             </Text>
           )}
         </section>
+        {provenance.length > 0 && (
+          <section className="flex flex-col gap-2 border-b border-rule pb-4" aria-label="导入出处">
+            <SectionTitle title="导入出处" note={`${provenance.length} 处来源`} />
+            <div className="flex flex-col gap-2">
+              {provenance.map((entry, index) => {
+                const lines = formatLineRange(entry.line_start, entry.line_end);
+                const location = [lines, entry.source_path || entry.json_pointer].filter(Boolean).join(" · ");
+                return (
+                  <div key={`${entry.source_path ?? ""}:${entry.line_start ?? index}:${index}`} className="flex flex-col gap-1 border-b border-rule-soft py-2 last:border-b-0 last:pb-0">
+                    <SectionTitle title={entry.source_name || "导入文件"} note={location || undefined} />
+                    {entry.quote ? (
+                      <blockquote className="m-0 border-l-2 border-rule-strong pl-3 text-sm whitespace-pre-wrap">
+                        {entry.quote}
+                      </blockquote>
+                    ) : entry.message ? (
+                      <Text type="secondary" className="text-xs">
+                        {entry.message}
+                      </Text>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        )}
         <section className="flex flex-col gap-2 border-b border-rule pb-4">
           <SectionTitle title="材料证据" note={`${evidence.length} 条引用`} />
           <ReviewEvidence evidence={evidence} />

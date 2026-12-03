@@ -3247,6 +3247,12 @@
           "default": null,
           "title": "Next Cursor"
         },
+        "session_revision": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Session Revision",
+          "type": "integer"
+        },
         "total": {
           "minimum": 0,
           "title": "Total",

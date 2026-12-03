@@ -1,10 +1,13 @@
 import { Alert, Button, Empty, Flex, Input, Select, Spin, Tabs, Tag, Typography } from "antd";
-import { ChevronDown, ChevronRight, RefreshCw } from "lucide-react";
+import { ChevronDown, ChevronRight, RefreshCw, Tags } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import { modelingApi } from "../../api/client";
+import { importApi, modelingApi } from "../../api/client";
 import type {
   Draft,
   DraftIssue,
+  DraftIssueCategory,
+  ImportPreview,
+  ImportProvenance,
   Material,
   ModelingSession,
   TargetKind,
@@ -29,6 +32,13 @@ import { UnpublishedChangeDetail } from "./UnpublishedChangeDetail";
 const { Text } = Typography;
 
 type SubTab = "changes" | "issues";
+
+/** All element kinds reviewable in unpublished changes, including value_type. */
+const CHANGE_CATEGORIES: ElementCategory[] = [
+  ...ELEMENT_CATEGORIES.slice(0, 3),
+  { key: "value_type", text: "值类型", icon: Tags, tone: "text-ink-2", background: "bg-canvas" },
+  ...ELEMENT_CATEGORIES.slice(3),
+];
 
 const ACTOR_OPTIONS: { value: ActorFilter; label: string }[] = [
   { value: "all", label: "全部来源" },
@@ -94,21 +104,88 @@ function buildChangeGroups(
     changed: items.some((candidate) => candidate.target_kind === "object_type" && candidate.target_id === owner),
     ...entry,
   }));
+  const coveredKinds = new Set<TargetKind>(["object_type", "property"]);
   const kindGroups: ChangeGroup[] = others
     .filter((category) => category.key !== "object_type" && category.key !== "property")
-    .map((category) => ({
-      type: "kind" as const,
-      key: category.key,
-      title: category.text,
-      tone: category.tone,
-      members: visible.filter((item) => item.target_kind === category.key),
-    }))
+    .map((category) => {
+      coveredKinds.add(category.key);
+      return {
+        type: "kind" as const,
+        key: category.key,
+        title: category.text,
+        tone: category.tone,
+        members: visible.filter((item) => item.target_kind === category.key),
+      };
+    })
     .filter((group) => group.members.length);
-  return [...objectGroups, ...kindGroups];
+  // Catch-all for any target_kind not listed in `others` so no change is silently dropped.
+  const remainingByKind = new Map<TargetKind, UnpublishedChange[]>();
+  for (const item of visible) {
+    if (coveredKinds.has(item.target_kind)) continue;
+    const list = remainingByKind.get(item.target_kind) ?? [];
+    list.push(item);
+    remainingByKind.set(item.target_kind, list);
+  }
+  const extraGroups: ChangeGroup[] = [...remainingByKind].map(([targetKind, members]) => ({
+    type: "kind",
+    key: targetKind,
+    title: KIND[targetKind]?.label ?? targetKind,
+    tone: "text-ink-2",
+    members,
+  }));
+  return [...objectGroups, ...kindGroups, ...extraGroups];
 }
 
 function isTargetKind(value: string | null | undefined): value is TargetKind {
   return Boolean(value && value in KIND);
+}
+
+function issueTargetId(issue: DraftIssue): string | null {
+  return issue.target_id ?? issue.element_id ?? null;
+}
+
+function issueCategoryLabel(category?: string): string {
+  if (!category) return "待完善";
+  return ISSUE_CATEGORY_LABEL[category as DraftIssueCategory] ?? category;
+}
+
+function extractImportProvenance(preview: ImportPreview): Map<string, ImportProvenance[]> {
+  const byElement = new Map<string, ImportProvenance[]>();
+  if (preview.element_provenance) {
+    for (const [elementId, entries] of Object.entries(preview.element_provenance)) {
+      if (!entries?.length) continue;
+      byElement.set(
+        elementId,
+        entries.map((entry) => ({
+          ...entry,
+          source_name: entry.source_name || preview.filename,
+        })),
+      );
+    }
+    return byElement;
+  }
+  for (const issue of preview.report?.issues ?? []) {
+    if (!issue.target_element_ids?.length) continue;
+    const lineStart = issue.source_locator?.line_start ?? issue.source_locator?.line ?? null;
+    const lineEnd = issue.source_locator?.line_end ?? lineStart;
+    if (lineStart === null && !issue.original && !issue.source_path) continue;
+    const provenance: ImportProvenance = {
+      material_id: preview.material_id,
+      source_name: preview.filename,
+      source_path: issue.source_path || null,
+      json_pointer: issue.source_locator?.json_pointer ?? null,
+      line_start: lineStart,
+      line_end: lineEnd,
+      quote: issue.original ?? null,
+      message: issue.message || null,
+    };
+    for (const elementId of issue.target_element_ids) {
+      const list = byElement.get(elementId) ?? [];
+      list.push(provenance);
+      byElement.set(elementId, list);
+    }
+  }
+  return byElement;
 }
 
 type Props = {
@@ -160,6 +237,7 @@ function UnpublishedChangesReview({
   const [reportOpen, setReportOpen] = useState(false);
   const [undoToast, setUndoToast] = useState("");
   const [materials, setMaterials] = useState<Material[]>([]);
+  const [importPreview, setImportPreview] = useState<ImportPreview | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -177,6 +255,27 @@ function UnpublishedChangesReview({
     };
   }, [session.workspace_id]);
 
+  const importAdapter = session.import_source?.adapter;
+  const importReportId = session.import_source?.report_id;
+  useEffect(() => {
+    if (!importAdapter || !importReportId || !importApi.get) {
+      setImportPreview(null);
+      return;
+    }
+    let active = true;
+    importApi
+      .get(session.workspace_id, { adapter: importAdapter, report_id: importReportId })
+      .then((preview) => {
+        if (active) setImportPreview(preview);
+      })
+      .catch(() => {
+        if (active) setImportPreview(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [session.workspace_id, importAdapter, importReportId]);
+
   useEffect(() => {
     if (!undoToast) return;
     const timer = window.setTimeout(() => setUndoToast(""), 7000);
@@ -186,6 +285,10 @@ function UnpublishedChangesReview({
   const materialsById = useMemo(
     () => new Map(materials.map((m) => [m.id, m])),
     [materials],
+  );
+  const provenanceByTarget = useMemo(
+    () => (importPreview ? extractImportProvenance(importPreview) : new Map<string, ImportProvenance[]>()),
+    [importPreview],
   );
   const items = unpublished.items;
   const issues = useMemo(
@@ -199,15 +302,16 @@ function UnpublishedChangesReview({
   const issuesByTarget = useMemo(() => {
     const map = new Map<string, DraftIssue[]>();
     for (const issue of issues) {
-      if (!issue.target_id) continue;
-      const list = map.get(issue.target_id) ?? [];
+      const targetId = issueTargetId(issue);
+      if (!targetId) continue;
+      const list = map.get(targetId) ?? [];
       list.push(issue);
-      map.set(issue.target_id, list);
+      map.set(targetId, list);
     }
     return map;
   }, [issues]);
 
-  const categories = ELEMENT_CATEGORIES.filter((category) =>
+  const categories = CHANGE_CATEGORIES.filter((category) =>
     items.some((item) => item.target_kind === category.key),
   );
   const terms = query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
@@ -218,7 +322,14 @@ function UnpublishedChangesReview({
     return terms.every((term) => text.includes(term));
   };
   const visible = items.filter((item) => matchesKind(item) && matchesSearch(item));
-  const hasFilters = Boolean(kind || terms.length || unpublished.actorFilter !== "all");
+  const hasLocalFilter = Boolean(kind || terms.length);
+  const hasFilters = Boolean(hasLocalFilter || unpublished.actorFilter !== "all");
+  // Disable undo while refreshing or while the rendered list lags behind the current session revision.
+  const undoDisabled =
+    unpublished.busy ||
+    unpublished.loading ||
+    running ||
+    (unpublished.loadedRevision !== null && unpublished.loadedRevision !== session.revision);
 
   const groups =
     kind && kind !== "property"
@@ -243,7 +354,7 @@ function UnpublishedChangesReview({
   const namesMap = useMemo(() => unpublishedElementNames(session.draft, items), [session.draft, items]);
 
   const handleUndo = async (target: UnpublishedChange) => {
-    if (unpublished.busy || running) return;
+    if (undoDisabled) return;
     const result = await unpublished.undo(target);
     if (!result) return;
     const targetIds = new Set(result.undone_targets.map((t) => t.target_id));
@@ -277,9 +388,10 @@ function UnpublishedChangesReview({
       item={item}
       technical={unpublishedTechnicalName(item, items, session.draft)}
       evidence={unpublishedEvidence(item, materialsById)}
+      provenance={provenanceByTarget.get(item.target_id) ?? []}
       issues={issuesByTarget.get(item.target_id) ?? []}
       error={unpublished.itemErrors[item.target_id]}
-      busy={unpublished.busy || running}
+      busy={undoDisabled}
       undoing={Boolean(item.undo_event_id && unpublished.undoingEventId === item.undo_event_id)}
       canEdit={canEdit && !session.abandoned_at}
       onOpen={(entry) => setOpenTargetId(entry.target_id)}
@@ -291,6 +403,24 @@ function UnpublishedChangesReview({
       }}
     />
   );
+
+  const loadMoreBar = unpublished.nextCursor ? (
+    <div className="flex flex-col items-center gap-1 p-3">
+      {hasLocalFilter && (
+        <Text type="secondary" className="text-xs">
+          当前仅在已加载的 {items.length} / {unpublished.total} 项中筛选，可继续加载更多记录
+        </Text>
+      )}
+      <Button
+        size="small"
+        loading={unpublished.loadingMore}
+        disabled={unpublished.loading}
+        onClick={() => void unpublished.loadMore()}
+      >
+        加载更多
+      </Button>
+    </div>
+  ) : null;
 
   return (
     <div className="flex h-full min-h-0 flex-col" aria-label="未发布修改面板" aria-busy={unpublished.busy || running}>
@@ -335,9 +465,9 @@ function UnpublishedChangesReview({
           {
             key: "issues",
             label: (
-              <span className={`text-xs ${issues.length > 0 ? "text-danger" : ""}`}>
+              <span className={`text-xs ${issues.length > 0 || unpublished.issuesError ? "text-danger" : ""}`}>
                 发布前问题
-                <span className={`ml-1 tabular-nums ${issues.length > 0 ? "text-danger" : "text-muted"}`}>
+                <span className={`ml-1 tabular-nums ${issues.length > 0 || unpublished.issuesError ? "text-danger" : "text-muted"}`}>
                   {issues.length}
                 </span>
               </span>
@@ -438,29 +568,40 @@ function UnpublishedChangesReview({
                 ) : (
                   visible.map(renderCard)
                 )}
-                {unpublished.nextCursor && (
-                  <div className="flex justify-center p-3">
-                    <Button
-                      size="small"
-                      loading={unpublished.loadingMore}
-                      onClick={() => void unpublished.loadMore()}
-                    >
-                      加载更多
-                    </Button>
-                  </div>
-                )}
+                {loadMoreBar}
               </>
             ) : (
-              <Empty
-                className="py-6"
-                description={hasFilters ? "没有符合条件的修改" : "当前没有未发布的修改"}
-              >
-                {hasFilters && (
-                  <Button size="small" onClick={clearFilters}>
-                    清除筛选
-                  </Button>
-                )}
-              </Empty>
+              <div className="flex flex-col items-center">
+                <Empty
+                  className="py-6"
+                  description={
+                    hasLocalFilter && unpublished.nextCursor
+                      ? `已加载的 ${items.length} / ${unpublished.total} 项中没有符合条件的修改`
+                      : hasFilters
+                        ? "没有符合条件的修改"
+                        : "当前没有未发布的修改"
+                  }
+                >
+                  <div className="flex flex-wrap justify-center gap-2">
+                    {unpublished.nextCursor && (
+                      <Button
+                        size="small"
+                        type="primary"
+                        loading={unpublished.loadingMore}
+                        disabled={unpublished.loading}
+                        onClick={() => void unpublished.loadMore()}
+                      >
+                        加载更多
+                      </Button>
+                    )}
+                    {hasFilters && (
+                      <Button size="small" onClick={clearFilters}>
+                        清除筛选
+                      </Button>
+                    )}
+                  </div>
+                </Empty>
+              </div>
             )}
           </div>
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-rule bg-surface-raised px-4 py-2 text-xs">
@@ -477,12 +618,21 @@ function UnpublishedChangesReview({
       ) : (
         <div className="flex min-h-0 flex-1 flex-col">
           <div className="flex items-center justify-between gap-2 border-b border-rule px-4 py-2">
-            {unpublished.issuesLoading && !unpublished.publishIssues ? (
+            {unpublished.issuesLoading ? (
               <Text type="secondary" className="text-xs">
                 正在检查发布前问题…
               </Text>
-            ) : issues.length > 0 ? (
-              <StatusMark state="error" label={`${issues.length} 项发布前问题待处理`} />
+            ) : unpublished.issuesError ? (
+              <StatusMark state="error" label="发布前检查失败" />
+            ) : !unpublished.publishIssues ? (
+              <Text type="secondary" className="text-xs">
+                尚未检查发布前问题
+              </Text>
+            ) : !unpublished.publishIssues.publishable || issues.length > 0 ? (
+              <StatusMark
+                state="error"
+                label={issues.length > 0 ? `${issues.length} 项发布前问题待处理` : "当前草稿暂不可发布"}
+              />
             ) : (
               <StatusMark state="mapped" label="当前草稿满足发布条件" />
             )}
@@ -497,14 +647,21 @@ function UnpublishedChangesReview({
             </Button>
           </div>
           <div className="min-h-0 flex-1 overflow-auto">
-            {unpublished.issuesError ? (
+            {unpublished.issuesLoading && !unpublished.publishIssues ? (
+              <Flex vertical align="center" gap="small" className="p-6" role="status">
+                <Spin />
+                <Text type="secondary">正在检查发布前问题…</Text>
+              </Flex>
+            ) : unpublished.issuesError ? (
               <div className="flex flex-col gap-2 p-4">
                 <Alert type="error" showIcon message={unpublished.issuesError} />
                 <Button size="small" className="self-start" onClick={unpublished.reload}>
                   重试
                 </Button>
               </div>
-            ) : issues.length === 0 && warnings.length === 0 ? (
+            ) : !unpublished.publishIssues ? (
+              <Empty className="py-6" description="暂无检查结果" />
+            ) : issues.length === 0 && warnings.length === 0 && unpublished.publishIssues.publishable ? (
               <Empty className="py-6" description="暂无发布前问题，可以直接前往发布页预览发布" />
             ) : (
               <div className="flex flex-col">
@@ -512,23 +669,24 @@ function UnpublishedChangesReview({
                   <ul className="m-0 flex list-none flex-col p-0" aria-label="发布前问题列表">
                     {issues.map((issue, index) => {
                       const targetKind = isTargetKind(issue.target_kind) ? issue.target_kind : null;
-                      const targetName = issue.target_id ? namesMap.get(issue.target_id) : undefined;
+                      const targetId = issueTargetId(issue);
+                      const targetName = targetId ? namesMap.get(targetId) : undefined;
                       return (
                         <li
-                          key={`${issue.code}:${issue.target_id ?? index}:${index}`}
+                          key={`${issue.code}:${targetId ?? index}:${index}`}
                           className="flex flex-col gap-1 border-b border-rule-soft px-4 py-2"
                         >
                           <div className="flex flex-wrap items-center gap-1">
-                            <Tag className="m-0">{ISSUE_CATEGORY_LABEL[issue.category]}</Tag>
+                            <Tag className="m-0">{issueCategoryLabel(issue.category)}</Tag>
                             {targetKind && <Tag className="m-0">{KIND[targetKind].label}</Tag>}
-                            {targetKind && issue.target_id && onInspect ? (
+                            {targetKind && targetId && onInspect ? (
                               <Button
                                 type="link"
                                 size="small"
                                 className="h-auto p-0 text-xs"
-                                onClick={() => onInspect(targetKind, issue.target_id!)}
+                                onClick={() => onInspect(targetKind, targetId)}
                               >
-                                {targetName || issue.target_id}
+                                {targetName || targetId}
                               </Button>
                             ) : targetName ? (
                               <span className="text-xs font-medium text-ink">{targetName}</span>
@@ -564,9 +722,10 @@ function UnpublishedChangesReview({
           draft={session.draft}
           technical={unpublishedTechnicalName(openItem, items, session.draft)}
           evidence={unpublishedEvidence(openItem, materialsById)}
+          provenance={provenanceByTarget.get(openItem.target_id) ?? []}
           issues={issuesByTarget.get(openItem.target_id) ?? []}
           error={unpublished.itemErrors[openItem.target_id]}
-          busy={unpublished.busy || running}
+          busy={undoDisabled}
           undoing={Boolean(
             openItem.undo_event_id && unpublished.undoingEventId === openItem.undo_event_id,
           )}

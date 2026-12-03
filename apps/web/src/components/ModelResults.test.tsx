@@ -37,6 +37,8 @@ function unpublishedState(extra: Partial<UnpublishedChangesState> = {}): Unpubli
   return {
     items: [],
     total: 0,
+    unfilteredTotal: 0,
+    loadedRevision: 0,
     nextCursor: null,
     actorFilter: "all",
     setActorFilter: vi.fn(),
@@ -140,7 +142,7 @@ describe("modeling results", () => {
   });
 
   it("badges the draft tab only when the draft itself changed while viewing unpublished changes", () => {
-    const u = unpublishedState({ total: 2 });
+    const u = unpublishedState({ total: 2, unfilteredTotal: 2 });
     const view = (s: ModelingSession) => (
       <MemoryRouter>
         <ModelResults session={s} unpublished={u} />
@@ -154,6 +156,18 @@ describe("modeling results", () => {
     // A draft write changes draft_sha256 and badges the draft tab.
     rerender(view({ ...base, revision: 2, draft_sha256: "b".repeat(64) }));
     expect(screen.getByText("+1")).toBeInTheDocument();
+  });
+
+  it("keeps publish enabled using unfiltered total (including staged instances) even when actor filter yields zero", () => {
+    const draft = example("07-instances-and-evidence");
+    draft.material_objects = draft.material_objects.map((o, n) => ({ ...o, state: n === 0 ? "staged" : "active" }));
+    show(
+      session({ draft, base_diff: [], unpublished_change_count: 0 }),
+      unpublishedState({ total: 0, unfilteredTotal: 1, actorFilter: "human" }),
+      "/?panel=draft",
+    );
+    expect(screen.getByText("1 项待发布")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "发布本体" })).toBeEnabled();
   });
 
   it("maps legacy ?panel=proposals links to the unpublished changes tab", () => {

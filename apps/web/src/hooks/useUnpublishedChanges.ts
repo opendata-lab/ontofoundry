@@ -16,6 +16,11 @@ export type UndoItemError = {
   blockers?: UndoBlocker[];
 };
 
+export type ActiveRoute = {
+  workspaceId?: string | null;
+  sessionId?: string | null;
+};
+
 const PAGE_LIMIT = 50;
 
 /**
@@ -26,10 +31,13 @@ export function useUnpublishedChanges(
   session: ModelingSession | null,
   onSession: (value: ModelingSession) => void,
   onStale: () => void,
+  route?: ActiveRoute,
 ) {
   const [items, setItems] = useState<UnpublishedChange[]>([]);
   const [total, setTotal] = useState(0);
+  const [unfilteredTotal, setUnfilteredTotal] = useState<number | null>(null);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [loadedRevision, setLoadedRevision] = useState<number | null>(null);
   const [actorFilter, setActorFilter] = useState<ActorFilter>("all");
   const [error, setError] = useState("");
   const [itemErrors, setItemErrors] = useState<Record<string, UndoItemError>>({});
@@ -50,6 +58,14 @@ export function useUnpublishedChanges(
     sessionRef.current = session;
   }
 
+  const routeWorkspaceId = route?.workspaceId !== undefined ? route.workspaceId : (session?.workspace_id ?? null);
+  const routeSessionId = route?.sessionId !== undefined ? route.sessionId : (session?.id ?? null);
+  const activeRouteRef = useRef({ workspaceId: routeWorkspaceId, sessionId: routeSessionId });
+  activeRouteRef.current = { workspaceId: routeWorkspaceId, sessionId: routeSessionId };
+
+  const loadedRevisionRef = useRef<number | null>(loadedRevision);
+  loadedRevisionRef.current = loadedRevision;
+
   const sessionId = session?.id ?? null;
   const workspaceId = session?.workspace_id ?? null;
   const revision = session?.revision;
@@ -62,7 +78,11 @@ export function useUnpublishedChanges(
     setError("");
     setIssuesError("");
     setActorFilter("all");
-  }, [sessionId]);
+    setUndoingEventId(null);
+    setLoadedRevision(null);
+    setUnfilteredTotal(null);
+    setLoadingMore(false);
+  }, [workspaceId, sessionId]);
 
   useEffect(() => {
     const synced = () => reload();
@@ -72,14 +92,18 @@ export function useUnpublishedChanges(
 
   const changesGen = useRef(0);
   useEffect(() => {
+    setLoadingMore(false);
     if (!sessionId || !workspaceId) {
       setItems([]);
       setTotal(0);
+      setUnfilteredTotal(null);
       setNextCursor(null);
+      setLoadedRevision(null);
       setLoadingChanges(false);
       return;
     }
     const gen = ++changesGen.current;
+    const requestedRevision = revision ?? null;
     setLoadingChanges(true);
     setError("");
     modelingApi
@@ -94,7 +118,11 @@ export function useUnpublishedChanges(
         if (changesGen.current !== gen) return;
         setItems(page.items);
         setTotal(page.total);
+        if (actorFilter === "all") {
+          setUnfilteredTotal(page.total);
+        }
         setNextCursor(page.next_cursor);
+        setLoadedRevision(page.session_revision ?? requestedRevision);
       })
       .catch((e: unknown) => {
         if (changesGen.current !== gen) return;
@@ -105,6 +133,25 @@ export function useUnpublishedChanges(
       });
     return () => {
       changesGen.current += 1;
+    };
+  }, [sessionId, workspaceId, revision, draftSha, actorFilter, refresh]);
+
+  // Keep unfiltered total (including staged instances) accurate even while filtered by actor.
+  const unfilteredGen = useRef(0);
+  useEffect(() => {
+    if (!sessionId || !workspaceId || actorFilter === "all") return;
+    const gen = ++unfilteredGen.current;
+    modelingApi
+      .unpublishedChanges({ id: sessionId, workspace_id: workspaceId }, { limit: 1 })
+      .then((page) => {
+        if (unfilteredGen.current !== gen) return;
+        setUnfilteredTotal(page.total);
+      })
+      .catch(() => {
+        // Keep last known unfiltered total when the count probe fails.
+      });
+    return () => {
+      unfilteredGen.current += 1;
     };
   }, [sessionId, workspaceId, revision, draftSha, actorFilter, refresh]);
 
@@ -139,6 +186,7 @@ export function useUnpublishedChanges(
   const loadMore = useCallback(async () => {
     if (!sessionId || !workspaceId || !nextCursor || loadingChanges || loadingMore) return;
     const gen = changesGen.current;
+    const baseRevision = loadedRevisionRef.current;
     setLoadingMore(true);
     setError("");
     try {
@@ -151,8 +199,20 @@ export function useUnpublishedChanges(
         },
       );
       if (changesGen.current !== gen) return;
+      if (
+        page.session_revision !== undefined &&
+        baseRevision !== null &&
+        page.session_revision !== baseRevision
+      ) {
+        onStale();
+        reload();
+        return;
+      }
       setItems((prev) => [...prev, ...page.items]);
       setTotal(page.total);
+      if (actorFilter === "all") {
+        setUnfilteredTotal(page.total);
+      }
       setNextCursor(page.next_cursor);
     } catch (e: unknown) {
       if (changesGen.current !== gen) return;
@@ -160,12 +220,20 @@ export function useUnpublishedChanges(
     } finally {
       if (changesGen.current === gen) setLoadingMore(false);
     }
-  }, [sessionId, workspaceId, nextCursor, loadingChanges, loadingMore, actorFilter]);
+  }, [sessionId, workspaceId, nextCursor, loadingChanges, loadingMore, actorFilter, onStale, reload]);
 
   const undo = useCallback(
     async (change: UnpublishedChange): Promise<UndoChangeResult | null> => {
       const current = sessionRef.current;
       if (!current || !change.undo_event_id) return null;
+      const originWorkspaceId = current.workspace_id;
+      const originSessionId = current.id;
+      const isSameSession = () =>
+        activeRouteRef.current.workspaceId === originWorkspaceId &&
+        activeRouteRef.current.sessionId === originSessionId;
+      // Bind undo to the exact session revision that generated the rendered
+      // detail and cascade count; stale revisions are rejected with 409.
+      const expectedRevision = loadedRevisionRef.current ?? current.revision;
       setUndoingEventId(change.undo_event_id);
       setError("");
       setItemErrors((prev) => {
@@ -175,16 +243,21 @@ export function useUnpublishedChanges(
         return next;
       });
       try {
-        const result = await modelingApi.undoUnpublishedChange(current, change.undo_event_id);
+        const result = await modelingApi.undoUnpublishedChange(
+          { id: originSessionId, workspace_id: originWorkspaceId, revision: expectedRevision },
+          change.undo_event_id,
+        );
+        if (!isSameSession()) return null;
         sessionRef.current = result.session;
         onSession(result.session);
         reload();
         return result;
       } catch (e: unknown) {
+        if (!isSameSession()) return null;
         if (e instanceof ApiError) {
           const message =
             e.code === "SESSION_REVISION_CHANGED"
-              ? "草稿已更新，请重新确认"
+              ? "内容已更新，请确认后再撤销"
               : e.message;
           setItemErrors((prev) => ({
             ...prev,
@@ -209,7 +282,7 @@ export function useUnpublishedChanges(
         }
         return null;
       } finally {
-        setUndoingEventId(null);
+        if (isSameSession()) setUndoingEventId(null);
       }
     },
     [onSession, onStale, reload],
@@ -218,6 +291,8 @@ export function useUnpublishedChanges(
   return {
     items,
     total,
+    unfilteredTotal,
+    loadedRevision,
     nextCursor,
     actorFilter,
     setActorFilter,

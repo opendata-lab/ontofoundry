@@ -95,6 +95,8 @@ function makeState(overrides: Partial<UnpublishedChangesState> = {}): Unpublishe
   return {
     items: [makeChange()],
     total: 1,
+    unfilteredTotal: 1,
+    loadedRevision: 3,
     nextCursor: null,
     actorFilter: "all",
     setActorFilter: vi.fn(),
@@ -280,5 +282,122 @@ describe("UnpublishedChangesPanel", () => {
       />,
     );
     expect(screen.queryByRole("button", { name: "撤销 供应商" })).toBeNull();
+  });
+
+  it("renders value_type changes as reviewable cards with undo and routes value_type issues to inspect", () => {
+    const valueTypeChange = makeChange({
+      target_kind: "value_type",
+      target_id: "vt-order-status",
+      display_name: "订单状态",
+      action: "added",
+      before: null,
+      after: {
+        id: "vt-order-status",
+        name: "order_status",
+        display_name: "订单状态",
+        value_kind: "string",
+        description: "订单流转状态枚举",
+      } as never,
+      field_changes: [],
+      undo_event_id: "ev-vt-1",
+      undoable_event_ids: ["ev-vt-1"],
+    });
+    const onInspect = vi.fn();
+    const state = makeState({
+      items: [valueTypeChange],
+      total: 1,
+      unfilteredTotal: 1,
+      publishIssues: {
+        publishable: false,
+        issues: [
+          {
+            code: "VALUE_TYPE_INVALID",
+            message: "值类型 订单状态 缺少说明",
+            target_kind: "value_type",
+            element_id: "vt-order-status",
+          },
+        ],
+        warnings: [],
+      },
+    });
+
+    renderWithProviders(
+      <UnpublishedChangesPanel
+        session={makeSession()}
+        unpublished={state}
+        running={false}
+        onInspect={onInspect}
+      />,
+    );
+
+    expect(
+      within(screen.getByLabelText("修改分类")).getByRole("button", { name: "值类型 1" }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "撤销 订单状态" })).toBeEnabled();
+
+    fireEvent.click(screen.getByRole("tab", { name: /发布前问题/ }));
+    expect(screen.getByText("值类型 订单状态 缺少说明")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "订单状态" }));
+    expect(onInspect).toHaveBeenCalledWith("value_type", "vt-order-status");
+  });
+
+  it("disables undo button while unpublished changes are refreshing or revision lags behind session", () => {
+    const { rerender } = renderWithProviders(
+      <UnpublishedChangesPanel
+        session={makeSession()}
+        unpublished={makeState({ loading: true })}
+        running={false}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "撤销 供应商" })).toBeDisabled();
+
+    rerender(
+      <UnpublishedChangesPanel
+        session={makeSession()}
+        unpublished={makeState({ loading: false, loadedRevision: 2 })}
+        running={false}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "撤销 供应商" })).toBeDisabled();
+  });
+
+  it("never shows green publishable status when publish-issues is loading or failed", () => {
+    const { rerender } = renderWithProviders(
+      <UnpublishedChangesPanel
+        session={makeSession()}
+        unpublished={makeState({ publishIssues: null, issuesLoading: true })}
+        running={false}
+      />,
+    );
+    fireEvent.click(screen.getByRole("tab", { name: /发布前问题/ }));
+    expect(screen.queryByText("当前草稿满足发布条件")).toBeNull();
+    expect(screen.getAllByText("正在检查发布前问题…").length).toBeGreaterThan(0);
+
+    // Initial check failed.
+    rerender(
+      <UnpublishedChangesPanel
+        session={makeSession()}
+        unpublished={makeState({ publishIssues: null, issuesLoading: false, issuesError: "服务暂时不可用" })}
+        running={false}
+      />,
+    );
+    expect(screen.queryByText("当前草稿满足发布条件")).toBeNull();
+    expect(screen.getByText("发布前检查失败")).toBeInTheDocument();
+    expect(screen.getByText("服务暂时不可用")).toBeInTheDocument();
+
+    // Retry failed after a previous publishable=true snapshot.
+    rerender(
+      <UnpublishedChangesPanel
+        session={makeSession()}
+        unpublished={makeState({
+          publishIssues: { publishable: true, issues: [], warnings: [] },
+          issuesLoading: false,
+          issuesError: "网络超时",
+        })}
+        running={false}
+      />,
+    );
+    expect(screen.queryByText("当前草稿满足发布条件")).toBeNull();
+    expect(screen.getByText("发布前检查失败")).toBeInTheDocument();
   });
 });

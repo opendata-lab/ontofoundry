@@ -422,11 +422,13 @@ export type SessionMode = "model" | "chat";
 
 export type DraftIssueCategory = "structure" | "completeness" | "dataset" | "instance";
 export type DraftIssue = {
-  target_kind?: TargetKind | string | null;
-  target_id?: UUID | null;
   code: string;
   message: string;
-  category: DraftIssueCategory;
+  path?: string | null;
+  element_id?: UUID | null;
+  target_kind?: TargetKind | string | null;
+  target_id?: UUID | null;
+  category?: DraftIssueCategory | string;
 };
 
 export type ModelingSession = {
@@ -718,6 +720,7 @@ export type UnpublishedChangesPage = {
   items: UnpublishedChange[];
   next_cursor: string | null;
   total: number;
+  session_revision?: number;
 };
 
 export type UndoTarget = {
@@ -1215,6 +1218,16 @@ export type ImportCompletion = {
   datasets: { id: UUID; name: string }[];
   status: "available" | "proposed" | "accepted";
 };
+export type ImportProvenance = {
+  material_id?: UUID | null;
+  source_name?: string | null;
+  source_path?: string | null;
+  json_pointer?: string | null;
+  line_start?: number | null;
+  line_end?: number | null;
+  quote?: string | null;
+  message?: string | null;
+};
 export type ImportConfirmed = { session_id: UUID; batch_id: UUID; report_id: UUID };
 export type ImportPreview = {
   import_id: UUID;
@@ -1232,6 +1245,8 @@ export type ImportPreview = {
   document_error: boolean;
   completion: ImportCompletion[];
   confirmed: ImportConfirmed | null;
+  /** Optional per-element provenance map derived by the import backend. */
+  element_provenance?: Record<UUID, ImportProvenance[]>;
 };
 export type ImportConfirm = { content_sha256: SHA256; expected_current_version_id: UUID | null; idempotency_key: string };
 export type ImportCompletionRequest = {

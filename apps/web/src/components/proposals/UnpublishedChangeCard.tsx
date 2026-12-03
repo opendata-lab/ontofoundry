@@ -1,6 +1,6 @@
 import { Button, Popover, Tag, Tooltip, Typography } from "antd";
 import { FileText, RotateCcw } from "lucide-react";
-import type { DraftIssue, EvidenceView, UnpublishedChange } from "../../api/types";
+import type { DraftIssue, EvidenceView, ImportProvenance, UnpublishedChange } from "../../api/types";
 import type { UndoItemError } from "../../hooks/useUnpublishedChanges";
 import { ActionDefinitionTag } from "../elements/ActionPanel";
 import { StatusMark } from "../layout";
@@ -10,10 +10,23 @@ import { formatChangeActor, reviewKindName, unpublishedFieldChanges, valueText }
 
 const { Text } = Typography;
 
+function provenanceSummary(entries: ImportProvenance[]): string {
+  const first = entries[0];
+  if (!first) return "";
+  const lines =
+    first.line_start != null
+      ? first.line_end != null && first.line_end !== first.line_start
+        ? `第 ${first.line_start}–${first.line_end} 行`
+        : `第 ${first.line_start} 行`
+      : first.source_path || first.json_pointer || "";
+  return lines ? `导入出处：${lines}` : `导入出处 ${entries.length} 处`;
+}
+
 export function UnpublishedChangeCard({
   item,
   technical,
   evidence,
+  provenance = [],
   issues,
   error,
   busy,
@@ -26,6 +39,7 @@ export function UnpublishedChangeCard({
   item: UnpublishedChange;
   technical: string;
   evidence: EvidenceView[];
+  provenance?: ImportProvenance[];
   issues: DraftIssue[];
   error?: UndoItemError;
   busy: boolean;
@@ -80,6 +94,11 @@ export function UnpublishedChangeCard({
           {dependents > 0 && (
             <Tooltip title={`撤销此项将一并撤销 ${dependents} 条关联变更`}>
               <Tag className="m-0">级联 {dependents} 项</Tag>
+            </Tooltip>
+          )}
+          {provenance.length > 0 && (
+            <Tooltip title={provenance[0].quote || provenanceSummary(provenance)}>
+              <Tag className="m-0">{provenanceSummary(provenance)}</Tag>
             </Tooltip>
           )}
           {issues.length > 0 && (
@@ -155,9 +174,11 @@ export function UnpublishedChangeCard({
         <div className="flex shrink-0 gap-1">
           <Tooltip
             title={
-              dependents > 0
-                ? `撤销此项修改（将一并撤销 ${dependents} 条关联变更）`
-                : "撤销此项修改"
+              busy && !undoing
+                ? "正在刷新修改清单，请稍候"
+                : dependents > 0
+                  ? `撤销此项修改（将一并撤销 ${dependents} 条关联变更）`
+                  : "撤销此项修改"
             }
           >
             <Button

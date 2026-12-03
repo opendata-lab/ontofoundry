@@ -559,7 +559,14 @@ export async function mockReviewApi(page: Page, options: { conflicts?: boolean }
         const filtered = actorKind
           ? REVIEW_UNPUBLISHED_CHANGES.filter((item) => item.actor_kind === actorKind)
           : REVIEW_UNPUBLISHED_CHANGES;
-        await route.fulfill({ json: { items: filtered, next_cursor: null, total: filtered.length } });
+        await route.fulfill({
+          json: {
+            items: filtered,
+            next_cursor: null,
+            total: filtered.length,
+            session_revision: REVIEW_SESSION.revision,
+          },
+        });
       } else if (pathname === `${sessionPath}/publish-preview` && options.conflicts) {
         await route.fulfill({
           status: 409,

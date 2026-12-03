@@ -27,6 +27,8 @@ vi.mock("../hooks/useUnpublishedChanges", () => ({
   useUnpublishedChanges: () => ({
     items: [],
     total: 0,
+    unfilteredTotal: 0,
+    loadedRevision: 1,
     nextCursor: null,
     actorFilter: "all",
     setActorFilter: vi.fn(),

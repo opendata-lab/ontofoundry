@@ -134,7 +134,13 @@ export function ModelResults({
   // Draft rows and graph nodes open in place, like the semantic view.
   const [inspected, setInspected] = useState<ElementRequest | null>(null);
   const navigate = useNavigate();
-  const unpublishedCount = unpublished?.total ?? session?.unpublished_change_count ?? 0;
+  const stagedInstanceCount =
+    (session?.draft.material_objects.filter((o) => o.state === "staged").length ?? 0) +
+    (session?.draft.material_links.filter((l) => l.state === "staged").length ?? 0);
+  // Publish availability and tab count use the unfiltered session total (including staged instances).
+  const unpublishedCount =
+    unpublished?.unfilteredTotal ??
+    Math.max(session?.unpublished_change_count ?? 0, session?.base_diff.length ?? 0, stagedInstanceCount);
   const issueCount = unpublished?.publishIssues?.issues.length ?? 0;
   const requested = parsePanelParam(params.get("panel"));
   const [tab, setTabState] = useState<Panel>(
@@ -169,10 +175,11 @@ export function ModelResults({
   const issuesByTarget = useMemo(() => {
     const map = new Map<string, DraftIssue[]>();
     for (const issue of unpublished?.publishIssues?.issues ?? []) {
-      if (!issue.target_id) continue;
-      const list = map.get(issue.target_id) ?? [];
+      const targetId = issue.target_id ?? issue.element_id;
+      if (!targetId) continue;
+      const list = map.get(targetId) ?? [];
       list.push(issue);
-      map.set(issue.target_id, list);
+      map.set(targetId, list);
     }
     return map;
   }, [unpublished?.publishIssues?.issues]);
@@ -256,8 +263,15 @@ export function ModelResults({
                         canEdit={canEdit}
                         onInspect={
                           session
-                            ? (targetKind, targetId) =>
-                                setInspected({ kind: targetKind, id: targetId, sessionId: session.id })
+                            ? (targetKind, targetId) => {
+                                if (targetKind === "value_type") {
+                                  navigate(
+                                    `../objects?catalogTab=values&session=${encodeURIComponent(session.id)}`,
+                                  );
+                                  return;
+                                }
+                                setInspected({ kind: targetKind, id: targetId, sessionId: session.id });
+                              }
                             : undefined
                         }
                       />

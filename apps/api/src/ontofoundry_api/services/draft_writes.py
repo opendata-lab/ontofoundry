@@ -2515,7 +2515,7 @@ def list_unpublished_changes(
 
     if not page_stubs:
         return UnpublishedChangesPageRead(
-            items=[], next_cursor=None, total=total
+            items=[], next_cursor=None, total=total, session_revision=session.revision
         ).model_dump(mode="json")
 
     page_diffs = _materialize_page_diffs(
@@ -2603,6 +2603,7 @@ def list_unpublished_changes(
         items=items,
         next_cursor=next_cursor,
         total=total,
+        session_revision=session.revision,
     ).model_dump(mode="json")
 
 

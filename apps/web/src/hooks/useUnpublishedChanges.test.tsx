@@ -46,6 +46,7 @@ beforeEach(() => {
     items: [change()],
     next_cursor: null,
     total: 1,
+    session_revision: 3,
   });
   vi.mocked(modelingApi.publishIssues).mockResolvedValue({
     publishable: true,
@@ -93,7 +94,7 @@ describe("useUnpublishedChanges", () => {
 
     act(() => result.current.setActorFilter("human"));
     await waitFor(() =>
-      expect(modelingApi.unpublishedChanges).toHaveBeenLastCalledWith(
+      expect(modelingApi.unpublishedChanges).toHaveBeenCalledWith(
         { id: "s1", workspace_id: "w1" },
         { limit: 50, actor_kind: "human" },
       ),
@@ -117,7 +118,10 @@ describe("useUnpublishedChanges", () => {
     await waitFor(() => expect(result.current.items).toHaveLength(1));
 
     const outcome = await act(() => result.current.undo(result.current.items[0]));
-    expect(modelingApi.undoUnpublishedChange).toHaveBeenCalledWith(session, "ev-1");
+    expect(modelingApi.undoUnpublishedChange).toHaveBeenCalledWith(
+      { id: "s1", workspace_id: "w1", revision: 3 },
+      "ev-1",
+    );
     expect(onSession).toHaveBeenCalledWith(updated);
     expect(outcome?.undone_event_ids).toEqual(["ev-1", "ev-2"]);
   });
@@ -161,9 +165,15 @@ describe("useUnpublishedChanges", () => {
     });
   });
 
-  it("reloads session on SESSION_REVISION_CHANGED conflict during undo", async () => {
+  it("reloads session on SESSION_REVISION_CHANGED conflict during undo with stale-detail revision", async () => {
     const session = modelingSession({ id: "s1", workspace_id: "w1", revision: 3 });
     const onStale = vi.fn();
+    vi.mocked(modelingApi.unpublishedChanges).mockResolvedValue({
+      items: [change()],
+      next_cursor: null,
+      total: 1,
+      session_revision: 2,
+    });
     vi.mocked(modelingApi.undoUnpublishedChange).mockRejectedValue(
       new ApiError("草稿已更新，请刷新后重试", 409, "SESSION_REVISION_CHANGED"),
     );
@@ -172,7 +182,30 @@ describe("useUnpublishedChanges", () => {
     await waitFor(() => expect(result.current.items).toHaveLength(1));
 
     await act(() => result.current.undo(result.current.items[0]));
+    // Must send the revision that generated the rendered detail (2), not the newer session.revision (3).
+    expect(modelingApi.undoUnpublishedChange).toHaveBeenCalledWith(
+      { id: "s1", workspace_id: "w1", revision: 2 },
+      "ev-1",
+    );
     expect(onStale).toHaveBeenCalledTimes(1);
-    expect(result.current.itemErrors["obj-1"]?.message).toBe("草稿已更新，请重新确认");
+    expect(result.current.itemErrors["obj-1"]?.message).toBe("内容已更新，请确认后再撤销");
+  });
+
+  it("keeps unfilteredTotal intact when filtering by actor yields zero matches", async () => {
+    const session = modelingSession({ id: "s1", workspace_id: "w1", revision: 3 });
+    vi.mocked(modelingApi.unpublishedChanges)
+      .mockResolvedValueOnce({ items: [change()], next_cursor: null, total: 2, session_revision: 3 })
+      .mockImplementation(async (_s, params) =>
+        params?.actor_kind === "human"
+          ? { items: [], next_cursor: null, total: 0, session_revision: 3 }
+          : { items: [change()], next_cursor: null, total: 2, session_revision: 3 },
+      );
+
+    const { result } = renderHook(() => useUnpublishedChanges(session, vi.fn(), vi.fn()));
+    await waitFor(() => expect(result.current.unfilteredTotal).toBe(2));
+
+    act(() => result.current.setActorFilter("human"));
+    await waitFor(() => expect(result.current.total).toBe(0));
+    expect(result.current.unfilteredTotal).toBe(2);
   });
 });

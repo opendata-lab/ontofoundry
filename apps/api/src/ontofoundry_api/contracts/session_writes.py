@@ -146,6 +146,7 @@ class UnpublishedChangesPageRead(Strict):
     items: list[UnpublishedChangeRead]
     next_cursor: str | None = None
     total: int = Field(ge=0)
+    session_revision: int = Field(default=0, ge=0)
 
 
 class UndoChangeRequest(Strict):

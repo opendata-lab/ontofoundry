@@ -1,8 +1,8 @@
 import { Ban, Plus } from "lucide-react";
 import { Alert, Button, Popconfirm, Splitter, Tooltip, Typography } from "antd";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { modelingApi } from "../api/client";
-import type { Capabilities } from "../api/types";
+import type { Capabilities, ModelingSession } from "../api/types";
 import { useWorkspaceContext } from "../hooks/useWorkspaceContext";
 import { useWorkspacePermissions } from "../hooks/useWorkspacePermissions";
 import type { AgentConversationElement, ErrorDetail, RunChangeDetail } from "../types/agent-conversation";
@@ -179,7 +179,23 @@ export function BuilderPage() {
       wasRunning.current = false;
     }
   }, [sessionId]);
-  const unpublished = useUnpublishedChanges(session, setSession, model.reload);
+  const routeRef = useRef({ workspaceId: workspace.id, sessionId });
+  routeRef.current = { workspaceId: workspace.id, sessionId };
+  const applySessionForRoute = useCallback(
+    (next: ModelingSession) => {
+      if (
+        next.workspace_id === routeRef.current.workspaceId &&
+        next.id === routeRef.current.sessionId
+      ) {
+        setSession(next);
+      }
+    },
+    [setSession],
+  );
+  const unpublished = useUnpublishedChanges(session, applySessionForRoute, model.reload, {
+    workspaceId: workspace.id,
+    sessionId,
+  });
   const reloadUnpublished = unpublished.reload;
   const reloadModel = model.reload;
   useEffect(() => {
@@ -270,6 +286,19 @@ export function BuilderPage() {
   useLayoutEffect(() => {
     ensure.current = model.ensure;
   });
+  const initialEndpoint = sessionId
+    ? `/api/v1/workspaces/${workspace.id}/sessions/${sessionId}/agent-conversation`
+    : "";
+  const activeEndpointRef = useRef(initialEndpoint);
+  const sessionEpochRef = useRef(0);
+  const uploadControllersRef = useRef(new Set<AbortController>());
+  const abortUploads = useCallback(() => {
+    for (const controller of uploadControllersRef.current) {
+      controller.abort();
+    }
+    uploadControllersRef.current.clear();
+  }, []);
+  useEffect(() => () => abortUploads(), [abortUploads]);
   useLayoutEffect(() => {
     const el = conversation.current;
     if (!el) return;
@@ -278,11 +307,28 @@ export function BuilderPage() {
     // Install the factory before the conversation key so useEndpoint builds the
     // custom transport with material upload and path-aware file reads.
     el.transportFactory = (endpoint) =>
-      createOntoFoundryConversationTransport(endpoint, { workspaceId: workspace.id });
+      createOntoFoundryConversationTransport(endpoint, {
+        workspaceId: workspace.id,
+        isActive: () => activeEndpointRef.current === endpoint,
+        registerUpload: (controller) => {
+          uploadControllersRef.current.add(controller);
+          return () => {
+            uploadControllersRef.current.delete(controller);
+          };
+        },
+      });
     el.beforeSend = () => !sendState.current.blocked;
     el.showAttachments = true;
-    el.endpointResolver = async () =>
-      `/api/v1/workspaces/${workspace.id}/sessions/${(await ensure.current()).id}/agent-conversation`;
+    el.endpointResolver = async () => {
+      const startEpoch = sessionEpochRef.current;
+      const created = await ensure.current();
+      const resolved = `/api/v1/workspaces/${workspace.id}/sessions/${created.id}/agent-conversation`;
+      if (sessionEpochRef.current !== startEpoch) {
+        return activeEndpointRef.current;
+      }
+      activeEndpointRef.current = resolved;
+      return resolved;
+    };
   }, [workspace.id]);
 
   // Two permission modes (plan / acceptEdits), defaulting to plan, with
@@ -313,8 +359,16 @@ export function BuilderPage() {
   useLayoutEffect(() => {
     const el = conversation.current;
     if (!el) return;
-    el.endpoint = sessionId ? `/api/v1/workspaces/${workspace.id}/sessions/${sessionId}/agent-conversation` : "";
-  }, [sessionId, workspace.id]);
+    const nextEndpoint = sessionId
+      ? `/api/v1/workspaces/${workspace.id}/sessions/${sessionId}/agent-conversation`
+      : "";
+    if (activeEndpointRef.current !== nextEndpoint) {
+      sessionEpochRef.current += 1;
+      activeEndpointRef.current = nextEndpoint;
+      abortUploads();
+    }
+    el.endpoint = nextEndpoint;
+  }, [sessionId, workspace.id, abortUploads]);
 
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-col bg-canvas">
