@@ -7,6 +7,7 @@ Refuses to target port :8900 or the shared `dataagent-backend` container.
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import tempfile
 import time
@@ -14,6 +15,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from zipfile import ZipFile
@@ -555,3 +557,207 @@ def count_turns_per_user_prompt(messages: Any) -> list[int]:
     if seen_user:
         groups.append(current)
     return groups
+
+
+_QA_TOTAL_RE = re.compile(
+    r"(?:^[ \t]*(?:[>\-][ \t]*)*|(?<!#)#{1,6}[ \t]+)"
+    r"(?:星帆西湖店\s*(?:的\s*)?)?有效订单总额\s*"
+    r"(?:[:：=]|为|是)\s*[¥￥]?([+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*元(?![角分])"
+    r"(?!\s*[零〇一二两三四五六七八九十\d]+\s*[角分])",
+    re.MULTILINE,
+)
+_SUCCESS_TASK_STATUSES = frozenset({"finished", "completed", "succeeded", "success"})
+
+
+def _normalize_tool_name(raw_name: str) -> str:
+    """Strip optional MCP server prefixes like `mcp__server__tool` -> `tool`."""
+    name = raw_name.strip()
+    if "__" in name:
+        return name.rsplit("__", 1)[-1]
+    return name
+
+
+def _extract_output_text(output: Any) -> str:
+    if output is None:
+        return ""
+    if isinstance(output, str):
+        return output
+    if isinstance(output, list):
+        parts: list[str] = []
+        for item in output:
+            if isinstance(item, dict):
+                txt = item.get("text") or item.get("content")
+                if isinstance(txt, str):
+                    parts.append(txt)
+            elif isinstance(item, str):
+                parts.append(item)
+        return "\n".join(parts)
+    if isinstance(output, dict):
+        if isinstance(output.get("text"), str):
+            return output["text"]
+        return json.dumps(output, ensure_ascii=False)
+    return str(output)
+
+
+def _try_parse_json(text: str) -> Any:
+    stripped = text.strip()
+    if not stripped:
+        return None
+    if stripped[0] in "{[":
+        try:
+            return json.loads(stripped)
+        except json.JSONDecodeError:
+            return None
+    return None
+
+
+def extract_tool_calls(messages: Any) -> list[dict[str, Any]]:
+    """Extract normalized tool call records from DataAgent topic messages."""
+    calls: list[dict[str, Any]] = []
+    for msg in _iter_message_list(messages):
+        blocks = msg.get("blocks") or msg.get("content_blocks")
+        if not isinstance(blocks, list):
+            continue
+        for blk in blocks:
+            if not isinstance(blk, dict):
+                continue
+            btype = str(blk.get("type") or blk.get("block_type") or "").lower()
+            if btype not in {"tool_use", "tool_call", "mcp_tool_use"}:
+                continue
+            raw_name = str(blk.get("tool_name") or blk.get("name") or "")
+            tool_name = _normalize_tool_name(raw_name)
+            output_text = _extract_output_text(blk.get("output") if "output" in blk else blk.get("result"))
+            output_json = _try_parse_json(output_text)
+            is_error = bool(blk.get("is_error") or blk.get("isError"))
+            if not is_error and "MCP_TOOL_ERROR" in output_text:
+                is_error = True
+            if not is_error and isinstance(output_json, dict) and output_json.get("kind") == "query_error":
+                is_error = True
+            calls.append(
+                {
+                    "tool_name": tool_name,
+                    "is_error": is_error,
+                    "output_json": output_json,
+                }
+            )
+    return calls
+
+
+def verify_read_material_called(
+    messages: Any,
+    *,
+    expected_material_id: str,
+) -> dict[str, Any]:
+    """Verify that read_material returned content for the uploaded file."""
+    calls = [c for c in extract_tool_calls(messages) if c["tool_name"] == "read_material"]
+    succeeded = [
+        payload
+        for call in calls
+        if not call["is_error"]
+        and isinstance(payload := call["output_json"], dict)
+        and payload.get("mode") == "lines"
+        and isinstance(payload.get("material"), dict)
+        and payload["material"].get("id") == expected_material_id
+        and payload.get("content")
+    ]
+    return {
+        "ok": bool(succeeded),
+        "total_calls": len(calls),
+        "successful_calls": len(succeeded),
+        "line_ranges": [[p.get("line_start"), p.get("line_end")] for p in succeeded],
+    }
+
+
+def verify_exact_qa_amount(answer_text: str, expected: Decimal | int | str) -> dict[str, Any]:
+    """Parse the reported total on the requested result line as a decimal."""
+    target = Decimal(str(expected))
+    plain = answer_text.translate(str.maketrans("", "", "*`")).replace("−", "-")
+    totals = [Decimal(value.replace(",", "")) for value in _QA_TOTAL_RE.findall(plain)]
+    return {
+        "matched": bool(totals) and all(total == target for total in totals),
+        "expected": str(target),
+        "reported_totals": [str(total) for total in totals],
+    }
+
+
+def verify_qa_transcript(
+    *,
+    qa_res: dict[str, Any],
+    expected_amount: Decimal | int | str,
+    expected_version_id: str,
+    expected_version_number: int,
+    expected_entity_identifier: str,
+    doris_query_log_count: int,
+) -> dict[str, Any]:
+    """Run strict end-to-end assertions on Step 7 QA result and tool transcript."""
+    status = str(qa_res.get("status") or "")
+    task_succeeded = status.lower() in _SUCCESS_TASK_STATUSES
+
+    calls = extract_tool_calls(qa_res.get("messages"))
+    ontology_reads = [
+        c["output_json"]
+        for c in calls
+        if c["tool_name"] in QA_EXPECTED_TOOLS
+        and not c["is_error"]
+        and isinstance(c["output_json"], dict)
+    ]
+    observed_versions = {(p.get("version_id"), p.get("version_number")) for p in ontology_reads}
+    version_matched = observed_versions == {(expected_version_id, expected_version_number)}
+
+    resolve_calls = [c for c in calls if c["tool_name"] == "resolve_entity"]
+    resolve_errors = [c for c in resolve_calls if c["is_error"]]
+    resolve_matched_calls: list[dict[str, Any]] = []
+    for c in resolve_calls:
+        if c["is_error"] or not isinstance(c["output_json"], dict):
+            continue
+        payload = c["output_json"]
+        if str(payload.get("status") or "").upper() != "MATCHED":
+            continue
+        candidates = payload.get("candidates") or []
+        if any(
+            expected_entity_identifier in cand["identifiers"].values()
+            for cand in candidates
+            if isinstance(cand, dict) and isinstance(cand.get("identifiers"), dict)
+        ):
+            resolve_matched_calls.append(c)
+    resolve_entity_succeeded = bool(resolve_matched_calls)
+
+    doris_calls = [c for c in calls if c["tool_name"] == "odw_query_readonly"]
+    successful_doris_calls = [
+        c
+        for c in doris_calls
+        if not c["is_error"]
+        and isinstance(c["output_json"], dict)
+        and c["output_json"].get("kind") == "query_result"
+    ]
+    doris_query_succeeded = doris_query_log_count >= 1 and len(successful_doris_calls) >= 1
+
+    amount_check = verify_exact_qa_amount(qa_res.get("answer_text") or "", expected_amount)
+    exact_amount_matched = bool(amount_check["matched"])
+
+    all_passed = (
+        task_succeeded
+        and version_matched
+        and resolve_entity_succeeded
+        and doris_query_succeeded
+        and exact_amount_matched
+    )
+    return {
+        "passed": all_passed,
+        "task_succeeded": task_succeeded,
+        "task_status": status,
+        "version_matched": version_matched,
+        "expected_version_id": expected_version_id,
+        "expected_version_number": expected_version_number,
+        "observed_version_ids": sorted({str(vid) for vid, _ in observed_versions}),
+        "observed_version_numbers": sorted({str(num) for _, num in observed_versions}),
+        "resolve_entity_succeeded": resolve_entity_succeeded,
+        "resolve_entity_calls": len(resolve_calls),
+        "resolve_entity_matched": len(resolve_matched_calls),
+        "resolve_entity_errors": len(resolve_errors),
+        "doris_query_succeeded": doris_query_succeeded,
+        "doris_query_log_count": doris_query_log_count,
+        "doris_tool_success_count": len(successful_doris_calls),
+        "exact_amount_matched": exact_amount_matched,
+        "amount_check": amount_check,
+    }

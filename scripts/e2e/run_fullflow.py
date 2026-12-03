@@ -38,16 +38,22 @@ from scripts.e2e.dataagent_setup import (
     QA_EXPECTED_TOOLS,
     DataAgentEvalClient,
     parse_agent_system_prompt,
+    verify_qa_transcript,
+    verify_read_material_called,
 )
 from scripts.e2e.doris_readonly_mcp import DorisReadonlyMcpServer
 from scripts.e2e.fixtures import (
-    QA_EXPECTED_ORDER_TOTAL_STRINGS,
+    MATERIAL_ONLY_METRIC_NAME,
+    MATERIAL_ONLY_METRIC_TITLE,
+    QA_EXPECTED_ORDER_TOTAL,
+    QA_STORE_ID,
     QA_STORE_NAME,
     SAMPLE_INSTANCE_MARKERS,
     RetailFixture,
     build_business_spec_markdown,
     cleanup_retail_fixture,
     create_retail_fixture,
+    find_material_only_line_range,
 )
 from scripts.regression.doris_fixtures import DorisClient
 
@@ -406,7 +412,14 @@ class FullflowOrchestrator:
         self.log("setup", f"Synced & published agent_ontofoundry ({self.modeling_agent_id}, rev={pub_modeling['revision']})")
         return {"skills": skill_info, "modeling_mcp": det, "modeling_agent": pub_modeling}
 
-    def _run_step7_qa(self, *, api_url: str, workspace_id: str) -> dict[str, Any]:
+    def _run_step7_qa(
+        self,
+        *,
+        api_url: str,
+        workspace_id: str,
+        expected_version_id: str,
+        expected_version_number: int,
+    ) -> dict[str, Any]:
         assert self.fixture is not None
         started = time.monotonic()
         self.log("step7", f"Preparing QA MCP for workspace {workspace_id} and read-only Doris MCP")
@@ -458,7 +471,11 @@ class FullflowOrchestrator:
         )
         self.log("step7", "Synced & published agent_ontofoundry_qa; asking QA question via DataAgent")
 
-        question = f"请查询「{QA_STORE_NAME}」的有效订单总额是多少元？请直接基于已发布本体和数据查询给出明确数字与口径。"
+        question = (
+            f"请查询「{QA_STORE_NAME}」的有效订单总额是多少元？"
+            "请基于刚发布的本体，先用 resolve_entity 确认门店，再查询数据。"
+            "回答时单独写一行「有效订单总额：<金额> 元」，随后说明口径。"
+        )
         qa_res = self.da.run_qa_question(
             qa_agent_id=self.qa_agent_id,
             question=question,
@@ -470,42 +487,56 @@ class FullflowOrchestrator:
         )
 
         answer = qa_res.get("answer_text") or ""
-        matched_number = any(token in answer for token in QA_EXPECTED_ORDER_TOTAL_STRINGS)
+        doris_query_count = len(self.doris_mcp.query_log) if self.doris_mcp else 0
+        qa_checks = verify_qa_transcript(
+            qa_res=qa_res,
+            expected_amount=QA_EXPECTED_ORDER_TOTAL,
+            expected_version_id=expected_version_id,
+            expected_version_number=expected_version_number,
+            expected_entity_identifier=QA_STORE_ID,
+            doris_query_log_count=doris_query_count,
+        )
         duration_s = round(time.monotonic() - started, 2)
         notes = (
-            f"QA status={qa_res['status']}, modeling_token_rejected_401={rejected}, "
-            f"doris_queries={len(self.doris_mcp.query_log) if self.doris_mcp else 0}, "
-            f"expected_number_found={matched_number}"
+            f"status={qa_checks['task_status']} (ok={qa_checks['task_succeeded']}), "
+            f"version_ok={qa_checks['version_matched']} (expected=v{expected_version_number}, got={qa_checks['observed_version_numbers']}), "
+            f"resolve_entity_ok={qa_checks['resolve_entity_succeeded']} (matched={qa_checks['resolve_entity_matched']}, errors={qa_checks['resolve_entity_errors']}), "
+            f"doris_ok={qa_checks['doris_query_succeeded']} (queries={doris_query_count}), "
+            f"amount_ok={qa_checks['exact_amount_matched']} (expected={QA_EXPECTED_ORDER_TOTAL}), "
+            f"modeling_token_rejected_401={rejected}"
         )
-        if not matched_number:
-            notes += f" | answer_excerpt={answer[:240]}"
-        self.log("step7", f"QA finished ({duration_s}s, turns={qa_res['turns']}, matched={matched_number})")
+        self.log(
+            "step7",
+            f"QA finished ({duration_s}s, turns={qa_res['turns']}, passed={qa_checks['passed']})",
+        )
         return {
             "step": 7,
             "name": "问数（agent_ontofoundry_qa）",
-            "status": "passed" if matched_number else "failed",
+            "status": "passed" if qa_checks["passed"] else "failed",
             "duration_seconds": duration_s,
             "model_turns": qa_res["turns"],
             "screenshots": [],
             "notes": notes,
             "details": {
                 "question": question,
-                "expected_tokens": list(QA_EXPECTED_ORDER_TOTAL_STRINGS),
-                "matched_number": matched_number,
+                "expected_amount": QA_EXPECTED_ORDER_TOTAL,
                 "modeling_token_rejected_401": rejected,
-                "doris_query_count": len(self.doris_mcp.query_log) if self.doris_mcp else 0,
+                "checks": qa_checks,
                 "topic_id": qa_res["topic_id"],
                 "task_id": qa_res["task_id"],
                 "answer_excerpt": answer[:500],
             },
         }
 
-    def _collect_modeling_transcripts(self, browser_result: dict[str, Any]) -> dict[str, Any]:
+    def _collect_modeling_transcripts(self, browser_result: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
         """Pull raw DataAgent transcripts for modeling topics created during Playwright steps."""
         collected: dict[str, Any] = {}
+        raw_transcripts: dict[str, Any] = {}
         topic_ids: dict[str, str] = {}
         if browser_result.get("main_topic_id"):
             topic_ids["main_modeling"] = str(browser_result["main_topic_id"])
+        if browser_result.get("session_a_topic_id"):
+            topic_ids["session_a_modeling"] = str(browser_result["session_a_topic_id"])
         if browser_result.get("lan_topic_id"):
             topic_ids["lan_modeling"] = str(browser_result["lan_topic_id"])
 
@@ -516,6 +547,7 @@ class FullflowOrchestrator:
                     json.dumps(tel, ensure_ascii=False, indent=2),
                     encoding="utf-8",
                 )
+                raw_transcripts[label] = tel
                 collected[label] = {
                     "topic_id": tid,
                     "turns": tel["turns"],
@@ -523,7 +555,7 @@ class FullflowOrchestrator:
                 }
             except (RuntimeError, urllib.error.URLError, OSError, TimeoutError) as exc:
                 self.log("report", f"Could not fetch transcript for {label} ({tid}): {exc}")
-        return collected
+        return collected, raw_transcripts
 
     def _write_reports(
         self,
@@ -650,10 +682,9 @@ class FullflowOrchestrator:
 
             # 6. Write business spec markdown & Playwright runtime config (0600, never in repo)
             spec_md_path = self.run_dir / "starsail_retail_business.md"
-            spec_md_path.write_text(
-                build_business_spec_markdown(self.fixture.schema),
-                encoding="utf-8",
-            )
+            spec_markdown = build_business_spec_markdown(self.fixture.schema)
+            spec_md_path.write_text(spec_markdown, encoding="utf-8")
+            mat_line_start, mat_line_end = find_material_only_line_range(spec_markdown)
             browser_result_path = self.run_dir / "browser-steps.json"
             pw_config_path = self.run_dir / "runtime-config.json"
             pw_config = {
@@ -670,6 +701,10 @@ class FullflowOrchestrator:
                 "expected_tables": list(self.fixture.tables),
                 "sample_instance_markers": {k: list(v) for k, v in SAMPLE_INSTANCE_MARKERS.items()},
                 "business_spec_path": str(spec_md_path),
+                "material_only_metric_name": MATERIAL_ONLY_METRIC_NAME,
+                "material_only_metric_title": MATERIAL_ONLY_METRIC_TITLE,
+                "material_only_line_start": mat_line_start,
+                "material_only_line_end": mat_line_end,
                 "screenshots_dir": str(self.screenshots_dir),
                 "result_path": str(browser_result_path),
                 "modeling_timeout_ms": self.args.modeling_timeout_seconds * 1000,
@@ -706,7 +741,19 @@ class FullflowOrchestrator:
                 browser_result = json.loads(browser_result_path.read_text(encoding="utf-8"))
 
             steps: list[dict[str, Any]] = list(browser_result.get("steps") or [])
-            transcripts_summary = self._collect_modeling_transcripts(browser_result)
+            transcripts_summary, raw_transcripts = self._collect_modeling_transcripts(browser_result)
+
+            # Verify read_material was successfully called in Step 2 (Review #5)
+            main_raw = raw_transcripts.get("main_modeling")
+            expected_mat_id = browser_result.get("material_id")
+            read_mat_check = (
+                verify_read_material_called(
+                    main_raw["messages"],
+                    expected_material_id=str(expected_mat_id),
+                )
+                if main_raw and expected_mat_id
+                else {"ok": False, "total_calls": 0, "successful_calls": 0, "line_ranges": []}
+            )
 
             # Annotate modeling steps with model turn counts from DataAgent transcripts
             main_turns = (transcripts_summary.get("main_modeling") or {}).get("per_user_turn_counts") or []
@@ -714,8 +761,17 @@ class FullflowOrchestrator:
             # prompt 0 -> Step 2 (modeling), prompt 1 -> Step 3 fix (if any) OR Step 4 (auto-write)
             had_step3_fix = bool(browser_result.get("step3_fix_ran"))
             for step in steps:
-                if step["step"] == 2 and len(main_turns) >= 1:
-                    step["model_turns"] = main_turns[0]
+                if step["step"] == 2:
+                    if len(main_turns) >= 1:
+                        step["model_turns"] = main_turns[0]
+                    step.setdefault("details", {})["read_material_check"] = read_mat_check
+                    step["notes"] = (
+                        f"{step.get('notes', '')}, read_material_ok={read_mat_check['ok']}"
+                        f" (calls={read_mat_check['successful_calls']})"
+                    )
+                    if step["status"] == "passed" and not read_mat_check["ok"]:
+                        step["status"] = "failed"
+                        step["notes"] += " | FAILED: read_material was not called successfully for uploaded material"
                 elif step["step"] == 3 and had_step3_fix and len(main_turns) >= 2:
                     step["model_turns"] = main_turns[1]
                 elif step["step"] == 4:
@@ -723,16 +779,24 @@ class FullflowOrchestrator:
                     if len(main_turns) > idx:
                         step["model_turns"] = main_turns[idx]
                 elif step["step"] == 8:
-                    lan_turns = (transcripts_summary.get("lan_modeling") or {}).get("turns")
-                    if lan_turns is not None:
-                        step["model_turns"] = lan_turns
+                    sa_turns = (transcripts_summary.get("session_a_modeling") or {}).get("turns") or 0
+                    lan_turns = (transcripts_summary.get("lan_modeling") or {}).get("turns") or 0
+                    if sa_turns or lan_turns:
+                        step["model_turns"] = sa_turns + lan_turns
 
             # 8. Run Step 7 (QA via DataAgent agent_ontofoundry_qa) if workspace was published
             workspace_id = browser_result.get("workspace_id")
             step5_passed = any(s.get("step") == 5 and s.get("status") == "passed" for s in steps)
-            if workspace_id and step5_passed:
+            latest_ver_id = browser_result.get("latest_published_version_id")
+            latest_ver_num = browser_result.get("latest_published_version_number")
+            if workspace_id and step5_passed and latest_ver_id and isinstance(latest_ver_num, int):
                 try:
-                    step7 = self._run_step7_qa(api_url=api_url, workspace_id=str(workspace_id))
+                    step7 = self._run_step7_qa(
+                        api_url=api_url,
+                        workspace_id=str(workspace_id),
+                        expected_version_id=str(latest_ver_id),
+                        expected_version_number=latest_ver_num,
+                    )
                 except (RuntimeError, TimeoutError, urllib.error.URLError, OSError, ValueError) as exc:
                     step7 = {
                         "step": 7,
@@ -751,7 +815,7 @@ class FullflowOrchestrator:
                     "duration_seconds": 0,
                     "model_turns": None,
                     "screenshots": [],
-                    "notes": "Skipped because Step 5 did not produce a published workspace",
+                    "notes": "Skipped because the browser did not verify a published workspace and version",
                 }
             steps.append(step7)
 

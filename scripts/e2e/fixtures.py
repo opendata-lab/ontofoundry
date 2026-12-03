@@ -19,11 +19,15 @@ EXPECTED_TABLES: tuple[str, ...] = (
     "fact_order_item",
 )
 
-# Deterministic QA target: 星帆西湖店 (ST-002) has 2 completed orders: 205.00 + 101.00 = 306.00.
+# Deterministic QA target: 星帆西湖店 (ST-002) has 2 completed orders (205.00 + 101.00 = 306.00)
+# plus 1 cancelled order (150.00, excluded). Missing the status filter yields 456.00 instead of 306.00.
 QA_STORE_NAME = "星帆西湖店"
 QA_STORE_ID = "ST-002"
 QA_EXPECTED_ORDER_TOTAL = 306
-QA_EXPECTED_ORDER_TOTAL_STRINGS: tuple[str, ...] = ("306", "306.0", "306.00")
+
+# Attachment-only business metric defined solely in starsail_retail_business.md (never in DDL or prompt).
+MATERIAL_ONLY_METRIC_NAME = "high_value_order_count"
+MATERIAL_ONLY_METRIC_TITLE = "高价值订单数"
 
 # Deterministic strings expected when browsing Doris-backed instances in the UI.
 SAMPLE_INSTANCE_MARKERS: dict[str, tuple[str, ...]] = {
@@ -119,7 +123,8 @@ def build_retail_seed_dml(schema: str) -> str:
             "  ('ORD-20260102', 'ST-001', '2026-01-18', 'paid', 88.00),",
             "  ('ORD-20260103', 'ST-001', '2026-01-20', 'cancelled', 50.00),",
             "  ('ORD-20260104', 'ST-002', '2026-01-12', 'completed', 205.00),",
-            "  ('ORD-20260105', 'ST-002', '2026-01-25', 'completed', 101.00);",
+            "  ('ORD-20260105', 'ST-002', '2026-01-25', 'completed', 101.00),",
+            "  ('ORD-20260106', 'ST-002', '2026-01-28', 'cancelled', 150.00);",
             "",
             f"INSERT INTO `{s}`.`fact_order_item` (`order_item_id`, `order_id`, `product_id`, `quantity`, `line_amount`) VALUES",
             "  ('OI-001', 'ORD-20260101', 'PD-101', 5, 125.00),",
@@ -129,7 +134,8 @@ def build_retail_seed_dml(schema: str) -> str:
             "  ('OI-005', 'ORD-20260104', 'PD-104', 4, 180.00),",
             "  ('OI-006', 'ORD-20260104', 'PD-101', 1, 25.00),",
             "  ('OI-007', 'ORD-20260105', 'PD-103', 2, 76.00),",
-            "  ('OI-008', 'ORD-20260105', 'PD-102', 2, 25.00);",
+            "  ('OI-008', 'ORD-20260105', 'PD-102', 2, 25.00),",
+            "  ('OI-009', 'ORD-20260106', 'PD-101', 6, 150.00);",
         ]
     ) + "\n"
 
@@ -161,7 +167,30 @@ def build_business_spec_markdown(schema: str) -> str:
   - 定义：统计已支付或已完成订单的实付金额之和（`SUM(pay_amount)`），排除已取消订单（`order_status != 'cancelled'`，即 `order_status IN ('paid', 'completed')`）。
   - 数据集：`fact_order`；时间字段：`order_date`；计量列：`pay_amount`（元）。
   - 可按所属门店（`store_id` / 门店名称）分组汇总。
+- **{MATERIAL_ONLY_METRIC_TITLE}（{MATERIAL_ONLY_METRIC_NAME}）**：
+  - 定义：仅在本业务说明中约定的星帆零食铺内部运营口径——统计单笔实付金额不低于 `100` 元（`pay_amount >= 100`）且订单状态为已支付或已完成（`order_status IN ('paid', 'completed')`）的订单笔数（`COUNT(order_id)`）。
+  - 数据集：`fact_order`；时间字段：`order_date`；计量列：`order_id`（笔）。
+  - 可按所属门店（`store_id` / 门店名称）分组汇总。
 """
+
+
+def find_material_only_line_range(spec_markdown: str) -> tuple[int, int]:
+    """Return 1-based inclusive (line_start, line_end) of the attachment-only metric block."""
+    lines = spec_markdown.splitlines()
+    start = None
+    end = None
+    for idx, line in enumerate(lines, start=1):
+        if MATERIAL_ONLY_METRIC_NAME in line or MATERIAL_ONLY_METRIC_TITLE in line:
+            start = idx
+            end = idx
+        elif start is not None:
+            if line.startswith(("  -", "    ")):
+                end = idx
+            else:
+                break
+    if start is None or end is None:
+        raise ValueError("Attachment-only metric block not found in business spec markdown")
+    return start, end
 
 
 @dataclass

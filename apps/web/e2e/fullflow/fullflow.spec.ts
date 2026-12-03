@@ -16,6 +16,10 @@ type RuntimeConfig = {
   expected_tables: string[];
   sample_instance_markers: Record<string, string[]>;
   business_spec_path: string;
+  material_only_metric_name: string;
+  material_only_metric_title: string;
+  material_only_line_start: number;
+  material_only_line_end: number;
   screenshots_dir: string;
   result_path: string;
   modeling_timeout_ms: number;
@@ -61,6 +65,155 @@ const WORKSPACE_NAME = "星帆零食铺全流程验收";
 const WORKSPACE_SLUG = "starsail-retail-e2e";
 const CONNECTION_NAME = "星帆零食铺 Doris 只读连接";
 const AUTOWRITE_NEW_DESC = "星帆零食铺核心业务主数据对象（自动写入验证）";
+const SESSION_A_DESC = "星帆零售门店主数据（会话 A 独立发布验证）";
+const SESSION_B_DESC = "星帆零售商品主数据（会话 B 独立发布验证）";
+
+type EvidenceItem = {
+  kind?: string;
+  material_id?: string;
+  material_sha256?: string;
+  locator?: { heading?: string | null; line_start?: number; line_end?: number };
+};
+
+type DraftElement = Record<string, unknown> & {
+  id?: string;
+  name?: string;
+  display_name?: string;
+  description?: string;
+  evidence?: EvidenceItem[];
+};
+
+type VersionItem = {
+  version_id: string;
+  version: number;
+  status?: string;
+};
+
+type PublishedModel = { object_types: DraftElement[] } & Record<string, unknown>;
+
+async function fetchMaterials(
+  page: Page,
+  baseUrl: string,
+  workspaceId: string,
+): Promise<Array<{ id: string; name: string; sha256: string }>> {
+  const resp = await page.request.get(`${baseUrl}/api/v1/workspaces/${workspaceId}/materials`);
+  expect(resp.ok(), `materials HTTP ${resp.status()}`).toBeTruthy();
+  const data = (await resp.json()) as {
+    items: Array<{ id: string; name: string; sha256: string }>;
+  };
+  return data.items;
+}
+
+async function fetchVersions(
+  page: Page,
+  baseUrl: string,
+  workspaceId: string,
+): Promise<VersionItem[]> {
+  const resp = await page.request.get(`${baseUrl}/api/v1/workspaces/${workspaceId}/versions`);
+  expect(resp.ok(), `versions HTTP ${resp.status()}`).toBeTruthy();
+  const data = (await resp.json()) as { items?: VersionItem[] };
+  return data.items ?? [];
+}
+
+async function fetchVersionPresentation(
+  page: Page,
+  baseUrl: string,
+  workspaceId: string,
+  versionId: string,
+): Promise<{ version: VersionItem; model: PublishedModel }> {
+  const resp = await page.request.get(
+    `${baseUrl}/api/v1/workspaces/${workspaceId}/versions/${versionId}/presentation`,
+  );
+  expect(resp.ok(), `version presentation HTTP ${resp.status()}`).toBeTruthy();
+  return (await resp.json()) as { version: VersionItem; model: PublishedModel };
+}
+
+function expectPublishedDescriptionChange(
+  before: PublishedModel,
+  after: PublishedModel,
+  objectId: string,
+  description: string,
+) {
+  const expected = {
+    ...before,
+    object_types: before.object_types.map((obj) =>
+      obj.id === objectId ? { ...obj, description } : obj,
+    ),
+  };
+  expect(Object.keys(after).sort()).toEqual(Object.keys(expected).sort());
+  for (const [field, value] of Object.entries(expected)) {
+    if (Array.isArray(value) && Array.isArray(after[field])) {
+      expect(after[field], field).toHaveLength(value.length);
+      expect(after[field], field).toEqual(expect.arrayContaining(value));
+    } else {
+      expect(after[field], field).toEqual(value);
+    }
+  }
+}
+
+function withoutDescription(obj: Record<string, unknown>): Record<string, unknown> {
+  const copy: Record<string, unknown> = { ...obj };
+  delete copy.description;
+  return copy;
+}
+
+function collectMaterialEvidenceMatches(
+  draft: Record<string, unknown>,
+  materialId: string,
+): Array<{
+  collection: string;
+  element_id: string;
+  element_name: string;
+  display_name: string;
+  line_start: number;
+  line_end: number;
+}> {
+  const collections = [
+    "object_types",
+    "properties",
+    "link_types",
+    "rules",
+    "metrics",
+    "value_types",
+    "actions",
+  ];
+  const hits: Array<{
+    collection: string;
+    element_id: string;
+    element_name: string;
+    display_name: string;
+    line_start: number;
+    line_end: number;
+  }> = [];
+  for (const col of collections) {
+    const items = draft[col];
+    if (!Array.isArray(items)) continue;
+    for (const raw of items) {
+      const el = raw as DraftElement;
+      const evList = Array.isArray(el.evidence) ? el.evidence : [];
+      for (const ev of evList) {
+        if (
+          ev.kind === "material" &&
+          ev.material_id === materialId &&
+          typeof ev.locator?.line_start === "number" &&
+          ev.locator.line_start >= 1 &&
+          typeof ev.locator?.line_end === "number" &&
+          ev.locator.line_end >= ev.locator.line_start
+        ) {
+          hits.push({
+            collection: col,
+            element_id: String(el.id ?? ""),
+            element_name: String(el.name ?? ""),
+            display_name: String(el.display_name ?? el.name ?? ""),
+            line_start: ev.locator.line_start,
+            line_end: ev.locator.line_end,
+          });
+        }
+      }
+    }
+  }
+  return hits;
+}
 
 function loadConfig(): RuntimeConfig {
   const cfgPath = process.env.FULLFLOW_CONFIG_FILE;
@@ -146,7 +299,9 @@ async function installConversationEventTracker(page: Page): Promise<void> {
     w.__ffLastStatus = "";
     w.__ffLastError = "";
     const bind = () => {
-      const el = document.querySelector("dataagent-conversation");
+      const el = Array.from(document.querySelectorAll("dataagent-conversation")).find(
+        (candidate) => candidate.getClientRects().length > 0,
+      );
       if (!el) return false;
       el.addEventListener("dataagent-run-change", (e: Event) => {
         const detail = (e as CustomEvent<{ status?: string }>).detail;
@@ -329,10 +484,15 @@ test("OntoFoundry full-flow E2E (Steps 1-6 + Step 8 LAN IP)", async ({ page, bro
   });
 
   let workspaceId = "";
+  let materialId = "";
   let mainSessionId = "";
   let mainTopicId = "";
+  let sessionAId = "";
+  let sessionATopicId = "";
   let lanSessionId = "";
   let lanTopicId = "";
+  let latestPublishedVersionId = "";
+  let latestPublishedVersionNumber: number | null = null;
   let step3FixRan = false;
   let autowriteTarget: UnpublishedChangeItem | null = null;
 
@@ -340,10 +500,15 @@ test("OntoFoundry full-flow E2E (Steps 1-6 + Step 8 LAN IP)", async ({ page, bro
     const payload = {
       run_id: cfg.run_id,
       workspace_id: workspaceId,
+      material_id: materialId,
       main_session_id: mainSessionId,
       main_topic_id: mainTopicId,
+      session_a_id: sessionAId,
+      session_a_topic_id: sessionATopicId,
       lan_session_id: lanSessionId,
       lan_topic_id: lanTopicId,
+      latest_published_version_id: latestPublishedVersionId,
+      latest_published_version_number: latestPublishedVersionNumber,
       step3_fix_ran: step3FixRan,
       console_errors: consoleErrors,
       page_errors: pageErrors,
@@ -524,7 +689,7 @@ test("OntoFoundry full-flow E2E (Steps 1-6 + Step 8 LAN IP)", async ({ page, bro
     const beforeComplete = await getCompleteCount(page);
     const input = conv.locator("textarea.dac-input");
     await input.fill(
-      "为门店订单这几张表建模，结合已上传的业务说明建立门店、商品、订单、订单明细对象、属性、枚举值域、关联关系、数据映射和有效订单总额指标。",
+      "为门店订单这几张表建模，请先读取已上传的业务说明材料，结合材料内容建立门店、商品、订单、订单明细对象、属性、枚举值域、关联关系、数据映射，以及业务说明中定义的全部核心业务指标，并为依据材料建立的定义和指标附上对应材料证据与行号。",
     );
     await conv.locator("button.dac-send").click();
     shots.push(await snap("step2-02-prompt-sent.png"));
@@ -562,19 +727,81 @@ test("OntoFoundry full-flow E2E (Steps 1-6 + Step 8 LAN IP)", async ({ page, bro
       "Expected 0 writes before approving the plan card",
     ).toBe(0);
 
-    // Record DataAgent topic_id from session detail
+    // Record DataAgent topic_id from session detail and verify uploaded material evidence (Review #5)
+    const materials = await fetchMaterials(page, cfg.base_url, workspaceId);
+    const uploadedMaterial = materials.find((m) => m.name === path.basename(cfg.business_spec_path));
+    expect(uploadedMaterial, "Expected uploaded business spec material in workspace").toBeTruthy();
+    materialId = uploadedMaterial!.id;
+
     const sessionDetail = await fetchSessionDetail(page, cfg.base_url, workspaceId, mainSessionId);
     mainTopicId = String(sessionDetail.dataagent_topic_id ?? "");
+    const draft = (sessionDetail.draft ?? {}) as Record<string, unknown>;
+    const materialEvidenceHits = collectMaterialEvidenceMatches(draft, materialId);
+    expect(
+      materialEvidenceHits.length,
+      `Expected modeling draft elements to cite uploaded material ${materialId} with valid line numbers`,
+    ).toBeGreaterThan(0);
+
+    // Verify the attachment-only business metric (high_value_order_count / 高价值订单数) was modeled
+    // and cites the uploaded material with line numbers overlapping its section in the spec.
+    const metricsAndRules = [
+      ...((Array.isArray(draft.metrics) ? draft.metrics : []) as DraftElement[]),
+      ...((Array.isArray(draft.rules) ? draft.rules : []) as DraftElement[]),
+    ];
+    const attachmentOnlyElement = metricsAndRules.find(
+      (el) => el.name === cfg.material_only_metric_name || el.display_name === cfg.material_only_metric_title,
+    );
+    expect(
+      attachmentOnlyElement,
+      `Expected attachment-only metric (${cfg.material_only_metric_title} / ${cfg.material_only_metric_name}) to be modeled from uploaded spec`,
+    ).toBeTruthy();
+
+    const attachmentOnlyEvidence = (
+      Array.isArray(attachmentOnlyElement!.evidence) ? attachmentOnlyElement!.evidence : []
+    ).filter(
+      (ev) =>
+        ev.kind === "material" &&
+        ev.material_id === materialId &&
+        ev.material_sha256 === uploadedMaterial!.sha256 &&
+        typeof ev.locator?.line_start === "number" &&
+        ev.locator.line_start >= 1 &&
+        typeof ev.locator?.line_end === "number" &&
+        ev.locator.line_end >= ev.locator.line_start,
+    );
+    expect(
+      attachmentOnlyEvidence.length,
+      `Expected ${attachmentOnlyElement!.display_name ?? attachmentOnlyElement!.name} to carry material evidence referencing ${materialId} with line numbers`,
+    ).toBeGreaterThan(0);
+
+    const definitionLine = cfg.material_only_line_start + 1;
+    const definitionCitation = attachmentOnlyEvidence.find(
+      (ev) =>
+        ev.locator!.line_start! <= definitionLine && ev.locator!.line_end! >= definitionLine,
+    );
+    expect(
+      definitionCitation,
+      `Expected material evidence line range ${JSON.stringify(attachmentOnlyEvidence.map((e) => e.locator))} to include definition line ${definitionLine}`,
+    ).toBeTruthy();
+
     shots.push(await snap("step2-04-modeling-complete.png"));
 
     return {
-      notes: `session=${mainSessionId}, sawPlanCard=${runResult.sawPlanCard}, writesBeforeApprove=${writesBeforePlanApprove}, questionCards=${runResult.questionCardsHandled}`,
+      notes: `session=${mainSessionId}, sawPlanCard=${runResult.sawPlanCard}, writesBeforeApprove=${writesBeforePlanApprove}, questionCards=${runResult.questionCardsHandled}, materialEvidence=${materialEvidenceHits.length}, attachmentOnlyMetric=${String(attachmentOnlyElement!.name ?? attachmentOnlyElement!.display_name)} (L${definitionCitation!.locator?.line_start}-L${definitionCitation!.locator?.line_end})`,
       details: {
         session_id: mainSessionId,
         topic_id: mainTopicId,
+        material_id: materialId,
         saw_plan_card: runResult.sawPlanCard,
         writes_before_plan_approve: writesBeforePlanApprove,
         question_cards_handled: runResult.questionCardsHandled,
+        material_evidence_count: materialEvidenceHits.length,
+        attachment_only_element: {
+          id: attachmentOnlyElement!.id,
+          name: attachmentOnlyElement!.name,
+          display_name: attachmentOnlyElement!.display_name,
+          evidence_locators: attachmentOnlyEvidence.map((e) => e.locator),
+          expected_spec_lines: [cfg.material_only_line_start, cfg.material_only_line_end],
+        },
       },
     };
   });
@@ -599,9 +826,9 @@ test("OntoFoundry full-flow E2E (Steps 1-6 + Step 8 LAN IP)", async ({ page, bro
     await expect(page.locator("article[data-row]").first()).toBeVisible({ timeout: 20_000 });
     shots.push(await snap("step3-01-unpublished-changes.png"));
 
-    // Open detail modal of the first visible change card
+    // Open detail modal of the first visible change card (click its kind tag so we never hit the evidence popover button)
     const firstCard = page.locator("article[data-row]").first();
-    await firstCard.click();
+    await firstCard.locator(".ant-tag").first().click();
     const detailModal = page.locator(".ant-modal").filter({ hasText: "修改摘要" });
     await expect(detailModal).toBeVisible({ timeout: 15_000 });
     await expect(detailModal.getByText("字段差异")).toBeVisible();
@@ -713,18 +940,23 @@ test("OntoFoundry full-flow E2E (Steps 1-6 + Step 8 LAN IP)", async ({ page, bro
 
     const before = await fetchUnpublishedChanges(page, cfg.base_url, workspaceId, mainSessionId);
     const beforeById = new Map(before.items.map((item) => [item.target_id, item]));
+    const beforeSession = await fetchSessionDetail(page, cfg.base_url, workspaceId, mainSessionId);
+    const beforeDraftObjects = ((beforeSession.draft as Record<string, unknown> | undefined)
+      ?.object_types ?? []) as DraftElement[];
 
     const target =
       autowriteTarget ??
       before.items.find((i) => i.target_kind === "object_type");
     expect(target, "No object_type found in draft for Step 4").toBeTruthy();
     const targetName = String((target!.after as { name?: string } | null)?.name ?? target!.display_name);
+    const beforeTargetDraftObj = beforeDraftObjects.find((o) => o.id === target!.target_id);
+    expect(beforeTargetDraftObj, `Target object ${target!.target_id} missing from draft before Step 4`).toBeTruthy();
 
     const beforeComplete = await getCompleteCount(page);
     await conv
       .locator("textarea.dac-input")
       .fill(
-        `请只修改对象「${target!.display_name}」（英文标识 ${targetName}）的说明（description）为「${AUTOWRITE_NEW_DESC}」。要求仅修改这一个对象的 description 字段，不要新增、删除或修改其他任何元素。`,
+        `请只修改对象「${target!.display_name}」（英文标识 ${targetName}）的说明（description）为精确文本「${AUTOWRITE_NEW_DESC}」（不要增删任何字符或标点）。要求仅修改这一个对象的 description 字段，不要修改该对象的其他任何字段（包括名称、展示名、同义词、标签、属性、证据等），也不要新增、删除或修改其他任何元素。`,
       );
     await conv.locator("button.dac-send").click();
 
@@ -737,6 +969,11 @@ test("OntoFoundry full-flow E2E (Steps 1-6 + Step 8 LAN IP)", async ({ page, bro
 
     const after = await fetchUnpublishedChanges(page, cfg.base_url, workspaceId, mainSessionId);
     const afterById = new Map(after.items.map((item) => [item.target_id, item]));
+    const afterSession = await fetchSessionDetail(page, cfg.base_url, workspaceId, mainSessionId);
+    const afterDraftObjects = ((afterSession.draft as Record<string, unknown> | undefined)
+      ?.object_types ?? []) as DraftElement[];
+    const afterTargetDraftObj = afterDraftObjects.find((o) => o.id === target!.target_id);
+    expect(afterTargetDraftObj, `Target object ${target!.target_id} missing from draft after Step 4`).toBeTruthy();
 
     const addedIds = after.items
       .filter((i) => !beforeById.has(i.target_id))
@@ -755,15 +992,32 @@ test("OntoFoundry full-flow E2E (Steps 1-6 + Step 8 LAN IP)", async ({ page, bro
     }
 
     const updatedTarget = afterById.get(target!.target_id);
-    const updatedDesc = String(
-      (updatedTarget?.after as { description?: string } | null)?.description ?? "",
+    const updatedDesc = String(afterTargetDraftObj!.description ?? "");
+    const changedTargetOtherFields = Array.from(
+      new Set([...Object.keys(beforeTargetDraftObj!), ...Object.keys(afterTargetDraftObj!)]),
+    ).filter(
+      (k) =>
+        k !== "description" &&
+        JSON.stringify(beforeTargetDraftObj![k]) !== JSON.stringify(afterTargetDraftObj![k]),
     );
 
     expect(runResult.sawPlanCard, "Did not expect plan card in acceptEdits mode").toBeFalsy();
+    // Review #7: exact description match AND field-level equality on all other fields of target object
     expect(
       updatedDesc,
-      `Expected description of ${target!.display_name} to contain ${AUTOWRITE_NEW_DESC}`,
-    ).toContain(AUTOWRITE_NEW_DESC);
+      `Expected description of ${target!.display_name} to equal ${AUTOWRITE_NEW_DESC} exactly`,
+    ).toBe(AUTOWRITE_NEW_DESC);
+    expect(
+      changedTargetOtherFields,
+      `Target object ${target!.display_name} had unexpected changes on other fields: ${changedTargetOtherFields.join(", ")}`,
+    ).toHaveLength(0);
+    expect(withoutDescription(afterTargetDraftObj!)).toEqual(
+      withoutDescription(beforeTargetDraftObj!),
+    );
+    if (updatedTarget?.after && target!.after) {
+      expect((updatedTarget.after as { description?: string }).description).toBe(AUTOWRITE_NEW_DESC);
+      expect(withoutDescription(updatedTarget.after)).toEqual(withoutDescription(target!.after));
+    }
     expect(addedIds, `Unexpected added items: ${addedIds.join(", ")}`).toHaveLength(0);
     expect(removedIds, `Unexpected removed items: ${removedIds.join(", ")}`).toHaveLength(0);
     expect(
@@ -772,11 +1026,12 @@ test("OntoFoundry full-flow E2E (Steps 1-6 + Step 8 LAN IP)", async ({ page, bro
     ).toHaveLength(0);
 
     return {
-      notes: `target=${target!.display_name} (${targetName}), description updated cleanly, extraAdded=0, extraRemoved=0, extraModified=0`,
+      notes: `target=${target!.display_name} (${targetName}), description exact match, otherTargetFieldsChanged=0, extraAdded=0, extraRemoved=0, extraModified=0`,
       details: {
         target_id: target!.target_id,
         target_name: targetName,
         updated_description: updatedDesc,
+        other_target_fields_changed: changedTargetOtherFields,
         saw_plan_card: runResult.sawPlanCard,
       },
     };
@@ -806,6 +1061,11 @@ test("OntoFoundry full-flow E2E (Steps 1-6 + Step 8 LAN IP)", async ({ page, bro
     await expect(page.getByText(/已发布 v\d+/)).toBeVisible({ timeout: 30_000 });
     await expect(confirmModal).toBeHidden({ timeout: 15_000 });
     shots.push(await snap("step5-02-published-v1.png"));
+
+    const versionsAfterV1 = await fetchVersions(page, cfg.base_url, workspaceId);
+    expect(versionsAfterV1[0]?.version, "Expected v1 to be the newly published version").toBe(1);
+    latestPublishedVersionId = versionsAfterV1[0].version_id;
+    latestPublishedVersionNumber = versionsAfterV1[0].version;
 
     // Navigate to published object catalog (本体对象)
     await page.getByRole("link", { name: "本体对象" }).click();
@@ -906,9 +1166,74 @@ test("OntoFoundry full-flow E2E (Steps 1-6 + Step 8 LAN IP)", async ({ page, bro
   });
 
   // =========================================================================
-  // Step 8: LAN IP (non-secure HTTP context) — open frontend, new session & send
+  // Step 8: Concurrent two-session edits & sequential publish + LAN IP non-secure HTTP context
+  // (Review #4: Session A & Session B each modify a distinct object before either publishes;
+  //  publish A -> v2 contains ONLY A's edit; publish B -> v3 contains BOTH A's and B's edits.)
   // =========================================================================
-  await runStep(8, "局域网 IP 非安全上下文打开前端、新建会话并发送消息", async (shots) => {
+  await runStep(8, "多会话并发修改与顺序发布（含局域网 IP 非安全上下文）", async (shots) => {
+    const v1Versions = await fetchVersions(page, cfg.base_url, workspaceId);
+    const v1 = v1Versions.find((v) => v.version === 1);
+    expect(v1, "Expected published v1 before Step 8").toBeTruthy();
+    const v1Pres = await fetchVersionPresentation(page, cfg.base_url, workspaceId, v1!.version_id);
+    const v1Objects = v1Pres.model.object_types ?? [];
+    expect(v1Objects.length, "Expected at least 2 published object types for two-session edit test").toBeGreaterThanOrEqual(2);
+
+    const objA =
+      v1Objects.find((o) => /store|门店/i.test(`${o.name ?? ""} ${o.display_name ?? ""}`)) ??
+      v1Objects[0];
+    const objB =
+      v1Objects.find(
+        (o) =>
+          o.id !== objA.id && /product|商品/i.test(`${o.name ?? ""} ${o.display_name ?? ""}`),
+      ) ?? v1Objects.find((o) => o.id !== objA.id)!;
+
+    const objAId = String(objA.id);
+    const objBId = String(objB.id);
+    const objAName = String(objA.name ?? objA.display_name);
+    const objADisplay = String(objA.display_name ?? objA.name);
+    const objBName = String(objB.name ?? objB.display_name);
+    const objBDisplay = String(objB.display_name ?? objB.name);
+
+    // --- Session A on base_url (acceptEdits) modifies ONLY objA's description ---
+    // Opening the explicit blank route avoids reopening the old builder tab.
+    await page.goto(`${cfg.base_url}/workspaces/${workspaceId}/builder?session=new`, {
+      waitUntil: "networkidle",
+    });
+    await page.waitForURL(/session=new(?:&|$)/, { timeout: 15_000 });
+    await installConversationEventTracker(page);
+
+    const convA = page.locator("dataagent-conversation:visible");
+    const permSelectA = convA.locator('select[data-control="permission-mode"]');
+    await expect(permSelectA).toBeVisible({ timeout: 15_000 });
+    await permSelectA.selectOption("acceptEdits");
+    await expect(permSelectA).toHaveValue("acceptEdits");
+
+    const beforeCompleteA = await getCompleteCount(page);
+    await convA
+      .locator("textarea.dac-input")
+      .fill(
+        `请只修改对象「${objADisplay}」（英文标识 ${objAName}）的说明（description）为精确文本「${SESSION_A_DESC}」（不要增删任何字符或标点）。不要修改其他任何对象或字段。`,
+      );
+    await convA.locator("button.dac-send").click({ timeout: 15_000 });
+
+    await page.waitForURL(/session=[0-9a-f-]+/, { timeout: 30_000 });
+    const matchA = page.url().match(/session=([0-9a-f-]+)/);
+    sessionAId = matchA ? matchA[1] : "";
+    expect(sessionAId && sessionAId !== mainSessionId, "Expected distinct Session A id").toBeTruthy();
+
+    await waitForConversationRunComplete(page, convA, beforeCompleteA, {
+      timeoutMs: 5 * 60 * 1000,
+      autoApprovePlan: false,
+      autoAnswerQuestions: true,
+    });
+    const detailA = await fetchSessionDetail(page, cfg.base_url, workspaceId, sessionAId);
+    sessionATopicId = String(detailA.dataagent_topic_id ?? "");
+    const draftAObjs = ((detailA.draft as Record<string, unknown> | undefined)?.object_types ??
+      []) as DraftElement[];
+    expect(draftAObjs.find((o) => o.id === objAId)?.description).toBe(SESSION_A_DESC);
+    expect(draftAObjs.find((o) => o.id === objBId)).toEqual(objB);
+
+    // --- Session B on LAN IP non-secure HTTP context modifies ONLY objB's description BEFORE A publishes ---
     const lanContext = await browser.newContext({
       viewport: { width: 1440, height: 900 },
       locale: "zh-CN",
@@ -936,39 +1261,98 @@ test("OntoFoundry full-flow E2E (Steps 1-6 + Step 8 LAN IP)", async ({ page, bro
       await lanPage.getByRole("button", { name: "登录" }).click();
       await expect(lanPage.getByText(WORKSPACE_NAME)).toBeVisible({ timeout: 20_000 });
 
-      await lanPage.goto(`${cfg.lan_url}/workspaces/${workspaceId}/builder`, {
+      await lanPage.goto(`${cfg.lan_url}/workspaces/${workspaceId}/builder?session=new`, {
         waitUntil: "networkidle",
       });
-      await lanPage.waitForSelector("dataagent-conversation", { timeout: 20_000 });
+      await lanPage.waitForURL(/session=new(?:&|$)/, { timeout: 15_000 });
       await installConversationEventTracker(lanPage);
+      const lanConv = lanPage.locator("dataagent-conversation:visible");
+      const permSelectB = lanConv.locator('select[data-control="permission-mode"]');
+      await expect(permSelectB).toBeVisible({ timeout: 15_000 });
+      await permSelectB.selectOption("acceptEdits");
+      await expect(permSelectB).toHaveValue("acceptEdits");
 
-      await lanPage.getByRole("button", { name: "新建会话" }).click();
-      const lanConv = lanPage.locator("dataagent-conversation");
-      await expect(lanConv.locator("textarea.dac-input")).toBeVisible({ timeout: 15_000 });
-
-      const beforeComplete = await getCompleteCount(lanPage);
+      const beforeCompleteB = await getCompleteCount(lanPage);
       await lanConv
         .locator("textarea.dac-input")
-        .fill("请简要列出当前工作空间里已同步的业务表名称（只回答，不要修改草稿）。");
-      await lanConv.locator("button.dac-send").click();
+        .fill(
+          `请只修改对象「${objBDisplay}」（英文标识 ${objBName}）的说明（description）为精确文本「${SESSION_B_DESC}」（不要增删任何字符或标点）。不要修改其他任何对象或字段。`,
+        );
+      await lanConv.locator("button.dac-send").click({ timeout: 15_000 });
 
       await lanPage.waitForURL(/session=[0-9a-f-]+/, { timeout: 30_000 });
       const sMatch = lanPage.url().match(/session=([0-9a-f-]+)/);
       lanSessionId = sMatch ? sMatch[1] : "";
-      expect(lanSessionId && lanSessionId !== mainSessionId, "Expected a distinct new session on LAN IP").toBeTruthy();
+      expect(
+        lanSessionId && lanSessionId !== mainSessionId && lanSessionId !== sessionAId,
+        "Expected a distinct Session B id on LAN IP",
+      ).toBeTruthy();
 
-      await waitForConversationRunComplete(lanPage, lanConv, beforeComplete, {
+      await waitForConversationRunComplete(lanPage, lanConv, beforeCompleteB, {
         timeoutMs: 5 * 60 * 1000,
         autoApprovePlan: false,
-        autoAnswerQuestions: false,
+        autoAnswerQuestions: true,
       });
 
-      const lanSessionDetail = await fetchSessionDetail(lanPage, cfg.lan_url, workspaceId, lanSessionId);
-      lanTopicId = String(lanSessionDetail.dataagent_topic_id ?? "");
+      const detailB = await fetchSessionDetail(lanPage, cfg.lan_url, workspaceId, lanSessionId);
+      lanTopicId = String(detailB.dataagent_topic_id ?? "");
+      const draftBObjs = ((detailB.draft as Record<string, unknown> | undefined)?.object_types ??
+        []) as DraftElement[];
+      expect(draftBObjs.find((o) => o.id === objBId)?.description).toBe(SESSION_B_DESC);
+      expect(draftBObjs.find((o) => o.id === objAId)).toEqual(objA);
 
       const shotPath = path.join(cfg.screenshots_dir, "step8-01-lan-ip-session.png");
       await lanPage.screenshot({ path: shotPath, fullPage: false });
       shots.push(shotPath);
+
+      // --- Publish Session A first -> v2 must contain ONLY A's modification ---
+      await page.goto(`${cfg.base_url}/workspaces/${workspaceId}/delivery?session=${sessionAId}`, {
+        waitUntil: "networkidle",
+      });
+      const releaseV2Btn = page.getByRole("button", { name: /^发布 v2$/ });
+      await expect(releaseV2Btn).toBeVisible({ timeout: 30_000 });
+      await expect(releaseV2Btn).toBeEnabled({ timeout: 30_000 });
+      await releaseV2Btn.click();
+      const confirmV2 = page.locator(".ant-modal").filter({ hasText: "确认发布" });
+      await expect(confirmV2).toBeVisible();
+      await confirmV2.getByRole("button", { name: "确认发布" }).click();
+      await expect(page.getByText("已发布 v2")).toBeVisible({ timeout: 30_000 });
+      await expect(confirmV2).toBeHidden({ timeout: 15_000 });
+      shots.push(await snap("step8-02-session-a-published-v2.png"));
+
+      const versionsAfterA = await fetchVersions(page, cfg.base_url, workspaceId);
+      const v2 = versionsAfterA.find((v) => v.version === 2);
+      expect(v2, "Expected published v2 after Session A publish").toBeTruthy();
+      latestPublishedVersionId = v2!.version_id;
+      latestPublishedVersionNumber = v2!.version;
+      const v2Pres = await fetchVersionPresentation(page, cfg.base_url, workspaceId, v2!.version_id);
+      expectPublishedDescriptionChange(v1Pres.model, v2Pres.model, objAId, SESSION_A_DESC);
+
+      // --- Publish Session B next -> v3 must contain BOTH A's and B's modifications ---
+      await lanPage.goto(
+        `${cfg.lan_url}/workspaces/${workspaceId}/delivery?session=${lanSessionId}`,
+        { waitUntil: "networkidle" },
+      );
+      const releaseV3Btn = lanPage.getByRole("button", { name: /^发布 v3$/ });
+      await expect(releaseV3Btn).toBeVisible({ timeout: 30_000 });
+      await expect(releaseV3Btn).toBeEnabled({ timeout: 30_000 });
+      await releaseV3Btn.click();
+      const confirmV3 = lanPage.locator(".ant-modal").filter({ hasText: "确认发布" });
+      await expect(confirmV3).toBeVisible();
+      await confirmV3.getByRole("button", { name: "确认发布" }).click();
+      await expect(lanPage.getByText("已发布 v3")).toBeVisible({ timeout: 30_000 });
+      await expect(confirmV3).toBeHidden({ timeout: 15_000 });
+      const shotV3 = path.join(cfg.screenshots_dir, "step8-03-session-b-published-v3.png");
+      await lanPage.screenshot({ path: shotV3, fullPage: false });
+      shots.push(shotV3);
+
+      const versionsAfterB = await fetchVersions(lanPage, cfg.lan_url, workspaceId);
+      const v3 = versionsAfterB.find((v) => v.version === 3);
+      expect(v3, "Expected published v3 after Session B publish").toBeTruthy();
+      latestPublishedVersionId = v3!.version_id;
+      latestPublishedVersionNumber = v3!.version;
+      const v3Pres = await fetchVersionPresentation(lanPage, cfg.lan_url, workspaceId, v3!.version_id);
+      expectPublishedDescriptionChange(v2Pres.model, v3Pres.model, objBId, SESSION_B_DESC);
 
       expect(
         lanPageErrors,
@@ -976,16 +1360,28 @@ test("OntoFoundry full-flow E2E (Steps 1-6 + Step 8 LAN IP)", async ({ page, bro
       ).toHaveLength(0);
 
       return {
-        notes: `lan_url=${cfg.lan_url}, isSecureContext=${isSecureContext}, new_session=${lanSessionId}, pageErrors=0`,
+        notes: `lan_url=${cfg.lan_url}, isSecureContext=${isSecureContext}, sessionA=${sessionAId} (v2: only ${objAName}), sessionB=${lanSessionId} (v3: both ${objAName}+${objBName}), pageErrors=0`,
         details: {
           lan_url: cfg.lan_url,
           is_secure_context: isSecureContext,
-          session_id: lanSessionId,
-          topic_id: lanTopicId,
+          session_a_id: sessionAId,
+          session_a_topic_id: sessionATopicId,
+          session_b_id: lanSessionId,
+          session_b_topic_id: lanTopicId,
+          obj_a: { id: objAId, name: objAName, expected_desc: SESSION_A_DESC },
+          obj_b: { id: objBId, name: objBName, expected_desc: SESSION_B_DESC },
+          v2_id: v2!.version_id,
+          v3_id: v3!.version_id,
           page_errors: lanPageErrors,
           console_errors: lanConsoleErrors,
         },
       };
+    } catch (err) {
+      const failurePath = path.join(cfg.screenshots_dir, "step8-lan-failure.png");
+      if (await lanPage.screenshot({ path: failurePath }).then(() => true, () => false)) {
+        shots.push(failurePath);
+      }
+      throw err;
     } finally {
       await lanContext.close();
     }
