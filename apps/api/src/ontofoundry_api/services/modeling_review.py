@@ -158,13 +158,26 @@ def _link_join_candidates(
                 })
 
         if src_keys and tgt_keys:
-            # (a) PR #155 import gap evidence (adapters/ossie/review.py): resolve keys from from/to physical_columns.
-            pr_to_by_from: dict[tuple[UUID, tuple[str, ...]], list[tuple[UUID | None, tuple[str, ...]]]] = defaultdict(list)
+            # (a) PR #155 import gap evidence (adapters/ossie/review.py): aggregate all declarations before emitting.
+            declared_to: dict[tuple[UUID, tuple[str, ...]], list[tuple[UUID | None, tuple[str, ...]]]] = defaultdict(list)
             for pr in pr_by_link.get(link.id, ()):
                 ds_map = pr["basis"].get("datasets") or {}
                 frm, to = ds_map.get("from") or {}, ds_map.get("to") or {}
                 if frm.get("id") and frm.get("physical_columns") and to.get("physical_columns"):
-                    pr_to_by_from[(frm["id"], tuple(frm["physical_columns"]))].append((to.get("id"), tuple(to["physical_columns"])))
+                    declared_to[(frm["id"], tuple(frm["physical_columns"]))].append((to.get("id"), tuple(to["physical_columns"])))
+            pr_keys = set(declared_to)
+            for rb in rb_by_link.get(link.id, ()):
+                ds_map = rb["basis"].get("datasets") or {}
+                frm, to = ds_map.get("from") or {}, ds_map.get("to") or {}
+                fkey = (frm.get("id"), tuple(frm.get("physical_columns") or ()))
+                if fkey[0] and fkey[1] and to.get("physical_columns") and fkey not in pr_keys:
+                    declared_to[fkey].append((to.get("id"), tuple(to["physical_columns"])))
+            for (_, frm_cols), targets in declared_to.items():
+                uniq = list(dict.fromkeys(targets))
+                if len(uniq) > 1:
+                    import_conflict = True
+                    desc = " / ".join(",".join(cols) for _, cols in uniq)
+                    missing.append(f"导入声明对来源列 {list(frm_cols)} 存在冲突的目标键（{desc}），请人工核对")
 
             def resolve_import_tk(to_id: UUID | None, to_cols: list[str] | None, frm_cols: list[str], _tgt_raw=tgt_raw, _link=link) -> dict[str, Any] | None:
                 if to_cols is not None:
@@ -174,44 +187,44 @@ def _link_join_candidates(
                 except ServiceError:
                     return None
 
-            for rb in rb_by_link.get(link.id, ()):
-                ds_map = rb["basis"].get("datasets") or {}
-                frm, to = ds_map.get("from") or {}, ds_map.get("to") or {}
-                if not (frm.get("id") and frm.get("source_columns") and frm.get("physical_columns")):
-                    continue
-                pr_targets = list(dict.fromkeys(pr_to_by_from.get((frm["id"], tuple(frm["physical_columns"])), ())))
-                if len(pr_targets) > 1:
-                    import_conflict = True
-                    missing.append("导入报告对同一关系的物理目标列存在多条冲突声明，请人工核对")
-                    continue
-                to_id, to_cols = (pr_targets[0][0], list(pr_targets[0][1])) if pr_targets else (to.get("id"), to.get("physical_columns"))
-                sk = _match_import_key(src_raw, frm["id"], list(frm["source_columns"])) or _match_import_key(src_raw, None, list(frm["source_columns"]))
-                tk = resolve_import_tk(to_id, list(to_cols) if to_cols else None, list(frm["physical_columns"]))
-                if sk is None or tk is None:
-                    import_conflict = True
-                    missing.append(f"导入关系绑定列对与草稿可用键冲突（目标列 {to_cols or frm['physical_columns']}），请人工核对")
-                else:
+            if not import_conflict:
+                for rb in rb_by_link.get(link.id, ()):
+                    ds_map = rb["basis"].get("datasets") or {}
+                    frm, to = ds_map.get("from") or {}, ds_map.get("to") or {}
+                    if not (frm.get("id") and frm.get("source_columns") and frm.get("physical_columns")):
+                        continue
+                    pr_targets = list(dict.fromkeys(declared_to.get((frm["id"], tuple(frm["physical_columns"])), ())))
+                    to_id, to_cols = (pr_targets[0][0], list(pr_targets[0][1])) if pr_targets else (to.get("id"), to.get("physical_columns"))
+                    sk = _match_import_key(src_raw, frm["id"], list(frm["source_columns"])) or _match_import_key(src_raw, None, list(frm["source_columns"]))
+                    tk = resolve_import_tk(to_id, list(to_cols) if to_cols else None, list(frm["physical_columns"]))
+                    if sk is None or tk is None:
+                        import_conflict = True
+                        candidates.clear()
+                        missing.append(f"导入关系绑定列对与草稿可用键冲突（目标列 {to_cols or frm['physical_columns']}），请人工核对")
+                        break
                     try_add(frm["id"], list(frm["source_columns"]), list(frm["physical_columns"]), {
                         "kind": "import_declaration", "summary": "依据：导入报告中的关系绑定列对",
                         "source_path": rb["basis"].get("source_path"), "material_id": rb["basis"].get("material_id"),
                     }, sk, tk)
-            for pr in pr_by_link.get(link.id, ()):
-                ds_map = pr["basis"].get("datasets") or {}
-                frm, to = ds_map.get("from") or {}, ds_map.get("to") or {}
-                if not (frm.get("id") and frm.get("physical_columns")):
-                    continue
-                to_cols = to.get("physical_columns")
-                tk = resolve_import_tk(to.get("id"), list(to_cols) if to_cols else None, list(frm["physical_columns"]))
-                if to_cols is not None and tk is None:
-                    import_conflict = True
-                    missing.append(f"导入物理关联目标列 {to_cols} 与目标对象可用键冲突，请人工核对")
-                    continue
-                for sk in src_keys:
-                    if sk.dataset_id == frm["id"] and sk.columns:
-                        try_add(frm["id"], list(sk.columns), list(frm["physical_columns"]), {
-                            "kind": "import_declaration", "summary": "依据：导入报告中的物理关联列对",
-                            "source_path": pr["basis"].get("source_path"), "material_id": pr["basis"].get("material_id"),
-                        }, sk.key_spec, tk)
+            if not import_conflict:
+                for pr in pr_by_link.get(link.id, ()):
+                    ds_map = pr["basis"].get("datasets") or {}
+                    frm, to = ds_map.get("from") or {}, ds_map.get("to") or {}
+                    if not (frm.get("id") and frm.get("physical_columns")):
+                        continue
+                    to_cols = to.get("physical_columns")
+                    tk = resolve_import_tk(to.get("id"), list(to_cols) if to_cols else None, list(frm["physical_columns"]))
+                    if to_cols is not None and tk is None:
+                        import_conflict = True
+                        candidates.clear()
+                        missing.append(f"导入物理关联目标列 {to_cols} 与目标对象可用键冲突，请人工核对")
+                        break
+                    for sk in src_keys:
+                        if sk.dataset_id == frm["id"] and sk.columns:
+                            try_add(frm["id"], list(sk.columns), list(frm["physical_columns"]), {
+                                "kind": "import_declaration", "summary": "依据：导入报告中的物理关联列对",
+                                "source_path": pr["basis"].get("source_path"), "material_id": pr["basis"].get("material_id"),
+                            }, sk.key_spec, tk)
             # (b) Draft bindings: only source keys actually bound on that source (main key_columns or properties on it).
             if not import_conflict and not candidates:
                 for src in src_b.sources.values():

@@ -216,7 +216,7 @@ def _unique_key(index: DraftIndex, type_id: UUID, ids: list[UUID]) -> bool:
     )
 
 
-def _join(draft, index, link, join: DataJoin, *, source_type_id=None):
+def _join(draft, index, link, join: DataJoin, *, source_type_id=None, path_prefix: str = "data_join"):
     source_type_id = source_type_id or link.source_type_id
     if isinstance(join, DirectJoin):
         _require(link.multiplicity != Multiplicity.MANY_TO_MANY, "多对多关系必须使用映射表")
@@ -248,35 +248,35 @@ def _join(draft, index, link, join: DataJoin, *, source_type_id=None):
             )
     else:
         _require(join.dataset_id in index.datasets, "关联映射表数据集不存在")
-        for type_id, columns, key in [
-            (source_type_id, join.source_columns, join.source_key),
-            (link.target_type_id, join.target_columns, join.target_key),
+        for side, type_id, columns, key in [
+            ("source", source_type_id, join.source_columns, join.source_key),
+            ("target", link.target_type_id, join.target_columns, join.target_key),
         ]:
             _require(len(set(columns)) == len(columns), "映射表键列不能重复")
             for column in columns:
                 _column(index, join.dataset_id, column)
+            bound_cols: list[str] | None = None
             if isinstance(key, MappingKey):
                 main = resolve_binding(draft, type_id).main
                 if main and main.key_columns:
-                    _require(
-                        len(columns) == len(main.key_columns),
-                        "映射表列数与来源逻辑键宽不符",
-                    )
+                    _require(len(columns) == len(main.key_columns), "映射表列数与来源逻辑键宽不符")
+                    bound_cols = list(main.key_columns)
             else:
                 _require(
                     _unique_key(index, type_id, key.property_ids),
                     "映射表端点必须引用唯一属性或完整标识",
                 )
                 fields = resolve_binding(draft, type_id).fields
-                _require(
-                    all(
-                        not isinstance(
-                            fields.get(index.properties[pid].name),
-                            ExpressionBinding,
-                        )
-                        for pid in key.property_ids
-                    ),
-                    "计算表达式不能作为关联键",
+                fbs = [fields.get(index.properties[pid].name) for pid in key.property_ids]
+                _require(all(not isinstance(fb, ExpressionBinding) for fb in fbs), "计算表达式不能作为关联键")
+                if all(isinstance(fb, ColumnBinding) for fb in fbs):
+                    bound_cols = [fb.column for fb in fbs]
+            if bound_cols and len(columns) > 1 and columns != bound_cols and set(columns) == set(bound_cols):
+                raise GraphValidationError(
+                    f"映射表 {side}_columns {columns} 与端点键绑定列序不一致，期望顺序为 {bound_cols}",
+                    path=f"{path_prefix}/{side}_columns",
+                    code="data_join_key_order_mismatch",
+                    fix=f"请将 {path_prefix}.{side}_columns 调整为与端点键一致的顺序：{bound_cols}",
                 )
 
 
@@ -396,7 +396,7 @@ def _mapping(draft, index, by_type, mapping, obj):
             link is not None and link.source_type_id in index.ancestors(obj.id),
             "只能绑定从虚拟祖先继承的关系",
         )
-        _join(draft, index, link, join, source_type_id=obj.id)
+        _join(draft, index, link, join, source_type_id=obj.id, path_prefix=f"inherited_link_bindings/{link_id}")
 
 
 def _value_types(draft: CoreDraft, index: DraftIndex) -> None:

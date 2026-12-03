@@ -107,7 +107,7 @@ def infer_endpoint_key(
                 "DATA_JOIN_KEY_ORDER_MISMATCH",
                 f"{path_prefix}/{side}_columns",
                 f"{side_zh}复合列 {columns} 与对象 {label} 的可用键列序不一致，期望顺序为 {expected}",
-                f"请将 {path_prefix}.{side}_columns 列序调整为 {expected}，或显式指定 {path_prefix}.{side}_key",
+                f"请将 {path_prefix}.{side}_columns 调整为与端点键一致的顺序：{expected}",
                 [k.to_candidate() for k in reordered[:MAX_CANDIDATES]],
             )
     same_width = [] if exact else [k for k in keys if k.width == len(col_tuple)]

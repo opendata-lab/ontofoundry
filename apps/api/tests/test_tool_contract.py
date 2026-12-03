@@ -441,6 +441,39 @@ def test_data_join_inference_ambiguity_composite_order_and_missing_column(mcp_cl
     sc = _assert_business_rejection(comp_rev, expected_code="data_join_key_order_mismatch")
     assert sc["errors"][0]["path"] == "/ops/0/fields/data_join/target_columns"
     assert "['tenant_id', 'shop_no']" in sc["errors"][0]["fix"]
+    assert "显式" not in sc["errors"][0]["fix"]
+
+    # Explicit mapping_key with reversed composite columns must ALSO be rejected by core _join.
+    comp_rev_explicit = _call(
+        mcp_client,
+        "apply_changes",
+        {
+            "session_id": session["id"],
+            "ops": [
+                {
+                    "operation": "create",
+                    "target_kind": "link_type",
+                    "fields": {
+                        "name": "event_shop_reversed_explicit",
+                        "source_type_id": ids["evt"],
+                        "target_type_id": ids["shop"],
+                        "multiplicity": "many_to_one",
+                        "data_join": {
+                            "kind": "mapping_table",
+                            "dataset_id": ids["ds_evt"],
+                            "source_columns": ["event_id"],
+                            "target_columns": ["shop_no", "tenant_id"],
+                            "source_key": {"kind": "mapping_key"},
+                            "target_key": {"kind": "mapping_key"},
+                        },
+                    },
+                },
+            ],
+        },
+    )
+    sc = _assert_business_rejection(comp_rev_explicit, expected_code="data_join_key_order_mismatch")
+    assert sc["errors"][0]["path"] == "/ops/0/fields/data_join/target_columns"
+    assert "['tenant_id', 'shop_no']" in sc["errors"][0]["fix"]
 
     comp_diff = _call(
         mcp_client,
@@ -1163,3 +1196,95 @@ def test_minimal_data_join_missing_dataset_id_and_inherited_list_error_path(mcp_
     })
     sc = _assert_business_rejection(bad_inh, expected_code="data_join_key_not_found")
     assert sc["errors"][0]["path"] == "/ops/0/fields/inherited_link_bindings/0/data_join/source_key"
+
+
+def test_review_import_conflicting_target_declarations_emit_no_candidates(mcp_client):  # noqa: F811
+    """fix3 Regression #1 (P1): Conflicting import declarations for the same (link, source dataset,
+    source columns) pointing to two valid target keys (customer_id and legacy_id) must emit NO
+    submittable candidate from either relationship_binding or physical_relationship branches, and
+    must name both conflicting target keys in missing."""
+    orders = ossie_dataset(
+        "c_orders",
+        source="c_imp.c_orders",
+        primary_key=["order_id"],
+        fields=[ossie_field("order_id"), ossie_field("customer_ref")],
+    )
+    customers = ossie_dataset(
+        "c_customers",
+        source="c_imp.c_customers",
+        primary_key=[],
+        fields=[ossie_field("customer_id"), ossie_field("legacy_id")],
+    )
+    mapping = ossie_ontology_map([orders, customers], concepts=[
+        ossie_mapped_concept("c_customer", "c_customers.customer_id", [
+            ossie_property_mapping("legacy_id", "c_customers.legacy_id"),
+        ]),
+        ossie_mapped_concept("c_order", "c_orders.order_id", [
+            {
+                "relationship": "customer",
+                "object_mapping": {"concept": "c_customer", "expression": "c_orders.customer_ref"},
+            },
+        ]),
+    ])
+    mapping["semantic_model"]["relationships"] = [
+        {
+            "name": "c_order_customer_pk",
+            "from": "c_orders",
+            "to": "c_customers",
+            "from_columns": ["customer_ref"],
+            "to_columns": ["customer_id"],
+        },
+        {
+            "name": "c_order_customer_legacy",
+            "from": "c_orders",
+            "to": "c_customers",
+            "from_columns": ["customer_ref"],
+            "to_columns": ["legacy_id"],
+        },
+    ]
+    source = ossie_document(
+        ossie_entity("c_customer", identify_by=["customer_id"], relationships=[
+            ossie_rel("customer_id", "String"),
+            ossie_rel("legacy_id", "String"),
+        ]),
+        ossie_entity("c_order", identify_by=["order_id"], relationships=[
+            ossie_rel("order_id", "String"),
+            ossie_rel("customer", "c_customer", source="c_order", multiplicity="ManyToOne"),
+        ]),
+        ontology_mappings=[mapping],
+    )
+    _seed_tables(mcp_client, "虚构冲突导入源", "mysql", "c_imp", [
+        {"name": "c_orders", "primary_key": ["order_id"], "columns": [{"name": "order_id", "type": "VARCHAR(32)"}, {"name": "customer_ref", "type": "VARCHAR(32)"}]},
+        {"name": "c_customers", "primary_key": ["customer_id"], "columns": [{"name": "customer_id", "type": "VARCHAR(32)"}, {"name": "legacy_id", "type": "VARCHAR(32)"}]},
+    ])
+    preview = preview_import(mcp_client, WID, json.dumps(source).encode(), "ossie", prepare=False)
+    confirmed = confirm_import(mcp_client, WID, preview)
+    assert confirmed.status_code == 200, confirmed.text
+    sid = confirmed.json()["session_id"]
+    draft = mcp_client.get(f"/api/v1/workspaces/{WID}/sessions/{sid}").json()["draft"]
+    link = next(lk for lk in draft["link_types"] if lk["name"] == "customer")
+    assert link["data_join"] is None
+    cust_obj = next(o for o in draft["object_types"] if o["name"] == "c_customer")
+    cust_map = next(m for m in draft["mappings"] if m["type_id"] == cust_obj["id"])
+    legacy_prop = next(p for p in draft["properties"] if p["name"] == "legacy_id")
+
+    # Make BOTH target keys valid (customer_id mapping_key + legacy_id unique property).
+    patched = _call(mcp_client, "apply_changes", {
+        "session_id": sid,
+        "ops": [
+            {"operation": "patch", "target_kind": "property", "target_id": legacy_prop["id"], "fields": {"unique": True}},
+            {
+                "operation": "patch",
+                "target_kind": "mapping",
+                "target_id": cust_map["id"],
+                "fields": {"sources": [{**cust_map["sources"][0], "key_columns": ["customer_id"]}]},
+            },
+        ],
+    })["structuredContent"]
+    assert patched["ok"] is True, patched
+
+    rev = _call(mcp_client, "list_changes", {"session_id": sid, "view": "review", "element_id": link["id"]})["structuredContent"]
+    cand_item = next(i for i in rev["review_items"] if i["kind"] == "link_join_candidate")
+    assert cand_item["candidates"] == [], cand_item
+    missing_text = " ".join(cand_item["missing"])
+    assert "customer_id" in missing_text and "legacy_id" in missing_text, cand_item
