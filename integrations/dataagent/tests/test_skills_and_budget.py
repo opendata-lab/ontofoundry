@@ -22,7 +22,7 @@ def test_modeling_agent_config_and_prompt():
 
     assert "ontology-modeling" in system_body
     assert "计划卡" in system_body and "提问卡" in system_body
-    assert "先不执行" in system_body and "auto_timeout" in system_body
+    assert "先不执行" in system_body and "recommended:true" in system_body and "auto_timeout" in system_body
     assert "list_changes" in system_body
     assert "不发布" in system_body
     for removed in ("ontology-discovery", "entity-extraction", "提案"):
@@ -30,18 +30,40 @@ def test_modeling_agent_config_and_prompt():
 
 
 def test_modeling_skill_guides_review_after_import_or_handoff():
+    import json
+
     skill = (BASE / "skills/ontology-modeling/SKILL.md").read_text(encoding="utf-8")
     method = skill.split("导入或接手已有草稿后：", 1)[1].split("专题方法：", 1)[0]
-    assert method.index("list_changes") < method.index("分页读完相关表结构")
-    assert "有依据就补全快照列、物理连接" in method
+    assert method.index("list_changes") < method.index("分页读表结构")
     assert "data_join" in method
-    assert "新外键属性" in method and "关系重化成对象" in method and "新观测映射" in method
-    assert "业务取舍才用提问卡" in method
-    assert "卡片只放这部分" in method
+    assert "不新增属性" in method and "不发提问卡" in method
+    assert "源表" in method and "mapping_table" in method
+    assert "关系重化" in method and "新观测映射" in method
+    assert "只放这部分" in method
+    assert "recommended:true" in skill and "先不执行" in skill
+    assert "新外键属性" not in skill
 
     principles = (BASE / "skills/ontology-modeling/references/principles.md").read_text(encoding="utf-8")
-    assert "小补全，直接写入" in principles
-    assert "新外键属性" in principles and "新建观测映射" in principles
+    assert "本体建模不需要外键属性" in principles
+    assert "补物理连接从不新增属性、不发提问卡" in principles
+    assert "describe_tables" in principles
+    assert "源表本身" in principles and "mapping_table" in principles
+    assert "新外键属性" not in principles
+    assert "新建观测映射" in principles
+    option_match = re.search(r'`(\{"label":"先不执行"[^`]+\})`', principles)
+    assert option_match, "Expected AskUserQuestion recommended option JSON example in principles.md"
+    option_example = json.loads(option_match.group(1))
+    assert option_example["label"] == "先不执行"
+    assert option_example["recommended"] is True
+
+    tables = (BASE / "skills/ontology-modeling/references/tables-and-mappings.md").read_text(encoding="utf-8")
+    assert "本体建模不需要外键属性" in tables
+    assert "describe_tables" in tables
+    assert "源表本身" in tables and "mapping_table" in tables
+    assert "source_columns" in tables and "target_columns" in tables
+
+    types_and_links = (BASE / "skills/ontology-modeling/references/types-and-links.md").read_text(encoding="utf-8")
+    assert "本体建模不需要外键属性" in types_and_links
 
 
 def test_migration_guide_covers_upgrade_order_token_odw_and_non_preview_snapshot_sql():

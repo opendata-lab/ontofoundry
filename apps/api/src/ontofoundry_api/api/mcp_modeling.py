@@ -38,6 +38,27 @@ PATCH_EXAMPLE = {
     ],
 }
 
+LINK_DATA_JOIN_PATCH_EXAMPLE = {
+    "session_id": "当前会话ID",
+    "ops": [
+        {
+            "operation": "patch",
+            "target_kind": "link_type",
+            "target_id": "44444444-4444-4444-8444-444444444444",
+            "fields": {
+                "data_join": {
+                    "kind": "mapping_table",
+                    "dataset_id": "11111111-1111-4111-8111-111111111111",
+                    "source_columns": ["order_id"],
+                    "target_columns": ["customer_code"],
+                    "source_key": {"kind": "mapping_key"},
+                    "target_key": {"kind": "mapping_key"},
+                }
+            },
+        }
+    ],
+}
+
 METRIC_CREATE_EXAMPLES = {
     "simple": {
         "session_id": "当前会话ID",
@@ -87,7 +108,7 @@ TOOLS = {
         "默认 view=changes，列出当前草稿相对发布基线的未发布差异（含暂存实例、前后值、"
         "字段差异、最近修改人及撤销依赖），可按 element_id、actor_kind 或 actor_id 筛选。"
         "view=review 返回本会话的 review_items（待核对项），包括未补全的导入物理关联、"
-        "关系绑定和同步表支持的快照日期候选，可按 element_id 筛选；每项带目标 UUID、类型和依据。"
+        "关系绑定和同步表支持的快照日期候选，可按 element_id 筛选；每项带目标 UUID、类型、相关表列/关系 UUID 与依据。"
         "两种视图均用 next_cursor 分页续读",
         read_only=True,
         destructive=False,
@@ -128,6 +149,9 @@ TOOLS = {
         "create 必填 fields，可省略 target_id；patch 必填 target_id（UUID）和 fields，只改传入字段；"
         "delete 必填 target_id，不传 fields。仅改一个对象的说明示例（使用自己的会话和对象 ID）："
         + json.dumps(PATCH_EXAMPLE, ensure_ascii=False)
+        + "。给已有关系补物理连接（多对一/一对一直接用源表数据集作 mapping_table，无需新增外键属性；"
+        "source_key/target_key 可选 mapping_key 或 {kind:'properties', property_ids:[...]}）最小示例："
+        + json.dumps(LINK_DATA_JOIN_PATCH_EXAMPLE, ensure_ascii=False)
         + "。新建指标必须声明 kind（simple / ratio / expression），最小示例："
         + "simple（aggregation='count' 时省略 measure）："
         + json.dumps(METRIC_CREATE_EXAMPLES["simple"], ensure_ascii=False)

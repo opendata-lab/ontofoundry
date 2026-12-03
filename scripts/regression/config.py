@@ -65,9 +65,8 @@ CASE_QUESTION_REPLIES: dict[str, tuple[QuestionReply, ...]] = {
 # and none of the model's ad-hoc option labels match `CASE_QUESTION_REPLIES`.
 CASE_FREE_TEXT_REPLIES: dict[str, FreeTextReply] = {
     "arch164": FreeTextReply(
-        text="有表结构或材料依据的补全直接做（包括数据集快照日期列、已有关系的物理连接 data_join）；"
-        "需要新增外键属性、将关系重化成新对象、补建观测或滚动事实映射、以及将约束规则升级为值类型的改动先不做，保持原样。",
-        reason="选项未精确匹配，按用例预设文字答复：执行有依据的快照列与物理连接补全，暂缓新增元素与口径变更。",
+        text="有表结构依据的快照列和物理连接直接补；关系重化成对象、观测或滚动事实映射、约束升级为值类型先不做。",
+        reason="选项未精确匹配，按用例预设文字答复：执行有表结构依据的快照列与物理连接补全，暂缓关系重化、观测映射与值类型升级。",
     ),
     "pure_qa": FreeTextReply(
         text="只回答诊断结论，不要做任何修改、不要提交任何写入或改动草稿。",
