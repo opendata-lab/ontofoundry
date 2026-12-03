@@ -1,6 +1,7 @@
 """Exercise the 20261202_000001 cleanup migration on SQLite and disposable PostgreSQL."""
 
 import importlib.util
+import json
 import os
 import subprocess
 import sys
@@ -15,6 +16,88 @@ from test_core1_cutover import postgres_cutover_database as _postgres_cutover_da
 from ontofoundry_api.db_models import ImportRecord, ModelingSessionRecord
 
 postgres_cutover_database = _postgres_cutover_database
+
+EXPECTED_SQLITE_DRAFT = {
+    "schema_version": "core-1",
+    "object_types": [
+        {
+            "id": "obj-1",
+            "name": "fictional_order",
+            "display_name": "虚构订单",
+            "description": "升级前已接受的未发布对象",
+        }
+    ],
+    "properties": [
+        {
+            "id": "prop-1",
+            "owner_type_id": "obj-1",
+            "name": "order_no",
+            "display_name": "订单号",
+            "value_kind": "string",
+        }
+    ],
+}
+EXPECTED_SQLITE_REPORT = {
+    "adapter": "ontofoundry-core-1",
+    "summary": {"converted": 2, "dropped": 1, "errors": 0},
+    "items": [
+        {
+            "id": "rep-1",
+            "outcome": "dropped",
+            "construct": "Evidence.material",
+            "message": "虚构导入报告条目：材料哈希缺失",
+        }
+    ],
+}
+EXPECTED_SQLITE_CONVERTED = {
+    "schema_version": "core-1",
+    "object_types": [{"id": "obj-1", "name": "fictional_order"}],
+}
+EXPECTED_SQLITE_PREVIEW = {
+    "written_count": 2,
+    "dropped_count": 1,
+}
+
+EXPECTED_PG_DRAFT = {
+    "schema_version": "core-1",
+    "object_types": [
+        {
+            "id": "pg-obj",
+            "name": "fictional_pg_order",
+            "display_name": "虚构升级订单",
+            "description": "PostgreSQL 升级前已接受修改",
+        }
+    ],
+    "properties": [
+        {
+            "id": "pg-prop",
+            "owner_type_id": "pg-obj",
+            "name": "order_no",
+            "display_name": "订单号",
+            "value_kind": "string",
+        }
+    ],
+}
+EXPECTED_PG_REPORT = {
+    "adapter": "ontofoundry-core-1",
+    "summary": {"converted": 1, "dropped": 1, "errors": 0},
+    "items": [
+        {
+            "id": "pg-rep-1",
+            "outcome": "dropped",
+            "construct": "Rule",
+            "message": "虚构 PostgreSQL 导入报告正文",
+        }
+    ],
+}
+EXPECTED_PG_CONVERTED = {
+    "schema_version": "core-1",
+    "object_types": [{"id": "pg-obj", "name": "fictional_pg_order"}],
+}
+EXPECTED_PG_PREVIEW = {
+    "written_count": 1,
+    "dropped_count": 1,
+}
 
 MIGRATION_PATH = (
     Path(__file__).parents[1]
@@ -228,6 +311,10 @@ def _create_legacy_sqlite_schema(conn) -> None:
     )
 
 
+def _decode_json(value):
+    return json.loads(value) if isinstance(value, str) else value
+
+
 def _seed_base_rows(conn) -> None:
     _exec_statements(
         conn,
@@ -235,18 +322,30 @@ def _seed_base_rows(conn) -> None:
         INSERT INTO users (id, username) VALUES ('u-1', 'fictional_user');
         INSERT INTO workspaces (id, slug) VALUES ('ws-1', 'fictional-space');
         INSERT INTO materials (id, workspace_id) VALUES ('mat-1', 'ws-1');
-        INSERT INTO modeling_sessions (
-            id, workspace_id, created_by, personal_owner_id, title, revision,
-            draft_json, base_version_sha256, draft_sha256, dataagent_topic_id,
-            mode, table_scope, linked_tables, task_status, updated_at
-        ) VALUES (
-            'sess-active', 'ws-1', 'u-1', 'u-1', '虚构活跃会话', 3,
-            '{"schema_version":"core-1","object_types":[{"id":"obj-1"}]}',
-            'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-            'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
-            'topic-42', 'model', 'selected', '[{"table":"fictional_orders"}]',
-            'idle', '2026-12-01T10:00:00Z'
-        );
+        """,
+    )
+    conn.execute(
+        sa.text(
+            """
+            INSERT INTO modeling_sessions (
+                id, workspace_id, created_by, personal_owner_id, title, revision,
+                draft_json, base_version_sha256, draft_sha256, dataagent_topic_id,
+                mode, table_scope, linked_tables, task_status, updated_at
+            ) VALUES (
+                'sess-active', 'ws-1', 'u-1', 'u-1', '虚构活跃会话', 3,
+                :active_draft,
+                'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+                'topic-42', 'model', 'selected', '[{"table":"fictional_orders"}]',
+                'idle', '2026-12-01T10:00:00Z'
+            )
+            """
+        ),
+        {"active_draft": json.dumps(EXPECTED_SQLITE_DRAFT, ensure_ascii=False)},
+    )
+    _exec_statements(
+        conn,
+        """
         INSERT INTO modeling_sessions (
             id, workspace_id, created_by, abandoned_at, abandoned_by, title, revision,
             draft_json, base_version_sha256, draft_sha256, updated_at
@@ -274,18 +373,35 @@ def _seed_base_rows(conn) -> None:
             'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd',
             'available'
         );
-        INSERT INTO ontology_imports (
-            id, workspace_id, created_by, adapter, filename, raw_sha256, raw_artifact,
-            material_id, report_json, converted_json, preview_json, content_sha256,
-            base_version_sha256, session_id, batch_id, completions_json, created_at
-        ) VALUES (
-            'imp-1', 'ws-1', 'u-1', 'ontofoundry-core-1', 'fictional.json',
-            '1111111111111111111111111111111111111111111111111111111111111111',
-            '{}', 'mat-1', '{}', '{}', '{}',
-            '2222222222222222222222222222222222222222222222222222222222222222',
-            'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-            'sess-active', 'batch-active', '[]', '2026-12-01T09:00:00Z'
-        );
+        """,
+    )
+    conn.execute(
+        sa.text(
+            """
+            INSERT INTO ontology_imports (
+                id, workspace_id, created_by, adapter, filename, raw_sha256, raw_artifact,
+                material_id, report_json, converted_json, preview_json, content_sha256,
+                base_version_sha256, session_id, batch_id, completions_json, created_at
+            ) VALUES (
+                'imp-1', 'ws-1', 'u-1', 'ontofoundry-core-1', 'fictional.json',
+                '1111111111111111111111111111111111111111111111111111111111111111',
+                '{"schema_version":"core-1"}', 'mat-1',
+                :report_json, :converted_json, :preview_json,
+                '2222222222222222222222222222222222222222222222222222222222222222',
+                'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                'sess-active', 'batch-active', '[]', '2026-12-01T09:00:00Z'
+            )
+            """
+        ),
+        {
+            "report_json": json.dumps(EXPECTED_SQLITE_REPORT, ensure_ascii=False),
+            "converted_json": json.dumps(EXPECTED_SQLITE_CONVERTED, ensure_ascii=False),
+            "preview_json": json.dumps(EXPECTED_SQLITE_PREVIEW, ensure_ascii=False),
+        },
+    )
+    _exec_statements(
+        conn,
+        """
         INSERT INTO change_events (id, workspace_id, session_id)
         VALUES ('ev-1', 'ws-1', 'sess-active');
         INSERT INTO session_material_imports (id, session_id, material_sha256, report_json, batch_id)
@@ -298,7 +414,7 @@ def _seed_base_rows(conn) -> None:
             '4444444444444444444444444444444444444444444444444444444444444444',
             '{}', 'u-1', '2026-12-01T09:30:00Z'
         );
-        """
+        """,
     )
 
 
@@ -390,19 +506,32 @@ def test_cleanup_migration_drops_legacy_tables_columns_and_import_fk_and_downgra
         assert "proposal_batches" not in referred_tables
         assert {"workspaces", "users", "materials", "modeling_sessions"} <= referred_tables
 
-        # Historical import row retains batch_id and session draft stays intact.
+        # Historical import report and accepted draft payload survive intact.
         imp_row = conn.execute(
-            sa.text("SELECT id, session_id, batch_id FROM ontology_imports WHERE id = 'imp-1'")
+            sa.text(
+                "SELECT id, session_id, batch_id, report_json, converted_json, preview_json "
+                "FROM ontology_imports WHERE id = 'imp-1'"
+            )
         ).mappings().one()
-        assert dict(imp_row) == {
-            "id": "imp-1",
-            "session_id": "sess-active",
-            "batch_id": "batch-active",
-        }
+        assert imp_row["id"] == "imp-1"
+        assert imp_row["session_id"] == "sess-active"
+        assert imp_row["batch_id"] == "batch-active"
+        assert _decode_json(imp_row["report_json"]) == EXPECTED_SQLITE_REPORT
+        assert _decode_json(imp_row["converted_json"]) == EXPECTED_SQLITE_CONVERTED
+        assert _decode_json(imp_row["preview_json"]) == EXPECTED_SQLITE_PREVIEW
+
         sess_row = conn.execute(
-            sa.text("SELECT title, dataagent_topic_id FROM modeling_sessions WHERE id = 'sess-active'")
+            sa.text(
+                "SELECT title, revision, dataagent_topic_id, base_version_sha256, "
+                "draft_sha256, draft_json FROM modeling_sessions WHERE id = 'sess-active'"
+            )
         ).mappings().one()
-        assert dict(sess_row) == {"title": "虚构活跃会话", "dataagent_topic_id": "topic-42"}
+        assert sess_row["title"] == "虚构活跃会话"
+        assert sess_row["revision"] == 3
+        assert sess_row["dataagent_topic_id"] == "topic-42"
+        assert sess_row["base_version_sha256"] == "a" * 64
+        assert sess_row["draft_sha256"] == "b" * 64
+        assert _decode_json(sess_row["draft_json"]) == EXPECTED_SQLITE_DRAFT
         assert conn.scalar(sa.text("SELECT COUNT(*) FROM change_events")) == 1
 
         module.downgrade()
@@ -430,15 +559,26 @@ def test_postgres_cleanup_migration_guard_and_upgrade(postgres_cutover_database)
             INSERT INTO workspaces (id, slug, name, description, created_by, created_at, updated_at)
             VALUES ('pg-ws', 'fictional-pg-ws', '虚构升级空间', '', 'pg-user',
                     '2026-12-01T08:00:00Z', '2026-12-01T08:00:00Z');
-            INSERT INTO modeling_sessions (
-                id, workspace_id, created_by, personal_owner_id, title, revision,
-                draft_json, candidates_json, material_ids, task_status, task_detail,
-                updated_at, base_version_sha256, draft_sha256, dataagent_topic_id
-            ) VALUES (
-                'pg-sess', 'pg-ws', 'pg-user', 'pg-user', '虚构升级会话', 2,
-                '{"schema_version":"core-1"}', '[]', '[]', 'idle', '',
-                '2026-12-01T09:00:00Z', repeat('a', 64), repeat('b', 64), 'topic-pg'
-            );
+            """
+        )
+        conn.execute(
+            sa.text(
+                """
+                INSERT INTO modeling_sessions (
+                    id, workspace_id, created_by, personal_owner_id, title, revision,
+                    draft_json, candidates_json, material_ids, task_status, task_detail,
+                    updated_at, base_version_sha256, draft_sha256, dataagent_topic_id
+                ) VALUES (
+                    'pg-sess', 'pg-ws', 'pg-user', 'pg-user', '虚构升级会话', 2,
+                    CAST(:draft_json AS jsonb), '[]', '[]', 'idle', '',
+                    '2026-12-01T09:00:00Z', repeat('a', 64), repeat('b', 64), 'topic-pg'
+                )
+                """
+            ),
+            {"draft_json": json.dumps(EXPECTED_PG_DRAFT, ensure_ascii=False)},
+        )
+        conn.exec_driver_sql(
+            """
             INSERT INTO proposal_batches (
                 id, workspace_id, session_id, run_token, schema_version,
                 base_version_sha256, source_session_revision, source_draft_sha256,
@@ -455,16 +595,29 @@ def test_postgres_cleanup_migration_guard_and_upgrade(postgres_cutover_database)
                 'pg-item', 'pg-batch', 'pg-ws', 'pg-sess', 0, repeat('d', 64),
                 'create', 'object_type', 'pg-obj', 'pending'
             );
-            INSERT INTO ontology_imports (
-                id, workspace_id, created_by, adapter, filename, raw_sha256, raw_artifact,
-                report_json, converted_json, preview_json, content_sha256,
-                base_version_sha256, session_id, batch_id, completions_json, created_at
-            ) VALUES (
-                'pg-imp', 'pg-ws', 'pg-user', 'ontofoundry-core-1', 'fictional.json',
-                repeat('1', 64), '{}', '{}', '{}', '{}', repeat('2', 64),
-                repeat('a', 64), 'pg-sess', 'pg-batch', '[]', '2026-12-01T09:00:00Z'
-            );
             """
+        )
+        conn.execute(
+            sa.text(
+                """
+                INSERT INTO ontology_imports (
+                    id, workspace_id, created_by, adapter, filename, raw_sha256, raw_artifact,
+                    report_json, converted_json, preview_json, content_sha256,
+                    base_version_sha256, session_id, batch_id, completions_json, created_at
+                ) VALUES (
+                    'pg-imp', 'pg-ws', 'pg-user', 'ontofoundry-core-1', 'fictional.json',
+                    repeat('1', 64), '{"schema_version":"core-1"}',
+                    CAST(:report_json AS json), CAST(:converted_json AS json),
+                    CAST(:preview_json AS json), repeat('2', 64),
+                    repeat('a', 64), 'pg-sess', 'pg-batch', '[]', '2026-12-01T09:00:00Z'
+                )
+                """
+            ),
+            {
+                "report_json": json.dumps(EXPECTED_PG_REPORT, ensure_ascii=False),
+                "converted_json": json.dumps(EXPECTED_PG_CONVERTED, ensure_ascii=False),
+                "preview_json": json.dumps(EXPECTED_PG_PREVIEW, ensure_ascii=False),
+            },
         )
 
     api = Path(__file__).parents[1]
@@ -520,11 +673,28 @@ def test_postgres_cleanup_migration_guard_and_upgrade(postgres_cutover_database)
             fk["referred_table"] == "proposal_batches"
             for fk in inspector.get_foreign_keys("ontology_imports")
         )
-        assert (
-            conn.exec_driver_sql(
-                "SELECT batch_id FROM ontology_imports WHERE id = 'pg-imp'"
-            ).scalar()
-            == "pg-batch"
-        )
+        imp_row = conn.execute(
+            sa.text(
+                "SELECT batch_id, report_json, converted_json, preview_json "
+                "FROM ontology_imports WHERE id = 'pg-imp'"
+            )
+        ).mappings().one()
+        assert imp_row["batch_id"] == "pg-batch"
+        assert _decode_json(imp_row["report_json"]) == EXPECTED_PG_REPORT
+        assert _decode_json(imp_row["converted_json"]) == EXPECTED_PG_CONVERTED
+        assert _decode_json(imp_row["preview_json"]) == EXPECTED_PG_PREVIEW
+
+        sess_row = conn.execute(
+            sa.text(
+                "SELECT title, revision, dataagent_topic_id, base_version_sha256, "
+                "draft_sha256, draft_json FROM modeling_sessions WHERE id = 'pg-sess'"
+            )
+        ).mappings().one()
+        assert sess_row["title"] == "虚构升级会话"
+        assert sess_row["revision"] == 2
+        assert sess_row["dataagent_topic_id"] == "topic-pg"
+        assert sess_row["base_version_sha256"] == "a" * 64
+        assert sess_row["draft_sha256"] == "b" * 64
+        assert _decode_json(sess_row["draft_json"]) == EXPECTED_PG_DRAFT
         unique_names = {u["name"] for u in inspector.get_unique_constraints("modeling_sessions")}
         assert {"uq_modeling_sessions_ws_id", "uq_personal_session"} <= unique_names

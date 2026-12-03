@@ -908,6 +908,50 @@ def test_events_pass_through_frames_resubscribe_and_emit_done(client, monkeypatc
     assert stream_count == 2
 
 
+def test_events_decode_chinese_across_network_chunks(client, monkeypatch):
+    from ontofoundry_api.services.dataagent import DataAgentClient
+
+    _configure(client)
+    session = _create_session(client)
+    _set_session(client, session["id"], dataagent_topic_id="topic-1")
+    frame = (
+        "data: "
+        + json.dumps(
+            {
+                "seq_id": 1,
+                "event_type": "content.delta",
+                "data": {"text": "虚构客户"},
+            },
+            ensure_ascii=False,
+        )
+        + "\n\n"
+    ).encode("utf-8")
+
+    async def topic(self, topic_id):
+        return {
+            "topic_id": topic_id,
+            "current_task_id": "task-1",
+            "current_task_status": "running",
+        }
+
+    async def stream(self, task_id, cursor):
+        for byte in frame:
+            yield bytes([byte])
+
+    async def task(self, task_id):
+        return {"task_id": task_id, "task_status": "finished"}
+
+    monkeypatch.setattr(DataAgentClient, "topic", topic)
+    monkeypatch.setattr(DataAgentClient, "stream", stream)
+    monkeypatch.setattr(DataAgentClient, "task", task)
+
+    response = client.get(_endpoint(session["id"]) + "/events")
+    assert response.status_code == 200, response.text
+    assert "虚构客户" in response.text
+    assert "\ufffd" not in response.text
+    assert "event: done\n" in response.text
+
+
 def test_events_back_off_when_active_stream_repeatedly_ends_empty(client, monkeypatch):
     _configure(client)
     session = _create_session(client)
