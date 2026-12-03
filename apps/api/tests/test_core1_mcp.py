@@ -307,3 +307,56 @@ def test_relationship_status_and_self_adjacency_use_shared_projection(client):
     views = [v for v in obj["links"]["items"] if v["id"] == link["id"]]
     assert [v["direction"] for v in views] == ["forward", "reverse"]
     assert all(v["binding_status"] == "unbound" for v in views)
+
+
+def test_qa_mcp_returns_version_number_across_all_tools(client):
+    # Unpublished workspace reports version_id=None and version_number=None.
+    created = client.post(
+        "/api/v1/workspaces",
+        json={"name": "虚构未发布空间", "slug": "fictional-unpub-ver"},
+    )
+    assert created.status_code == 201, created.text
+    empty_ws_id = created.json()["id"]
+    empty_resp = client.post(
+        f"/api/v1/workspaces/{empty_ws_id}/mcp",
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "search_ontology", "arguments": {"query": "门店"}},
+        },
+        headers={
+            "Accept": "application/json, text/event-stream",
+            "MCP-Protocol-Version": "2025-11-25",
+        },
+    )
+    assert empty_resp.status_code == 200, empty_resp.text
+    empty_sc = empty_resp.json()["result"]["structuredContent"]
+    assert empty_sc["version_id"] is None
+    assert empty_sc["version_number"] is None
+
+    # Published demo workspace exposes integer version_number across all 5 read-only tools.
+    fact = client.get(ONTOLOGY + "/objects").json()["items"][0]
+    s = create_session(client)
+    type_id = s["draft"]["object_types"][0]["id"]
+    expected_v1 = client.get("/api/v1/workspaces/" + s["workspace_id"]).json()["current_version"]
+    assert isinstance(expected_v1, int) and expected_v1 >= 1
+
+    for tool_name, arguments in (
+        ("search_ontology", {"query": "客户"}),
+        ("get_ontology", {"limit": 2}),
+        ("search_objects", {"limit": 5}),
+        ("get_object", {"id": fact["id"]}),
+        ("resolve_entity", {"mention": "虚构", "object_type_id": type_id}),
+    ):
+        sc = call(client, tool_name, arguments)["structuredContent"]
+        assert sc["version_id"] is not None, tool_name
+        assert sc["version_number"] == expected_v1, (tool_name, sc)
+
+    # Publishing a new version increments version_number immediately.
+    s["draft"]["object_types"][0]["description"] = "第二版说明"
+    pub = publish(client, save(client, s, s["draft"]).json())
+    assert pub.status_code == 200, pub.text
+    expected_v2 = expected_v1 + 1
+    assert call(client, "search_ontology", {"query": "客户"})["structuredContent"]["version_number"] == expected_v2
+    assert call(client, "get_ontology", {"limit": 1})["structuredContent"]["version_number"] == expected_v2

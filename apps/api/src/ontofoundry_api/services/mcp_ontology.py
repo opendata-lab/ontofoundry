@@ -515,9 +515,15 @@ def _invoke(db, workspace_id, principal, name, arguments, settings, *, request_i
             ) from exc
         # Shared immutable definitions are read directly; every response projection is new.
         snapshot = read_context(version).snapshot
+        version_number = version.version_number
     else:
         snapshot = empty_snapshot(workspace_id)
-    envelope = {"workspace_id": workspace_id, "version_id": version_id or None}
+        version_number = None
+    envelope = {
+        "workspace_id": workspace_id,
+        "version_id": version_id or None,
+        "version_number": version_number,
+    }
     from ontofoundry_api.services.instance_store import change_sequence
 
     context = [
@@ -1308,6 +1314,7 @@ def invoke(db, workspace_id, principal, name, arguments, settings, *, request_id
         return {
             "workspace_id": workspace_id,
             "version_id": version_id or None,
+            "version_number": value.get("version_number"),
             "field_segments": [
                 {
                     "element_id": section["element_id"],

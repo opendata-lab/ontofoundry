@@ -766,6 +766,7 @@ def search_ontology(
     response = {
         "workspace_id": workspace_id,
         "version_id": version_id or None,
+        "version_number": version.version_number if version_id else None,
         "items": page,
         "total": len(items),
         "next_cursor": cursor,

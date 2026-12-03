@@ -174,6 +174,7 @@ class SearchItemRead(Strict):
 class OntologySearchRead(Strict):
     workspace_id: UUID
     version_id: UUID | None
+    version_number: int | None
     items: list[SearchItemRead]
     total: int = Field(ge=0)
     next_cursor: str | None
