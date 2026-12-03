@@ -1139,18 +1139,25 @@ export type TranslationReportData = {
   counts: Record<string, number>;
   issues: TranslationIssue[];
 };
-export type DraftIssue = {
-  target_kind?: string | null;
-  target_id?: string | null;
-  code: string;
-  message: string;
-  category?: "structure" | "completeness" | "dataset" | "instance";
+export type ImportElementSource = {
+  material_id: UUID;
+  material_sha256: SHA256;
+  filename: string;
+  source_path: string;
+  locator: { line_start: number; line_end: number };
+  quote: string;
 };
 export type ImportConfirmed = {
   session_id: UUID;
   report_id: UUID;
   written_count: number;
-  issues: DraftIssue[];
+  issues: {
+    code: string;
+    message: string;
+    path?: string | null;
+    element_id?: string | null;
+    category?: string;
+  }[];
 };
 export type ImportPreview = {
   import_id: UUID;
@@ -1164,6 +1171,7 @@ export type ImportPreview = {
   base_version_id: UUID | null;
   proposal_summary: { create: number; update: number; unchanged: number; blocked: { target_id: UUID; reason: string }[] };
   id_map: Record<UUID, UUID>;
+  element_sources?: Record<UUID, ImportElementSource>;
   document_error: boolean;
   confirmed: ImportConfirmed | null;
 };

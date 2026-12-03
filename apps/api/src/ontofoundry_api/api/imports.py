@@ -66,11 +66,16 @@ def read(
     workspace_id: UUID,
     adapter_id: str,
     import_id: UUID,
+    request: Request,
     db: Session = Depends(get_db),
     user: Principal = Depends(current_principal),
 ):
     require_read(db, str(workspace_id), user)
-    return import_view(db, get_import(db, str(workspace_id), adapter_id, str(import_id)))
+    return import_view(
+        db,
+        get_import(db, str(workspace_id), adapter_id, str(import_id)),
+        settings=request.app.state.settings,
+    )
 
 
 @router.post("/{import_id}/confirm", response_model=ImportConfirmed)

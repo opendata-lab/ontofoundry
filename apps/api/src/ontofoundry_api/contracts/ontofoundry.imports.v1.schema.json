@@ -143,6 +143,46 @@
       "title": "ImportConfirmed",
       "type": "object"
     },
+    "ImportElementSource": {
+      "additionalProperties": false,
+      "properties": {
+        "filename": {
+          "title": "Filename",
+          "type": "string"
+        },
+        "locator": {
+          "$ref": "#/$defs/ImportSourceLocator"
+        },
+        "material_id": {
+          "format": "uuid",
+          "title": "Material Id",
+          "type": "string"
+        },
+        "material_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Material Sha256",
+          "type": "string"
+        },
+        "quote": {
+          "title": "Quote",
+          "type": "string"
+        },
+        "source_path": {
+          "title": "Source Path",
+          "type": "string"
+        }
+      },
+      "required": [
+        "material_id",
+        "material_sha256",
+        "filename",
+        "source_path",
+        "locator",
+        "quote"
+      ],
+      "title": "ImportElementSource",
+      "type": "object"
+    },
     "ImportPreview": {
       "additionalProperties": false,
       "properties": {
@@ -180,6 +220,13 @@
         "document_error": {
           "title": "Document Error",
           "type": "boolean"
+        },
+        "element_sources": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ImportElementSource"
+          },
+          "title": "Element Sources",
+          "type": "object"
         },
         "filename": {
           "title": "Filename",
@@ -278,6 +325,27 @@
         "blocked"
       ],
       "title": "ImportProposalSummary",
+      "type": "object"
+    },
+    "ImportSourceLocator": {
+      "additionalProperties": false,
+      "properties": {
+        "line_end": {
+          "minimum": 1,
+          "title": "Line End",
+          "type": "integer"
+        },
+        "line_start": {
+          "minimum": 1,
+          "title": "Line Start",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "line_start",
+        "line_end"
+      ],
+      "title": "ImportSourceLocator",
       "type": "object"
     },
     "TranslationIssue": {

@@ -48,8 +48,8 @@ describe("file import review", () => {
       report_id: importPreview.import_id,
       written_count: 4,
       issues: [
-        { target_kind: "dataset", target_id: "fiction-ds", code: "CONNECTION_UNBOUND", message: "数据集 orders：未绑定数据连接", category: "dataset" },
-        { target_kind: "object_type", target_id: "workspace-order", code: "LOGICAL_KEY_MISSING", message: "fiction_order：来源逻辑键待补全", category: "completeness" },
+        { code: "CONNECTION_UNBOUND", message: "数据集 orders：未绑定数据连接", element_id: "fiction-ds", category: "dataset" },
+        { code: "LOGICAL_KEY_MISSING", message: "fiction_order：来源逻辑键待补全", element_id: "workspace-order", category: "completeness" },
       ],
     };
     vi.mocked(importApi.confirm).mockResolvedValue(confirmedResult);

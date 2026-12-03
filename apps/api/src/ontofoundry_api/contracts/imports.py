@@ -34,6 +34,20 @@ class ImportProposalSummary(Strict):
     blocked: list[ImportBlocked]
 
 
+class ImportSourceLocator(Strict):
+    line_start: int = Field(ge=1)
+    line_end: int = Field(ge=1)
+
+
+class ImportElementSource(Strict):
+    material_id: UUID
+    material_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    filename: str
+    source_path: str
+    locator: ImportSourceLocator
+    quote: str
+
+
 class ImportPreview(Strict):
     import_id: UUID
     adapter: str
@@ -46,6 +60,7 @@ class ImportPreview(Strict):
     base_version_id: UUID | None
     proposal_summary: ImportProposalSummary
     id_map: dict[str, str]
+    element_sources: dict[str, ImportElementSource] = Field(default_factory=dict)
     document_error: bool
     confirmed: ImportConfirmed | None = None
 

@@ -12,8 +12,10 @@ from sqlalchemy import select, update
 from ontofoundry_api.adapters import get_adapter
 from ontofoundry_api.adapters.base import ImportContext
 from ontofoundry_api.adapters.native.importer import resolve_material_evidence
+from ontofoundry_api.config import get_settings
 from ontofoundry_api.contracts.imports import ImportPreview
 from ontofoundry_api.db_models import (
+    ChangeEventRecord,
     ImportRecord,
     MaterialRecord,
     ModelingSessionRecord,
@@ -188,7 +190,7 @@ def preview_import(db, settings, workspace_id, actor_id, adapter_id, filename, r
     record.content_sha256 = payload_sha256(preview_payload(record))
     db.add(record)
     db.commit()
-    return import_view(db, record)
+    return import_view(db, record, settings=settings)
 
 
 def import_change_ops(changes: list[dict], *, filename: str) -> list[dict]:
@@ -207,9 +209,63 @@ def import_change_ops(changes: list[dict], *, filename: str) -> list[dict]:
     ]
 
 
-def _replay_import_issues(db, record) -> list[dict]:
-    """Compute completeness issues for an already-confirmed import session."""
+def element_sources(db, record, settings=None) -> dict[str, dict]:
+    """Derive ``target_id -> source material locator & quote`` from the conversion report."""
+    if not record.material_id or not record.formatted_sha256:
+        return {}
+    material = db.get(MaterialRecord, record.material_id)
+    if material is None or material.sha256 != record.formatted_sha256:
+        return {}
+    resolved_settings = settings if settings is not None else get_settings()
+    try:
+        lines = material_source_path(db, resolved_settings, material).read_text().splitlines()
+    except MaterialSourceMissing:
+        return {}
+    id_map = record.preview_json.get("id_map", {})
+    blocked = {b["target_id"] for b in record.preview_json.get("blocked", [])}
+    result: dict[str, dict] = {}
+    for issue in record.report_json.get("issues", []):
+        locator = issue.get("source_locator") or {}
+        if locator.get("formatted_sha256") != record.formatted_sha256:
+            continue
+        start, end = locator.get("line_start"), locator.get("line_end")
+        if not start or not end or start < 1 or end < start or end > len(lines):
+            continue
+        quote = "\n".join(lines[start - 1 : end])[:2000]
+        for original_id in issue.get("target_element_ids", []):
+            target = id_map.get(original_id, original_id)
+            if target in blocked or target in result:
+                continue
+            result[target] = {
+                "material_id": record.material_id,
+                "material_sha256": record.formatted_sha256,
+                "filename": record.filename,
+                "source_path": issue.get("source_path", ""),
+                "locator": {"line_start": start, "line_end": end},
+                "quote": quote,
+            }
+    return result
+
+
+def _import_written_events(db, record) -> list[ChangeEventRecord]:
     if not record.session_id:
+        return []
+    return list(
+        db.scalars(
+            select(ChangeEventRecord).where(
+                ChangeEventRecord.workspace_id == record.workspace_id,
+                ChangeEventRecord.session_id == record.session_id,
+                ChangeEventRecord.subject == "draft",
+                ChangeEventRecord.actor_kind == "import",
+                ChangeEventRecord.cause_id.is_(None),
+            )
+        )
+    )
+
+
+def _replay_import_issues(db, record, written_events: list[ChangeEventRecord]) -> list[dict]:
+    """Compute live completeness issues scoped strictly to targets written by this import."""
+    if not record.session_id or not written_events:
         return []
     session = db.get(ModelingSessionRecord, record.session_id)
     if session is None:
@@ -225,12 +281,31 @@ def _replay_import_issues(db, record) -> list[dict]:
         else empty_snapshot(record.workspace_id)
     )
     after_defs = deepcopy(session.draft_json)
-    try:
-        dataset_issues = draft_writes._check_datasets_for_write(
-            db, record.workspace_id, base_defs, after_defs
-        )
-    except ServiceError:
-        dataset_issues = []
+    written_dataset_ids = {
+        ev.target_id
+        for ev in written_events
+        if ev.target_kind == "dataset" and ev.target_id
+    }
+    dataset_issues: list[dict] = []
+    if written_dataset_ids:
+        # Mark datasets not written by this import as unchanged so later manual
+        # datasets neither leak issues nor fail validation for this import view.
+        scoped_before = deepcopy(base_defs)
+        base_datasets = {d["id"]: d for d in scoped_before.get("datasets", [])}
+        for ds in after_defs.get("datasets", []):
+            if ds["id"] not in written_dataset_ids:
+                base_datasets[ds["id"]] = deepcopy(ds)
+        scoped_before["datasets"] = list(base_datasets.values())
+        try:
+            dataset_issues = [
+                issue
+                for issue in draft_writes._check_datasets_for_write(
+                    db, record.workspace_id, scoped_before, after_defs
+                )
+                if issue.get("target_id") in written_dataset_ids
+            ]
+        except ServiceError:
+            dataset_issues = []
     base_by_id = {
         e["id"]: e for c in COLLECTIONS.values() for e in base_defs.get(c, [])
     }
@@ -239,13 +314,13 @@ def _replay_import_issues(db, record) -> list[dict]:
     }
     def_changes = [
         Change(
-            change["target_kind"],
-            change["target_id"],
-            after_by_id.get(change["target_id"]),
-            base_by_id.get(change["target_id"]),
+            ev.target_kind,
+            ev.target_id,
+            after_by_id.get(ev.target_id),
+            base_by_id.get(ev.target_id),
         )
-        for change in record.preview_json.get("changes", [])
-        if change["target_id"] in after_by_id
+        for ev in written_events
+        if ev.target_kind and ev.target_id and ev.target_id in after_by_id
     ]
     def_issues = (
         definition_issue_entries(CoreDraft.model_validate(after_defs), def_changes)
@@ -260,8 +335,9 @@ def confirmed_view(db, record, *, write_result=None):
         written_count = len(write_result["written"])
         issues = write_result["issues"]
     else:
-        written_count = len(record.preview_json.get("changes", []))
-        issues = _replay_import_issues(db, record)
+        written_events = _import_written_events(db, record)
+        written_count = len(written_events)
+        issues = _replay_import_issues(db, record, written_events)
     return {
         "session_id": record.session_id,
         "report_id": record.id,
@@ -270,7 +346,7 @@ def confirmed_view(db, record, *, write_result=None):
     }
 
 
-def import_view(db, record):
+def import_view(db, record, *, settings=None):
     if record.preview_json.get("invalidated"):
         raise ServiceError(
             "导入转换结果已失效，请重新导入", code="IMPORT_INVALIDATED", status_code=409
@@ -294,6 +370,7 @@ def import_view(db, record):
                 "blocked": record.preview_json["blocked"],
             },
             "id_map": record.preview_json["id_map"],
+            "element_sources": element_sources(db, record, settings=settings),
             "document_error": any(
                 i["outcome"] == "error" and i["construct"] == "document"
                 for i in record.report_json["issues"]
@@ -450,6 +527,7 @@ def confirm_import(db, settings, workspace_id, actor_id, adapter_id, import_id, 
             actor_id,
             settings=settings,
             actor_kind="import",
+            preserve_manual_evidence=record.adapter in NATIVE_ADAPTERS,
             commit=False,
         )
         record.session_id = session.id

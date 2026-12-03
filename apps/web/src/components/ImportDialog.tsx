@@ -97,7 +97,7 @@ function ImportFlow({ workspaceId, maxFileMb, onClose, onConfirmed }: { workspac
             />
             <ul className="m-0 max-h-review-code list-disc overflow-auto pl-5 text-sm text-ink-2">
               {confirmed.issues.map((issue, index) => (
-                <li key={`${issue.code}:${issue.target_id ?? index}:${index}`}>{issue.message}</li>
+                <li key={`${issue.code}:${issue.element_id ?? index}:${index}`}>{issue.message}</li>
               ))}
             </ul>
           </div>

@@ -246,7 +246,7 @@ def test_thirteen_native_files_preview_confirm_draft_publish(client, space, name
         )
 
     manual_before = [
-        (e["id"], e["kind"], e["note"])
+        e
         for c in json.loads(raw)["draft"].values()
         if isinstance(c, list)
         for item in c
@@ -255,7 +255,7 @@ def test_thirteen_native_files_preview_confirm_draft_publish(client, space, name
         if e["kind"] == "manual"
     ]
     manual_after = [
-        (e["id"], e["kind"], e["note"])
+        e
         for c in current["draft"].values()
         if isinstance(c, list)
         for item in c
@@ -268,14 +268,10 @@ def test_thirteen_native_files_preview_confirm_draft_publish(client, space, name
     ready = bind_imported_datasets(client, space, result["session_id"])
     publish(client, space, ready)
     again = preview(client, space, raw)
-    # Manual evidence timestamps are stamped by the server on first write, so
-    # files with embedded manual evidence may differ only on manual evidence if
-    # not matched; files without manual evidence must be a complete no-op.
-    if not manual_before:
-        assert (
-            not again["proposal_summary"]["create"]
-            and not again["proposal_summary"]["update"]
-        ), _changes(client, again["import_id"])
+    assert (
+        not again["proposal_summary"]["create"]
+        and not again["proposal_summary"]["update"]
+    ), _changes(client, again["import_id"])
     reopened = client.get(import_root(space) + "/" + p["import_id"]).json()
     assert reopened["report"] == p["report"]
     assert reopened["confirmed"]["session_id"] == result["session_id"]
@@ -544,3 +540,327 @@ def test_ossie_alias_rejects_legacy_replace_and_publish_options(client, space):
         and response.json()["error"]["code"] == "IMPORT_OPTIONS_UNSUPPORTED"
     )
     assert client.get(f"/api/v1/workspaces/{space}/sessions").json()["items"] == []
+
+
+def test_native_import_preserves_manual_evidence_and_allows_description_update_reimport(
+    client, space
+):
+    from test_core1_import_matching import graph, object_type
+
+    original_evidence = {
+        "kind": "manual",
+        "id": str(uuid4()),
+        "note": "虚构业务负责人已核对口径",
+        "created_by": "fictional-original-author",
+        "created_at": "2026-10-18T00:00:00Z",
+    }
+    obj = {
+        **object_type("fiction_contract"),
+        "description": "初版说明",
+        "evidence": [original_evidence],
+    }
+    doc = {
+        "format": "ontofoundry",
+        "schema_version": "core-1",
+        "exported_at": "2026-10-18T00:00:00Z",
+        "draft": graph(obj).model_dump(mode="json"),
+    }
+    first_preview = preview(client, space, json.dumps(doc, ensure_ascii=False).encode())
+    first_confirm = confirm(client, space, first_preview)
+    assert first_confirm.status_code == 200, first_confirm.text
+    first_session = session(client, space, first_confirm.json()["session_id"])
+    assert first_session["draft"]["object_types"][0]["evidence"] == [original_evidence]
+    publish(client, space, first_session)
+
+    # Re-import with only description changed: original manual evidence must stay
+    # intact and never trigger "已保存的人工证据不能修改".
+    updated_doc = {
+        **doc,
+        "draft": graph({**obj, "description": "修订后的说明"}).model_dump(mode="json"),
+    }
+    second_preview = preview(
+        client, space, json.dumps(updated_doc, ensure_ascii=False).encode()
+    )
+    assert not second_preview["proposal_summary"]["blocked"]
+    assert second_preview["proposal_summary"]["update"] == 1
+    second_confirm = confirm(client, space, second_preview)
+    assert second_confirm.status_code == 200, second_confirm.text
+    second_session = session(client, space, second_confirm.json()["session_id"])
+    updated_obj = second_session["draft"]["object_types"][0]
+    assert updated_obj["description"] == "修订后的说明"
+    assert updated_obj["evidence"] == [original_evidence]
+
+
+def test_confirm_replay_uses_actual_written_count_and_scopes_issues_to_import(
+    client, space
+):
+    from test_core1_import_matching import graph, object_type
+
+    obj = {**object_type("fiction_parcel"), "tags": ["alpha", "beta"]}
+    doc = {
+        "format": "ontofoundry",
+        "schema_version": "core-1",
+        "exported_at": "2026-10-18T00:00:00Z",
+        "draft": graph(obj).model_dump(mode="json"),
+    }
+    first_preview = preview(client, space, json.dumps(doc, ensure_ascii=False).encode())
+    first_result = confirm(client, space, first_preview).json()
+    publish(client, space, session(client, space, first_result["session_id"]))
+
+    # Tag order swap is reported by strict_equal in preview, but canonicalized to
+    # a no-op by draft_writes. Both initial confirm and replay must report 0 writes.
+    reordered = {
+        **doc,
+        "draft": graph({**obj, "tags": ["beta", "alpha"]}).model_dump(mode="json"),
+    }
+    noop_preview = preview(client, space, json.dumps(reordered, ensure_ascii=False).encode())
+    assert noop_preview["proposal_summary"]["update"] == 1
+    initial = confirm(
+        client, space, noop_preview, idempotency_key="fiction-noop-replay-01"
+    )
+    assert initial.status_code == 200, initial.text
+    assert initial.json()["written_count"] == 0
+    assert initial.json()["issues"] == []
+    replay = confirm(
+        client, space, noop_preview, idempotency_key="fiction-noop-replay-01"
+    )
+    assert replay.status_code == 200, replay.text
+    assert replay.json() == initial.json()
+
+    # Adding an unrelated unbound dataset manually later must not leak into the
+    # confirmed import's replay issues or GET report issues.
+    ossie_preview = preview(
+        client, space, json.dumps(count_document()).encode(), "ossie-0.2", prepare=False
+    )
+    ossie_confirmed = confirm(
+        client, space, ossie_preview, idempotency_key="fiction-scope-replay-01"
+    ).json()
+    sid = ossie_confirmed["session_id"]
+    imported_dataset_ids = {
+        i["target_id"] for i in ossie_confirmed["issues"] if i["code"] == "CONNECTION_UNBOUND"
+    }
+    assert len(imported_dataset_ids) == 1
+
+    current = session(client, space, sid)
+    extra_ds_id = str(uuid4())
+    extra_ds = {
+        "id": extra_ds_id,
+        "display_name": "手工新增数据集",
+        "name": "manual_extra_table",
+        "description": "",
+        "source_kind": "table",
+        "connection_id": None,
+        "schema_name": "public",
+        "table_name": "manual_extra_table",
+        "dialect": "postgres",
+        "columns": None,
+        "snapshot_date_column": None,
+    }
+    save_resp = client.post(
+        f"/api/v1/workspaces/{space}/sessions/{sid}/element-saves",
+        json={
+            "target_kind": "dataset",
+            "target_id": extra_ds_id,
+            "expected_session_revision": current["revision"],
+            "draft": {
+                **current["draft"],
+                "datasets": [*current["draft"]["datasets"], extra_ds],
+            },
+        },
+    )
+    assert save_resp.status_code == 200, save_resp.text
+
+    ossie_replay = confirm(
+        client, space, ossie_preview, idempotency_key="fiction-scope-replay-01"
+    ).json()
+    assert ossie_replay == ossie_confirmed
+    assert all(i["target_id"] != extra_ds_id for i in ossie_replay["issues"])
+    reopened = client.get(
+        import_root(space, ossie_preview["adapter"]) + "/" + ossie_preview["import_id"]
+    ).json()
+    assert reopened["confirmed"] == ossie_confirmed
+
+
+def test_import_report_exposes_per_element_source_provenance(client, space):
+    from ontofoundry_api.domain.evidence import check_material_evidence
+    from ontofoundry_api.services.materials_lookup import material_lookup
+
+    multi = document(
+        entity("fiction_order"),
+        entity("fiction_customer"),
+        ontology_mappings=[ontology_map([dataset("orders")], name="fiction_scope")],
+    )
+    raw = json.dumps(multi, ensure_ascii=False).encode()
+    p = preview(client, space, raw, "ossie-0.2", prepare=False)
+    result = confirm(client, space, p).json()
+    current = session(client, space, result["session_id"])
+    reopened = client.get(
+        import_root(space, p["adapter"]) + "/" + p["import_id"]
+    ).json()
+    sources = reopened["element_sources"]
+    assert sources == p["element_sources"]
+    obj_ids = {o["id"] for o in current["draft"]["object_types"]}
+    ds_ids = {d["id"] for d in current["draft"]["datasets"]}
+    assert obj_ids <= set(sources)
+    assert ds_ids <= set(sources)
+    with client.app.state.session_factory() as db:
+        lookup = material_lookup(db, client.app.state.settings, space)
+        for target_id in obj_ids | ds_ids:
+            entry = sources[target_id]
+            assert entry["material_id"] == p["material_id"]
+            assert entry["material_sha256"] == p["formatted_sha256"]
+            assert entry["filename"] == p["filename"]
+            assert entry["source_path"]
+            assert entry["locator"]["line_start"] >= 1
+            assert entry["locator"]["line_end"] >= entry["locator"]["line_start"]
+            assert entry["quote"]
+            check_material_evidence(
+                {
+                    "kind": "material",
+                    "id": str(uuid4()),
+                    "material_id": entry["material_id"],
+                    "material_sha256": entry["material_sha256"],
+                    "locator": entry["locator"],
+                    "quote": entry["quote"],
+                },
+                lookup,
+                "导入出处",
+            )
+
+
+def test_confirm_write_failure_rolls_back_session_and_allows_same_request_retry(
+    client, space
+):
+    from dataset_binding import _connection, _register
+    from test_core1_import_matching import graph, object_type
+
+    with client.app.state.session_factory() as db:
+        connection = _connection(db, space, "postgresql")
+        _register(
+            db,
+            connection,
+            "public",
+            "fiction_orders",
+            [{"name": "order_code", "physical_type": "VARCHAR", "comment": ""}],
+        )
+        conn_name = connection.name
+        db.commit()
+
+    obj = object_type("fiction_order")
+    code_prop = {
+        "id": str(uuid4()),
+        "owner_type_id": obj["id"],
+        "display_name": "订单编号",
+        "name": "order_code",
+        "value_kind": "string",
+    }
+    note_prop = {
+        "id": str(uuid4()),
+        "owner_type_id": obj["id"],
+        "display_name": "附加备注",
+        "name": "extra_note",
+        "value_kind": "string",
+    }
+    ds_id = str(uuid4())
+    ds = {
+        "id": ds_id,
+        "display_name": "虚构订单表",
+        "name": "fiction_orders",
+        "description": "",
+        "source_kind": "table",
+        "connection_id": None,
+        "schema_name": "public",
+        "table_name": "fiction_orders",
+        "dialect": "postgres",
+        "columns": None,
+        "snapshot_date_column": None,
+    }
+    mapping = {
+        "id": str(uuid4()),
+        "type_id": obj["id"],
+        "binding_mode": "independent",
+        "sources": [
+            {
+                "id": "main",
+                "dataset_id": ds_id,
+                "key_columns": ["order_code"],
+            }
+        ],
+        "fields": {
+            "order_code": {"kind": "column", "source_id": "main", "column": "order_code"},
+            "extra_note": {"kind": "column", "source_id": "main", "column": "extra_col"},
+        },
+        "inherited_link_bindings": {},
+    }
+    draft = graph(obj).model_dump(mode="json")
+    draft["properties"] = [code_prop, note_prop]
+    draft["datasets"] = [ds]
+    draft["mappings"] = [mapping]
+    doc = {
+        "format": "ontofoundry",
+        "schema_version": "core-1",
+        "exported_at": "2026-10-18T00:00:00Z",
+        "connection_names": {ds_id: conn_name},
+        "draft": draft,
+    }
+
+    p = preview(client, space, json.dumps(doc, ensure_ascii=False).encode(), prepare=False)
+    assert not p["document_error"]
+    assert not p["proposal_summary"]["blocked"]
+
+    retry_key = "fiction-rollback-retry-01"
+    failed = confirm(client, space, p, idempotency_key=retry_key)
+    assert failed.status_code == 422, failed.text
+    assert failed.json()["error"]["code"] == "JOIN_COLUMN_NOT_FOUND"
+
+    with client.app.state.session_factory() as db:
+        assert (
+            list(
+                db.scalars(
+                    select(ModelingSessionRecord).where(
+                        ModelingSessionRecord.workspace_id == space
+                    )
+                )
+            )
+            == []
+        )
+        assert (
+            list(
+                db.scalars(
+                    select(ChangeEventRecord).where(
+                        ChangeEventRecord.workspace_id == space
+                    )
+                )
+            )
+            == []
+        )
+        record = db.get(ImportRecord, p["import_id"])
+        assert record.session_id is None
+        assert record.confirmation_sha256 is None
+
+    # Fix the synced table metadata so the missing column now exists, then retry
+    # with the exact same confirmation request and idempotency key.
+    with client.app.state.session_factory() as db:
+        connection = _connection(db, space, "postgresql")
+        _register(
+            db,
+            connection,
+            "public",
+            "fiction_orders",
+            [
+                {"name": "order_code", "physical_type": "VARCHAR", "comment": ""},
+                {"name": "extra_col", "physical_type": "VARCHAR", "comment": ""},
+            ],
+        )
+        db.commit()
+
+    retried = confirm(client, space, p, idempotency_key=retry_key)
+    assert retried.status_code == 200, retried.text
+    result = retried.json()
+    assert result["written_count"] == p["proposal_summary"]["create"]
+    assert result["issues"] == []
+    assert confirm(client, space, p, idempotency_key=retry_key).json() == result
+    created = session(client, space, result["session_id"])
+    assert len(created["draft"]["object_types"]) == 1
+    assert len(created["draft"]["mappings"]) == 1
+
