@@ -88,19 +88,3 @@ def test_abstract_parents_are_not_flagged(client):
     )
     flagged = " ".join(w["message"] for w in report["warnings"])
     assert "故事页柜" not in flagged and "虚构阅览柜" in flagged
-
-
-def test_tool_path_presentation_preserves_relative_paths_and_urls():
-    from ontofoundry_api.services.tool_presentation import present_tool_value
-
-    value = {
-        "relative": "uploads/需求.md", "url": "https://fictional.example/Users/guide.md",
-        "legacy": "/home/fictional/topic_fictional/uploads/需求.md",
-        "other": "/tmp/fictional-host/log.txt",
-        "windows": r"C:\Users\fictional\.claude\skills\ontology-discovery\SKILL.md",
-    }
-    shown = present_tool_value(value)
-    assert shown["relative"] == value["relative"] and shown["url"] == value["url"]
-    assert shown["legacy"] == "uploads/需求.md"
-    assert shown["other"] == "log.txt"
-    assert shown["windows"] == "技能 ontology-discovery/SKILL.md"

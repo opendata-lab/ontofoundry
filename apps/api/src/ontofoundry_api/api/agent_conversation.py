@@ -32,6 +32,7 @@ from ontofoundry_api.services.dataagent import (
     require_dataagent_configuration,
     session_client,
     split_turn_prompt,
+    to_run_status,
 )
 from ontofoundry_api.services.errors import ConflictError
 from ontofoundry_api.services.instance_store import require_open_session
@@ -40,7 +41,6 @@ from ontofoundry_api.services.material_source import (
     material_source_path,
 )
 from ontofoundry_api.services.material_types import material_media_type
-from ontofoundry_api.services.run_status import to_run_status
 from ontofoundry_api.services.sessions import get_modeling_session
 
 logger = logging.getLogger(__name__)

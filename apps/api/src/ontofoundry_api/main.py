@@ -25,7 +25,6 @@ from ontofoundry_api.api import (
     metrics,
     ontology,
     ontology_gateway,
-    proposals,
     sessions,
     workspaces,
 )
@@ -233,7 +232,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(ontology.directory_router)
     app.include_router(sessions.router)
     app.include_router(metrics.router)
-    app.include_router(proposals.router)
     app.include_router(materials.router)
     app.include_router(imports.router)
     app.include_router(exports.router)

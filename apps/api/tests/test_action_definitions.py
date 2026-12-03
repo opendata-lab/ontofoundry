@@ -11,14 +11,18 @@ from uuid import UUID, uuid4
 
 import pytest
 from pydantic import ValidationError
-from test_modeling import ROOT, create_session, mcp_request, publish, save
-from test_t4_proposal_decisions import create, seed_batch
+from test_instance_store import accept_all, create
+from test_modeling import ROOT, create_session, mcp_request, publish
 
 from ontofoundry_api.adapters.base import ExportContext, ImportContext
 from ontofoundry_api.adapters.native.importer import resolve_material_evidence
 from ontofoundry_api.adapters.native.package import NativePackageAdapter
 from ontofoundry_api.adapters.ossie.importer import OssieAdapter
-from ontofoundry_api.contracts.proposals import ProposalContractError, RunContext, parse_result
+from ontofoundry_api.contracts.proposals import (
+    ProposalContractError,
+    RunContext,
+    parse_result,
+)
 from ontofoundry_api.domain.core import (
     Action,
     ActionParameter,
@@ -26,7 +30,6 @@ from ontofoundry_api.domain.core import (
     CoreDraft,
     CreateObjectEffect,
     LinkType,
-    MaterialEvidence,
     ObjectType,
     Property,
     RemoveLinkEffect,
@@ -384,17 +387,7 @@ def test_proposal_rejects_wrong_kind_client_ref_and_supports_name_swap():
 def test_value_type_base_kind_sync_in_element_save_and_proposal_atomic_group(client):
     # 1. Seed a value_type + referencing action in a session.
     session = create_session(client)
-    batch = seed_batch(client, session, _work_order_proposal_fixture())
-    accept = client.post(
-        ROOT + f"/sessions/{session['id']}/proposal-decisions",
-        json={
-            "idempotency_key": "accept-all-actions-vt-1",
-            "expected_session_revision": session["revision"],
-            "decisions": [{"proposal_id": i["id"], "decision": "accept"} for i in batch["items"]],
-        },
-    )
-    assert accept.status_code == 200, accept.text
-    session = accept.json()["session"]
+    session, batch = accept_all(client, session, _work_order_proposal_fixture())
     vt = next(v for v in session["draft"]["value_types"] if v["name"] == "team_code")
     act = next(a for a in session["draft"]["actions"] if a["name"] == "dispatch_work_order")
 
@@ -412,13 +405,13 @@ def test_value_type_base_kind_sync_in_element_save_and_proposal_atomic_group(cli
         calculate_element_save(session["draft"], bad_edited, "value_type", vt["id"])
     assert exc_info.value.code == "ELEMENT_SCOPE_INVALID"
 
-    # 3. Proposal batch updating value_type.value_kind + action parameter groups into one atomic group
-    #    and supports both atomic accept and atomic back_to_pending.
+    # 3. Draft write updating value_type.value_kind + action parameter groups into one atomic group
+    #    and supports atomic undo of the whole group.
     vt_after = {k: v for k, v in vt.items() if k != "id"}
     vt_after["value_kind"] = "integer"
     act_after = deepcopy({k: v for k, v in act.items() if k != "id"})
     act_after["parameters"][0]["value_kind"] = "integer"
-    update_batch = seed_batch(
+    session, update_batch = accept_all(
         client,
         session,
         [
@@ -427,99 +420,16 @@ def test_value_type_base_kind_sync_in_element_save_and_proposal_atomic_group(cli
         ],
     )
     vt_item = next(i for i in update_batch["items"] if i["target_kind"] == "value_type")
-    act_item = next(i for i in update_batch["items"] if i["target_kind"] == "action")
-    assert vt_item["atomic_group_id"] is not None
-    assert vt_item["atomic_group_id"] == act_item["atomic_group_id"]
 
-    # Accepting only vt_item pulls in act_item atomically.
-    dec = client.post(
-        ROOT + f"/sessions/{session['id']}/proposal-decisions",
-        json={
-            "idempotency_key": "vt-action-atomic-accept",
-            "expected_session_revision": session["revision"],
-            "decisions": [{"proposal_id": vt_item["id"], "decision": "accept"}],
-        },
-    )
-    assert dec.status_code == 200, dec.text
-    assert {r["proposal_id"] for r in dec.json()["results"]} == {vt_item["id"], act_item["id"]}
-    session = dec.json()["session"]
-
-    # Undoing (back_to_pending) only vt_item pulls back act_item atomically.
+    # Undoing only vt_item pulls back the action update atomically.
     undo = client.post(
-        ROOT + f"/sessions/{session['id']}/proposal-decisions",
-        json={
-            "idempotency_key": "vt-action-atomic-undo",
-            "expected_session_revision": session["revision"],
-            "decisions": [{"proposal_id": vt_item["id"], "decision": "back_to_pending"}],
-        },
+        ROOT + f"/sessions/{session['id']}/unpublished-changes/{vt_item['id']}/undo",
+        json={"expected_session_revision": session["revision"]},
     )
     assert undo.status_code == 200, undo.text
-    assert {r["proposal_id"] for r in undo.json()["results"]} == {vt_item["id"], act_item["id"]}
+    assert {t["target_id"] for t in undo.json()["undone_targets"]} == {vt["id"], act["id"]}
     restored = undo.json()["session"]["draft"]
     assert next(a for a in restored["actions"] if a["id"] == act["id"])["parameters"][0]["value_kind"] == "string"
-
-
-def test_review_locks_parameters_effects_and_computes_server_side_action_diff(client):
-    session = create_session(client)
-    batch = seed_batch(client, session, _work_order_proposal_fixture())
-    accept = client.post(
-        ROOT + f"/sessions/{session['id']}/proposal-decisions",
-        json={
-            "idempotency_key": "accept-for-review-diff",
-            "expected_session_revision": session["revision"],
-            "decisions": [{"proposal_id": i["id"], "decision": "accept"} for i in batch["items"]],
-        },
-    )
-    assert accept.status_code == 200, accept.text
-    session = accept.json()["session"]
-    act = next(a for a in session["draft"]["actions"] if a["name"] == "dispatch_work_order")
-    wo = next(o for o in session["draft"]["object_types"] if o["name"] == "work_order")
-
-    # Propose an update that adds a new effect + changes description, while the submitter
-    # intentionally omits `effects` from `field_changes`.
-    act_after = deepcopy({k: v for k, v in act.items() if k != "id"})
-    act_after["description"] = "新派单说明"
-    act_after["effects"].append(
-        {"kind": "create_object", "object_type_id": wo["id"], "description": "顺带记录工单日志"}
-    )
-    update_batch = seed_batch(
-        client,
-        session,
-        [
-            {
-                "operation": "update",
-                "target_kind": "action",
-                "target_id": act["id"],
-                "after": act_after,
-                "field_changes": [{"path": "description", "before": act["description"], "after": "新派单说明"}],
-            }
-        ],
-    )
-    item = update_batch["items"][0]
-    changed_paths = {fc["path"] for fc in item["field_changes"]}
-    assert "effects" in changed_paths
-    assert "description" in changed_paths
-
-    # Inline revision during review locks `parameters` and `effects`, while allowing `display_name`.
-    for locked_field, value in (("parameters", []), ("effects", [])):
-        resp = client.patch(
-            ROOT + f"/sessions/{session['id']}/proposals/{item['id']}/after",
-            json={
-                "fields": {locked_field: value},
-                "expected_session_revision": session["revision"],
-            },
-        )
-        assert resp.status_code == 422
-        assert resp.json()["error"]["code"] == "FIELD_NOT_EDITABLE"
-
-    ok = client.patch(
-        ROOT + f"/sessions/{session['id']}/proposals/{item['id']}/after",
-        json={
-            "fields": {"display_name": "工单派发"},
-            "expected_session_revision": session["revision"],
-        },
-    )
-    assert ok.status_code == 200, ok.text
 
 
 def test_end_to_end_acceptance_fixture_reads_mcp_ossie_and_native_package(client):
@@ -542,17 +452,7 @@ def test_end_to_end_acceptance_fixture_reads_mcp_ossie_and_native_package(client
 
     # 1. Submit fixed proposal fixture, accept all, publish.
     session = create_session(client)
-    batch = seed_batch(client, session, _work_order_proposal_fixture(evidence=evidence))
-    dec = client.post(
-        ROOT + f"/sessions/{session['id']}/proposal-decisions",
-        json={
-            "idempotency_key": "e2e-accept-work-order-actions",
-            "expected_session_revision": session["revision"],
-            "decisions": [{"proposal_id": i["id"], "decision": "accept"} for i in batch["items"]],
-        },
-    )
-    assert dec.status_code == 200, dec.text
-    session = dec.json()["session"]
+    session, batch = accept_all(client, session, _work_order_proposal_fixture(evidence=evidence))
     pub = publish(client, session)
     assert pub.status_code == 200, pub.text
     version = pub.json()["version"]
@@ -763,30 +663,21 @@ def test_global_only_action_model_refused_by_ossie_and_roundtrips_native_package
 
 def test_deleting_referenced_elements_rejected_unless_action_deleted_or_rebound(client):
     session = create_session(client)
-    batch = seed_batch(client, session, _work_order_proposal_fixture())
-    accept = client.post(
-        ROOT + f"/sessions/{session['id']}/proposal-decisions",
-        json={
-            "idempotency_key": "accept-for-delete-ref-test",
-            "expected_session_revision": session["revision"],
-            "decisions": [{"proposal_id": i["id"], "decision": "accept"} for i in batch["items"]],
-        },
-    )
-    assert accept.status_code == 200, accept.text
-    draft = accept.json()["session"]["draft"]
+    session, batch = accept_all(client, session, _work_order_proposal_fixture())
+    draft = session["draft"]
     ctx = RunContext(
         workspace_id=draft["workspace_id"],
         session_id=session["id"],
         run_token="tok-del",
         base_version_id=None,
         base_version_sha256="0" * 64,
-        source_session_revision=accept.json()["session"]["revision"],
+        source_session_revision=session["revision"],
         source_draft_sha256="0" * 64,
         draft=draft,
     )
     wo = next(o for o in draft["object_types"] if o["name"] == "work_order")
     status_prop = next(p for p in draft["properties"] if p["name"] == "status")
-    link = next(l for l in draft["link_types"] if l["name"] == "handled_by")
+    link = next(item for item in draft["link_types"] if item["name"] == "handled_by")
     vt = next(v for v in draft["value_types"] if v["name"] == "team_code")
     dispatch = next(a for a in draft["actions"] if a["name"] == "dispatch_work_order")
 
@@ -852,19 +743,11 @@ def test_public_mcp_get_ontology_strips_action_evidence(client):
         "quote": "内部制度文本不应暴露给公开访客。",
     }
     session = create_session(client)
-    batch = seed_batch(client, session, _work_order_proposal_fixture(evidence=evidence))
-    dec = client.post(
-        ROOT + f"/sessions/{session['id']}/proposal-decisions",
-        json={
-            "idempotency_key": "accept-public-mcp-evidence",
-            "expected_session_revision": session["revision"],
-            "decisions": [{"proposal_id": i["id"], "decision": "accept"} for i in batch["items"]],
-        },
-    )
-    assert dec.status_code == 200, dec.text
-    pub = publish(client, dec.json()["session"])
+    session, batch = accept_all(client, session, _work_order_proposal_fixture(evidence=evidence))
+    # applied into session
+    pub = publish(client, session)
     assert pub.status_code == 200, pub.text
-    dispatch = next(a for a in dec.json()["session"]["draft"]["actions"] if a["name"] == "dispatch_work_order")
+    dispatch = next(a for a in session["draft"]["actions"] if a["name"] == "dispatch_work_order")
 
     # Call MCP with a token that has ontology:read only (no instances:read permission).
     from ontofoundry_api.api.auth import Principal, mcp_principal
@@ -896,17 +779,7 @@ def test_public_mcp_get_ontology_strips_action_evidence(client):
 
 def test_value_type_element_save_rejects_adding_or_deleting_actions(client):
     session = create_session(client)
-    batch = seed_batch(client, session, _work_order_proposal_fixture())
-    accept = client.post(
-        ROOT + f"/sessions/{session['id']}/proposal-decisions",
-        json={
-            "idempotency_key": "accept-for-vt-save-boundary",
-            "expected_session_revision": session["revision"],
-            "decisions": [{"proposal_id": i["id"], "decision": "accept"} for i in batch["items"]],
-        },
-    )
-    assert accept.status_code == 200, accept.text
-    session = accept.json()["session"]
+    session, batch = accept_all(client, session, _work_order_proposal_fixture())
     vt = next(v for v in session["draft"]["value_types"] if v["name"] == "team_code")
     act = next(a for a in session["draft"]["actions"] if a["name"] == "dispatch_work_order")
 
@@ -1063,17 +936,7 @@ def test_action_json_size_limit_and_mcp_evidence_paging(client):
             },
         ),
     ]
-    batch = seed_batch(client, session, items)
-    dec = client.post(
-        ROOT + f"/sessions/{session['id']}/proposal-decisions",
-        json={
-            "idempotency_key": "accept-large-action",
-            "expected_session_revision": session["revision"],
-            "decisions": [{"proposal_id": i["id"], "decision": "accept"} for i in batch["items"]],
-        },
-    )
-    assert dec.status_code == 200, dec.text
-    session = dec.json()["session"]
+    session, batch = accept_all(client, session, items)
     big_act = next(a for a in session["draft"]["actions"] if a["name"] == "large_valid_action")
     def_size = len(
         json.dumps(
@@ -1245,17 +1108,8 @@ def test_version_diff_impacts_action_on_referenced_property_link_and_value_type(
     from ontofoundry_api.services.version_diff import compare_snapshots
 
     session = create_session(client)
-    batch = seed_batch(client, session, _work_order_proposal_fixture())
-    accept = client.post(
-        ROOT + f"/sessions/{session['id']}/proposal-decisions",
-        json={
-            "idempotency_key": "accept-for-version-diff-action",
-            "expected_session_revision": session["revision"],
-            "decisions": [{"proposal_id": i["id"], "decision": "accept"} for i in batch["items"]],
-        },
-    )
-    assert accept.status_code == 200, accept.text
-    left = accept.json()["session"]["draft"]
+    session, batch = accept_all(client, session, _work_order_proposal_fixture())
+    left = session["draft"]
     dispatch = next(a for a in left["actions"] if a["name"] == "dispatch_work_order")
 
     # 1. Changing referenced property on another object (maintenance_team.pending_count)
@@ -1266,7 +1120,7 @@ def test_version_diff_impacts_action_on_referenced_property_link_and_value_type(
 
     # 2. Changing referenced link_type
     right_link = deepcopy(left)
-    next(l for l in right_link["link_types"] if l["name"] == "handled_by")["description"] = "新关系说明"
+    next(item for item in right_link["link_types"] if item["name"] == "handled_by")["description"] = "新关系说明"
     diff_link = compare_snapshots(left, right_link)
     assert any(i["kind"] == "action" and i["id"] == dispatch["id"] for i in diff_link["impacts"])
 
@@ -1275,46 +1129,6 @@ def test_version_diff_impacts_action_on_referenced_property_link_and_value_type(
     next(v for v in right_vt["value_types"] if v["name"] == "team_code")["description"] = "新编码规范"
     diff_vt = compare_snapshots(left, right_vt)
     assert any(i["kind"] == "action" and i["id"] == dispatch["id"] for i in diff_vt["impacts"])
-
-
-def test_action_proposal_drops_submitter_field_changes_for_create_update_delete(client):
-    """Reproduces Codex P3 #8: create/update/delete action proposals drop submitter field_changes at parse time."""
-    session = create_session(client)
-    fixture = _work_order_proposal_fixture()
-    # Attach bogus submitter field_changes onto the create action proposal.
-    for item in fixture:
-        if item.get("client_ref") == "act_dispatch":
-            item["field_changes"] = [{"path": "effects", "before": None, "after": []}]
-    batch = seed_batch(client, session, fixture)
-    create_item = next(i for i in batch["items"] if i["target_kind"] == "action" and i["display_name"] == "派单")
-    assert create_item["field_changes"] == []
-
-    # Accept all, then submit a delete action proposal with bogus submitter field_changes.
-    dec = client.post(
-        ROOT + f"/sessions/{session['id']}/proposal-decisions",
-        json={
-            "idempotency_key": "accept-for-drop-fc",
-            "expected_session_revision": session["revision"],
-            "decisions": [{"proposal_id": i["id"], "decision": "accept"} for i in batch["items"]],
-        },
-    )
-    assert dec.status_code == 200, dec.text
-    session = dec.json()["session"]
-    dispatch = next(a for a in session["draft"]["actions"] if a["name"] == "dispatch_work_order")
-
-    del_batch = seed_batch(
-        client,
-        session,
-        [
-            {
-                "operation": "delete",
-                "target_kind": "action",
-                "target_id": dispatch["id"],
-                "field_changes": [{"path": "description", "before": "伪造", "after": None}],
-            }
-        ],
-    )
-    assert del_batch["items"][0]["field_changes"] == []
 
 
 def test_mcp_action_backslash_heavy_evidence_stays_under_256kib_wire_cap(client):
@@ -1340,7 +1154,7 @@ def test_mcp_action_backslash_heavy_evidence_stays_under_256kib_wire_cap(client)
         }
         for i in range(1, 41)
     ]
-    batch = seed_batch(
+    session, batch = accept_all(
         client,
         session,
         [
@@ -1357,16 +1171,6 @@ def test_mcp_action_backslash_heavy_evidence_stays_under_256kib_wire_cap(client)
             )
         ],
     )
-    dec = client.post(
-        ROOT + f"/sessions/{session['id']}/proposal-decisions",
-        json={
-            "idempotency_key": "accept-backslash-action",
-            "expected_session_revision": session["revision"],
-            "decisions": [{"proposal_id": i["id"], "decision": "accept"} for i in batch["items"]],
-        },
-    )
-    assert dec.status_code == 200, dec.text
-    session = dec.json()["session"]
     act_id = next(a["id"] for a in session["draft"]["actions"] if a["name"] == "backslash_heavy_action")
     pub = publish(client, session)
     assert pub.status_code == 200, pub.text
@@ -1492,6 +1296,7 @@ def test_ossie_import_rejects_multiway_duplicate_and_absent_source_paths():
 def test_version_diff_skips_action_helper_without_actions_and_stays_linear(monkeypatch):
     """Reproduces Codex round-2 D: no-action diff must not call _action_references and must stay O(N)."""
     import time
+
     from ontofoundry_api.services import version_diff
 
     def _forbid(*args, **kwargs):
@@ -1557,7 +1362,7 @@ def test_mcp_property_with_40_evidence_reads_at_limit_1_like_main(client):
         for i in range(1, 41)
     ]
     session = create_session(client)
-    batch = seed_batch(
+    session, _ = accept_all(
         client,
         session,
         [
@@ -1575,16 +1380,6 @@ def test_mcp_property_with_40_evidence_reads_at_limit_1_like_main(client):
             ),
         ],
     )
-    dec = client.post(
-        ROOT + f"/sessions/{session['id']}/proposal-decisions",
-        json={
-            "idempotency_key": "accept-prop-40-ev",
-            "expected_session_revision": session["revision"],
-            "decisions": [{"proposal_id": i["id"], "decision": "accept"} for i in batch["items"]],
-        },
-    )
-    assert dec.status_code == 200, dec.text
-    session = dec.json()["session"]
     prop_id = next(p["id"] for p in session["draft"]["properties"] if p["name"] == "remark_text")
     pub = publish(client, session)
     assert pub.status_code == 200, pub.text
@@ -1767,7 +1562,7 @@ def test_mcp_large_64kb_action_with_two_evidence_stays_under_256kib_every_page(c
         for i in (1, 2)
     ]
     session = create_session(client)
-    batch = seed_batch(
+    session, batch = accept_all(
         client,
         session,
         [
@@ -1795,16 +1590,6 @@ def test_mcp_large_64kb_action_with_two_evidence_stays_under_256kib_every_page(c
             ),
         ],
     )
-    dec = client.post(
-        ROOT + f"/sessions/{session['id']}/proposal-decisions",
-        json={
-            "idempotency_key": "accept-64k-escaped-action",
-            "expected_session_revision": session["revision"],
-            "decisions": [{"proposal_id": i["id"], "decision": "accept"} for i in batch["items"]],
-        },
-    )
-    assert dec.status_code == 200, dec.text
-    session = dec.json()["session"]
     act = next(a for a in session["draft"]["actions"] if a["name"] == "near_limit_escaped_action")
     def_bytes = len(
         json.dumps(
@@ -1904,7 +1689,7 @@ def test_mcp_large_64kb_action_with_two_evidence_stays_under_256kib_every_page(c
         }
         for i in range(44)
     ]
-    batch2 = seed_batch(
+    s2, batch2 = accept_all(
         client,
         session2,
         [
@@ -1931,16 +1716,6 @@ def test_mcp_large_64kb_action_with_two_evidence_stays_under_256kib_every_page(c
             )
         ],
     )
-    dec2 = client.post(
-        ROOT + f"/sessions/{session2['id']}/proposal-decisions",
-        json={
-            "idempotency_key": "accept-tight-base-action",
-            "expected_session_revision": session2["revision"],
-            "decisions": [{"proposal_id": i["id"], "decision": "accept"} for i in batch2["items"]],
-        },
-    )
-    assert dec2.status_code == 200, dec2.text
-    s2 = dec2.json()["session"]
     tight_id = next(a["id"] for a in s2["draft"]["actions"] if a["name"] == "tight_base_action")
     pub2 = publish(client, s2)
     assert pub2.status_code == 200, pub2.text
@@ -2026,17 +1801,7 @@ def test_mcp_object_with_60_properties_and_60_actions_budgets_actions_from_remai
             for i in range(60)
         ],
     ]
-    batch = seed_batch(client, session, items)
-    dec = client.post(
-        ROOT + f"/sessions/{session['id']}/proposal-decisions",
-        json={
-            "idempotency_key": "accept-60-props-60-actions",
-            "expected_session_revision": session["revision"],
-            "decisions": [{"proposal_id": i["id"], "decision": "accept"} for i in batch["items"]],
-        },
-    )
-    assert dec.status_code == 200, dec.text
-    session = dec.json()["session"]
+    session, batch = accept_all(client, session, items)
     plain_id = next(o["id"] for o in session["draft"]["object_types"] if o["name"] == "plain_device")
     busy_id = next(o["id"] for o in session["draft"]["object_types"] if o["name"] == "heavy_work_order")
     pub = publish(client, session)
@@ -2252,7 +2017,7 @@ def test_ossie_core_fallback_rejects_normalized_collision_and_inline_ai_context_
 def test_mcp_global_action_enumeration_via_get_ontology_kinds_action(client):
     """Reproduces post-merge #6: generic query returns nothing from search_ontology, while get_ontology(kinds=['action']) lists global actions."""
     session = create_session(client)
-    batch = seed_batch(
+    session, batch = accept_all(
         client,
         session,
         [
@@ -2277,16 +2042,8 @@ def test_mcp_global_action_enumeration_via_get_ontology_kinds_action(client):
             ),
         ],
     )
-    dec = client.post(
-        ROOT + f"/sessions/{session['id']}/proposal-decisions",
-        json={
-            "idempotency_key": "accept-global-action-g6",
-            "expected_session_revision": session["revision"],
-            "decisions": [{"proposal_id": i["id"], "decision": "accept"} for i in batch["items"]],
-        },
-    )
-    assert dec.status_code == 200, dec.text
-    pub = publish(client, dec.json()["session"])
+    # applied into session
+    pub = publish(client, session)
     assert pub.status_code == 200, pub.text
 
     hits = _mcp(client, "search_ontology", {"query": "有哪些全局操作"})["structuredContent"]
@@ -2465,17 +2222,7 @@ def test_mcp_first_object_with_40_long_properties_and_action_stays_under_256kib(
             },
         ),
     ]
-    batch = seed_batch(client, session, items)
-    dec = client.post(
-        ROOT + f"/sessions/{session['id']}/proposal-decisions",
-        json={
-            "idempotency_key": "accept-40-props-1-action-boundary",
-            "expected_session_revision": session["revision"],
-            "decisions": [{"proposal_id": i["id"], "decision": "accept"} for i in batch["items"]],
-        },
-    )
-    assert dec.status_code == 200, dec.text
-    session = dec.json()["session"]
+    session, batch = accept_all(client, session, items)
     plain_id = next(
         o["id"] for o in session["draft"]["object_types"] if o["name"] == "plain_heavy_order"
     )
@@ -2601,7 +2348,7 @@ def test_mcp_batch_read_50_actions_with_40_evidence_sizes_proportionally_to_retu
         }
         for j in range(1, 41)
     ]
-    batch = seed_batch(
+    session, batch = accept_all(
         client,
         session,
         [
@@ -2620,16 +2367,6 @@ def test_mcp_batch_read_50_actions_with_40_evidence_sizes_proportionally_to_retu
             for i in range(50)
         ],
     )
-    dec = client.post(
-        ROOT + f"/sessions/{session['id']}/proposal-decisions",
-        json={
-            "idempotency_key": "accept-50x40-batch-actions",
-            "expected_session_revision": session["revision"],
-            "decisions": [{"proposal_id": i["id"], "decision": "accept"} for i in batch["items"]],
-        },
-    )
-    assert dec.status_code == 200, dec.text
-    session = dec.json()["session"]
     action_ids = [
         a["id"] for a in session["draft"]["actions"] if a["name"].startswith("batch_op_")
     ]
@@ -2695,7 +2432,7 @@ def test_mcp_action_with_uuid_request_id_and_default_reserve_stays_under_256kib(
     # Build a published action whose unsegmented gateway wire size sits right at ~262,132 B
     # for numeric id=1 (so a 36-char UUID id would cross 262,144 B if id weren't budgeted).
     session = create_session(client)
-    batch = seed_batch(
+    s, batch = accept_all(
         client,
         session,
         [
@@ -2723,16 +2460,6 @@ def test_mcp_action_with_uuid_request_id_and_default_reserve_stays_under_256kib(
             )
         ],
     )
-    dec = client.post(
-        ROOT + f"/sessions/{session['id']}/proposal-decisions",
-        json={
-            "idempotency_key": "accept-uuid-rid-action",
-            "expected_session_revision": session["revision"],
-            "decisions": [{"proposal_id": i["id"], "decision": "accept"} for i in batch["items"]],
-        },
-    )
-    assert dec.status_code == 200, dec.text
-    s = dec.json()["session"]
     act_id = next(
         a["id"] for a in s["draft"]["actions"] if a["name"] == "uuid_rid_near_limit_action"
     )
@@ -2771,7 +2498,7 @@ def test_mcp_stale_action_continuation_field_cursor_returns_cursor_invalid(clien
 
     session = create_session(client)
     long_desc = "工单语义说明" * 1000  # 6,000 Chinese chars (18,000 UTF-8 bytes > 12,000)
-    batch = seed_batch(
+    s, batch = accept_all(
         client,
         session,
         [
@@ -2808,16 +2535,6 @@ def test_mcp_stale_action_continuation_field_cursor_returns_cursor_invalid(clien
             ),
         ],
     )
-    dec = client.post(
-        ROOT + f"/sessions/{session['id']}/proposal-decisions",
-        json={
-            "idempotency_key": "accept-stale-cursor-case",
-            "expected_session_revision": session["revision"],
-            "decisions": [{"proposal_id": i["id"], "decision": "accept"} for i in batch["items"]],
-        },
-    )
-    assert dec.status_code == 200, dec.text
-    s = dec.json()["session"]
     obj_id = next(o["id"] for o in s["draft"]["object_types"] if o["name"] == "stale_cursor_order")
     pub = publish(client, s)
     assert pub.status_code == 200, pub.text
@@ -2982,17 +2699,7 @@ def test_mcp_action_object_last_resort_collection_trimming_keeps_every_page_unde
             },
         ),
     ]
-    batch = seed_batch(client, session, items)
-    dec = client.post(
-        ROOT + f"/sessions/{session['id']}/proposal-decisions",
-        json={
-            "idempotency_key": "accept-last-resort-trim-objects",
-            "expected_session_revision": session["revision"],
-            "decisions": [{"proposal_id": i["id"], "decision": "accept"} for i in batch["items"]],
-        },
-    )
-    assert dec.status_code == 200, dec.text
-    s = dec.json()["session"]
+    s, batch = accept_all(client, session, items)
     obj_p1_id = next(o["id"] for o in s["draft"]["object_types"] if o["name"] == "heavy_syn_order_p1")
     obj_p2_id = next(o["id"] for o in s["draft"]["object_types"] if o["name"] == "heavy_syn_order_p2")
     pub = publish(client, s)
@@ -3076,49 +2783,9 @@ def test_legacy_v05_draft_without_actions_key_reads_accepts_and_publishes_first_
         row.draft_sha256 = legacy_sha256
         db.commit()
 
-    # 1. Store and read the first-Action proposal batch through seed_batch's real GET endpoint.
+    # 1. Apply the first-Action draft writes directly onto the legacy v0.5 draft.
     legacy_session = {**session, "draft": deepcopy(legacy_draft)}
-    batch = seed_batch(client, legacy_session, _work_order_proposal_fixture())
-    by_ref = {item["client_ref"]: item for item in batch["items"]}
-    assert {"act_dispatch", "act_create_inspection"} <= set(by_ref)
-    assert by_ref["act_dispatch"]["acceptance_issues"] == []
-    assert by_ref["act_dispatch"]["source_diagnostics"] == []
-    assert by_ref["act_create_inspection"]["acceptance_issues"] == []
-    assert by_ref["act_create_inspection"]["source_diagnostics"] == []
-    expected_deps = {
-        by_ref[ref]["id"]
-        for ref in (
-            "obj_work_order",
-            "vt_team_code",
-            "prop_wo_status",
-            "link_wo_team",
-            "prop_team_pending",
-        )
-    }
-    assert expected_deps <= set(by_ref["act_dispatch"]["depends_on"])
-
-    # Read must not mutate the persisted v0.5 draft, its hash, or the session revision.
-    with client.app.state.session_factory() as db:
-        row = db.get(ModelingSessionRecord, session["id"])
-        assert "actions" not in row.draft_json
-        assert row.draft_json == legacy_draft
-        assert row.draft_sha256 == legacy_sha256
-        assert row.revision == original_revision
-
-    # 2. Accepting the batch writes the actions and preserves unrelated existing definitions.
-    accept = client.post(
-        ROOT + f"/sessions/{session['id']}/proposal-decisions",
-        json={
-            "idempotency_key": "legacy-v05-accept-first-actions",
-            "expected_session_revision": original_revision,
-            "decisions": [
-                {"proposal_id": item["id"], "decision": "accept"}
-                for item in batch["items"]
-            ],
-        },
-    )
-    assert accept.status_code == 200, accept.text
-    accepted_session = accept.json()["session"]
+    accepted_session, _ = accept_all(client, legacy_session, _work_order_proposal_fixture())
     assert accepted_session["revision"] == original_revision + 1
     assert {a["name"] for a in accepted_session["draft"]["actions"]} == {
         "dispatch_work_order",

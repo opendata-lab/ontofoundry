@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 from copy import deepcopy
 from pathlib import Path
-from uuid import UUID, uuid4, uuid5
+from uuid import UUID, uuid4
 
 from sqlalchemy import select, update
 
@@ -515,7 +515,6 @@ def confirm_import(db, settings, workspace_id, actor_id, adapter_id, import_id, 
             base_version_sha256=record.base_version_sha256,
             draft_json=base,
             draft_sha256=record.base_version_sha256,
-            material_ids=[record.material_id] if record.material_id else [],
         )
         db.add(session)
         db.flush()
@@ -538,78 +537,3 @@ def confirm_import(db, settings, workspace_id, actor_id, adapter_id, import_id, 
         db.rollback()
         raise
     return confirmed_view(db, record, write_result=write_result)
-
-
-# Temporary compatibility shim for legacy services/session_material_imports.py
-# until Track D (agent_conversation) and Phase 3 cleanup remove it.
-def store_import_batch(
-    db, settings, session, base, changes, *, batch_id, evidence, manifest, actor_id
-):
-    from ontofoundry_api.contracts.proposals import (
-        ParsedBatch,
-        ParsedItem,
-        group_items,
-        item_fingerprint,
-    )
-    from ontofoundry_api.domain.canonical import element_sha256
-    from ontofoundry_api.domain.evidence import check_material_evidence
-    from ontofoundry_api.domain.models import ElementKind
-    from ontofoundry_api.services.changes import check_proposal
-    from ontofoundry_api.services.element_diff import field_changes
-    from ontofoundry_api.services.proposals import store_batch
-
-    lookup = material_lookup(db, settings, session.workspace_id)
-    base_dump = CoreDraft.model_validate(base).model_dump(mode="json")
-    items = []
-    try:
-        for index, change in enumerate(changes):
-            collection = COLLECTIONS[ElementKind(change["target_kind"])]
-            after, before = change["after"], change["before"]
-            for entry in after.get("evidence", []):
-                if entry["kind"] == "material":
-                    check_material_evidence(entry, lookup, "导入证据")
-            target_evidence = (evidence or {}).get(change["target_id"], [])
-            for entry in target_evidence:
-                check_material_evidence(entry, lookup, "文件来源")
-            items.append(
-                ParsedItem(
-                    id=str(uuid5(UUID(batch_id), change["target_id"])),
-                    ordinal=index,
-                    client_ref=None,
-                    operation=change["operation"],
-                    target_kind=change["target_kind"],
-                    target_id=change["target_id"],
-                    expected_target_hash=element_sha256(before, collection=collection)
-                    if before
-                    else None,
-                    before=before,
-                    after=after,
-                    field_changes=field_changes(before, after) if before else [],
-                    evidence=target_evidence,
-                    reason="从文件导入，等待成员审阅",
-                    fingerprint=item_fingerprint(
-                        change["operation"], change["target_kind"], change["target_id"], after
-                    ),
-                )
-            )
-        group_items(base_dump, items, references_resolved=True)
-    except ValueError as error:
-        raise ServiceError(
-            "导入提案校验失败：" + str(error),
-            code="IMPORT_PROPOSAL_INVALID",
-            status_code=422,
-        ) from error
-    parsed = ParsedBatch(
-        batch_id, payload_sha256([batch_id, *[i.fingerprint for i in items]]), items
-    )
-    parsed.items = check_proposal(db, session.workspace_id, session, parsed.items, settings).items
-    return store_batch(
-        db,
-        workspace_id=session.workspace_id,
-        session_id=session.id,
-        task_id=None,
-        manifest=manifest,
-        parsed=parsed,
-        actor_id=actor_id,
-        actor_kind="import",
-    )

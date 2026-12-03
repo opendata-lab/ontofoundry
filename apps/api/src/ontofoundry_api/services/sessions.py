@@ -19,14 +19,14 @@ from ontofoundry_api.domain.core import CoreDraft
 from ontofoundry_api.domain.models import OntologyDraft
 from ontofoundry_api.domain.snapshot import draft_sha256, empty_snapshot
 from ontofoundry_api.services.element_diff import element_changes
-from ontofoundry_api.services.errors import ServiceError, SessionRequestError
+from ontofoundry_api.services.errors import NotFoundError, ServiceError, SessionRequestError
+from ontofoundry_api.services.instance_store import lock_workspace, require_open_session
 from ontofoundry_api.services.ontology_query import (
     _all_graph,
     current_version,
     snapshot_of,
     version_summary,
 )
-from ontofoundry_api.services.proposals import pending_summary, proposal_state
 from ontofoundry_api.services.publish_preview import (
     auto_merged,
     element_labels,
@@ -34,8 +34,25 @@ from ontofoundry_api.services.publish_preview import (
     three_way,
 )
 from ontofoundry_api.services.read_cache import session_reads, version_snapshots
-from ontofoundry_api.services.session_gate import lock_session, require_draft_edit
 from ontofoundry_api.services.workspaces import get_workspace, publish_draft
+
+
+def lock_session(db: Session, workspace_id: str, session_id: str, *, allow_abandoned: bool = False):
+    lock_workspace(db, workspace_id)
+    session = db.scalar(
+        select(ModelingSessionRecord)
+        .where(
+            ModelingSessionRecord.id == session_id,
+            ModelingSessionRecord.workspace_id == workspace_id,
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if session is None:
+        raise NotFoundError("会话不存在")
+    if not allow_abandoned:
+        require_open_session(session)
+    return session
 
 
 def get_modeling_session(db: Session, workspace_id: str, session_id: str):
@@ -68,8 +85,8 @@ def version_snapshot(db, workspace_id: str, version_id: str | None) -> dict:
 
 
 def session_response(db, item) -> dict:
-    """A session as the API returns it: data plus proposal summary and the
-    element-level changes relative to its base version."""
+    """A session as the API returns it: data plus element-level changes
+    relative to its base version."""
     data = session_data(item)
     data["import_source"] = import_source(db, item.workspace_id, item.id)
     key = _read_key(item)
@@ -80,20 +97,14 @@ def session_response(db, item) -> dict:
         except ValueError:  # an invalid draft field never blocks reading the session
             return []
 
-    def summary():
-        return pending_summary(db, item.workspace_id, item.id, item.draft_json)
-
     if key is None:
         changes = base_diff()
-        return {**data, **summary(), "base_diff": changes, "unpublished_change_count": len(changes)}
+        return {**data, "base_diff": changes, "unpublished_change_count": len(changes)}
     changes = session_reads.get(
         (*key, "base_diff", item.base_version_id, item.base_version_sha256), base_diff
     )
     return {
         **data,
-        **session_reads.get(
-            (*key, "pending", proposal_state(db, item.workspace_id, item.id)), summary
-        ),
         "base_diff": changes,
         "unpublished_change_count": len(changes),
     }
@@ -148,32 +159,7 @@ def session_data(item):
         "base_version_sha256": item.base_version_sha256,
         "draft_sha256": item.draft_sha256 or draft_sha256(draft),
         "draft": draft,
-        "material_ids": item.material_ids,
-        "table_scope": item.table_scope,
-        "linked_tables": item.linked_tables or [],
-        "mode": item.mode,
-        "task_status": item.task_status,
-        "task_detail": item.task_detail,
         "dataagent_topic_id": item.dataagent_topic_id,
-        "dataagent_task_id": (
-            item.dataagent_task_id
-            if item.task_status
-            in (
-                "submitting",
-                "queued",
-                "running",
-                "waiting_input",
-                "waiting_permission",
-            )
-            else None
-        ),
-        "dataagent_task_mode": item.dataagent_task_mode,
-        "dataagent_run_token": item.dataagent_run_token,
-        "uploaded_material_ids": item.uploaded_material_ids,
-        "last_result_task_id": item.last_result_task_id,
-        "result_state": item.result_state,
-        "result_warnings": item.result_warnings,
-        "result_claimed_at": item.result_claimed_at,
         "updated_at": item.updated_at,
         "abandoned_at": item.abandoned_at,
         "abandoned_by": item.abandoned_by,
@@ -198,12 +184,10 @@ def revise(db, item, revision, *, commit: bool = True, **values):
             mode="json"
         )
         values["draft_sha256"] = draft_sha256(values["draft_json"])
-    # Only a real change to the draft waits for the run and the review; saving
-    # materials or settings carries the draft along unchanged.
     if values.get("draft_sha256", item.draft_sha256) != item.draft_sha256 or (
         "base_version_id" in values and values["base_version_id"] != item.base_version_id
     ):
-        require_draft_edit(db, item)
+        require_open_session(item)
     if "base_version_id" in values:
         values["base_version_sha256"] = version_snapshot_sha256(
             db, item.workspace_id, values["base_version_id"]
@@ -284,32 +268,6 @@ def check_resolutions(conflicts: list[dict], resolutions: dict[str, Any]) -> Non
                 )
 
 
-def revised_material_bookkeeping(item, material_ids):
-    """Release unselected upload bookkeeping once no run is using it.
-
-    A terminal run's proposal batch keeps its own material manifest, so this
-    session-level copy only blocks deletion of documents the user unchecked.
-    """
-    from ontofoundry_api.services.session_gate import occupied
-
-    if occupied(item):
-        return {}
-    selected = set(material_ids)
-    values = {}
-    uploaded = item.uploaded_material_ids or []
-    if any(material_id not in selected for material_id in uploaded):
-        values["uploaded_material_ids"] = [
-            material_id for material_id in uploaded if material_id in selected
-        ]
-    manifest = item.run_manifest_json
-    if manifest:
-        materials = manifest.get("materials") or []
-        kept = [entry for entry in materials if entry.get("id") in selected]
-        if len(kept) != len(materials):
-            values["run_manifest_json"] = {**manifest, "materials": kept}
-    return values
-
-
 def resolve_merge(
     workspace_id: str,
     session_id: str,
@@ -320,7 +278,7 @@ def resolve_merge(
 ):
     space = get_workspace(db, workspace_id)
     item = lock_session(db, workspace_id, session_id)
-    require_draft_edit(db, item)
+    require_open_session(item)
     expected_current = body.expected_current_version_id
     revision = body.expected_session_revision
     if space.current_version_id != expected_current:
@@ -459,14 +417,9 @@ def sessions(
     workspace_id: str,
     db: Session,
 ):
-    # Polled while a run is live: never load the drafts.
     rows = db.scalars(
         select(ModelingSessionRecord)
-        .options(
-            defer(ModelingSessionRecord.draft_json),
-            defer(ModelingSessionRecord.candidates_json),
-            defer(ModelingSessionRecord.run_manifest_json),
-        )
+        .options(defer(ModelingSessionRecord.draft_json))
         .where(ModelingSessionRecord.workspace_id == workspace_id)
         .order_by(ModelingSessionRecord.updated_at.desc())
     ).all()
@@ -488,7 +441,6 @@ def sessions(
                 "title": r.title,
                 "import_source": sources.get(r.id),
                 "updated_at": r.updated_at,
-                "task_status": r.task_status,
                 "base_version_id": r.base_version_id,
                 # Both hashes are stored on every write, so this costs no
                 # draft read: the draft differs from the version it started from.
@@ -519,7 +471,6 @@ def create_session(
         workspace_id=workspace_id,
         created_by=user.id,
         title=body.title,
-        mode=body.mode,
         base_version_id=space.current_version_id,
         base_version_sha256=snapshot_sha256(draft),
         draft_json=draft,
@@ -531,8 +482,6 @@ def create_session(
 
 
 def personal_session(workspace_id: str, db: Session, user):
-    from ontofoundry_api.services.instance_store import lock_workspace
-
     space = lock_workspace(db, workspace_id)
 
     def existing():
@@ -550,7 +499,7 @@ def personal_session(workspace_id: str, db: Session, user):
         draft = version_snapshot(db, workspace_id, space.current_version_id)
         item = ModelingSessionRecord(
             id=str(uuid4()), workspace_id=workspace_id, created_by=user.id,
-            personal_owner_id=user.id, title="个人会话", mode="model",
+            personal_owner_id=user.id, title="个人会话",
             base_version_id=space.current_version_id,
             base_version_sha256=snapshot_sha256(draft), draft_json=draft,
             draft_sha256=snapshot_sha256(draft),
@@ -576,50 +525,10 @@ def save_session(
 ):
     item = lock_session(db, workspace_id, session_id)
     values = {}
-    if body.mode is not None and body.mode != item.mode:
-        if item.dataagent_topic_id:
-            raise ServiceError(
-                "会话已开始对话，模式不能再修改",
-                code="SESSION_MODE_LOCKED",
-                status_code=409,
-            )
-        values["mode"] = body.mode
     if body.title is not None:
         values["title"] = body.title
-    if body.material_ids is not None:
-        from ontofoundry_api.db_models import MaterialRecord
-
-        for material_id in body.material_ids:
-            material = db.get(MaterialRecord, material_id)
-            if not material or material.workspace_id != workspace_id:
-                raise SessionRequestError(422, "材料不属于当前空间")
-        values["material_ids"] = body.material_ids
-        values.update(revised_material_bookkeeping(item, body.material_ids))
-    if body.table_scope is not None or body.linked_tables is not None:
-        from ontofoundry_api.services.dataset_sources import linked_table_details
-
-        scope = body.table_scope or "selected"
-        linked = (
-            [t.model_dump() for t in body.linked_tables]
-            if body.linked_tables is not None
-            else item.linked_tables or []
-        )
-        if scope == "all":
-            linked = []
-        else:
-            linked_table_details(db, workspace_id, linked)
-        values.update(table_scope=scope, linked_tables=linked)
     result = revise(db, item, body.revision, **values)
     return result
-
-
-def validate_session(
-    workspace_id: str,
-    session_id: str,
-    db: Session,
-):
-    item = get_modeling_session(db, workspace_id, session_id)
-    return validate_draft(item.draft_json, get_workspace(db, workspace_id))
 
 
 def _merged_definition_issue_entries(db, workspace_id, current_version_id, model) -> list[dict[str, str]]:
@@ -697,7 +606,7 @@ def publish_session(
     )
     if not item:
         raise ServiceError("建模会话不存在", code="SESSION_NOT_FOUND", status_code=404)
-    require_draft_edit(db, item)
+    require_open_session(item)
     if (
         body.expected_merged_snapshot_sha256 is None
         or "expected_current_version_id" not in body.model_fields_set
@@ -809,7 +718,6 @@ def publish_session(
             session_id=session_id,
             commit=False,
         )
-        item.human_batch_id = None
         item.base_version_id = version.id
         item.base_version_sha256 = snapshot_sha256(final_draft)
         # The session continues from exactly what was published: same
@@ -817,8 +725,6 @@ def publish_session(
         item.draft_json = final_draft
         item.draft_sha256 = item.base_version_sha256
         item.revision += 1
-        # Everything decided so far is now part of a version: closed (§4.4).
-        item.published_revision = item.revision
         item.updated_at = utc_now()
         _record_draft_diffs(
             db,
@@ -1008,7 +914,7 @@ def preview_definition(
     """Exactly what publishing now would produce: the B/L/D merge of base,
     latest and draft, validated and compiled, with the values publish checks."""
     item = lock_session(db, workspace_id, session_id)
-    require_draft_edit(db, item)
+    require_open_session(item)
     if item.revision != body.session_revision:
         raise ServiceError(
             "草稿已更新，请重新预览", code="SESSION_REVISION_CHANGED", status_code=409

@@ -100,14 +100,73 @@ from ontofoundry_api.services.join_validation import (
     validate_source_columns,
 )
 from ontofoundry_api.services.materials_lookup import material_lookup
-from ontofoundry_api.services.proposal_apply import (
-    _evidence as check_batch_evidence,
-)
-from ontofoundry_api.services.proposal_apply import (
-    _no_required_rules,
-    _unfold_groups,
-)
-from ontofoundry_api.services.session_gate import lock_session
+from ontofoundry_api.services.sessions import lock_session
+
+
+def _unfold_groups(items: list[ParsedItem]) -> None:
+    """Restore mutual edges folded into atomic_group_id so re-grouping finds the same groups."""
+    groups: dict[str, set[str]] = {}
+    for item in items:
+        if item.atomic_group_id:
+            groups.setdefault(item.atomic_group_id, set()).add(item.id)
+    for item in items:
+        peers = groups.get(item.atomic_group_id, set()) - {item.id}
+        if peers:
+            item.depends_on = sorted({*item.depends_on, *peers})
+
+
+def check_batch_evidence(db, workspace_id, before, candidate, items, lookup) -> None:
+    owners: dict[str, str] = {}
+    for snapshot in (before, candidate):
+        seen: dict[str, str] = {}
+        for collection in PROPOSAL_COLLECTIONS.values():
+            for element in snapshot.get(collection, []):
+                owner = element["id"]
+                for evidence in element.get("evidence", []):
+                    identity = evidence["id"]
+                    if identity in seen or (identity in owners and owners[identity] != owner):
+                        raise EvidenceError("EVIDENCE_ID_DUPLICATE", "证据 UUID 不能重复或转移归属")
+                    seen[identity] = owner
+                    owners[identity] = owner
+    for item in items:
+        for evidence in [*item.evidence, *((item.after or {}).get("evidence", []))]:
+            identity = evidence["id"]
+            if identity in owners and owners[identity] != item.target_id:
+                raise EvidenceError("EVIDENCE_ID_DUPLICATE", "同一批内的证据 UUID 不能复用于其他目标")
+            owners[identity] = item.target_id
+            collision = db.get(InstanceEvidenceRecord, identity)
+            if collision and (
+                collision.workspace_id != workspace_id
+                or collision.owner_id != item.target_id
+                or item.target_kind not in INSTANCE_KINDS
+                or collision.owner_kind != instance_store.OWNERS[item.target_kind]
+            ):
+                raise EvidenceError("EVIDENCE_ID_DUPLICATE", "证据 UUID 不能转移到其他实例")
+            if evidence["kind"] == "material":
+                check_material_evidence(evidence, lookup, "证据")
+
+
+def _no_required_rules(model: OntologyDraft, items: list[ParsedItem]) -> None:
+    """Reject a new or changed rule that only enforces a property being non-empty."""
+    from ontofoundry_api.domain.rule_evaluation import only_says_required, rule_label
+
+    rules = {str(r.id): r for r in model.rules}
+    culprits: dict[str, list[str]] = {}
+    for item in items:
+        rule = rules.get(item.target_id) if item.target_kind == "rule" and item.after is not None else None
+        if rule is not None and (names := only_says_required(model, rule)):
+            culprits[item.target_id] = [
+                f"规则 {rule_label(rule)}（{rule.expression}）只要求 {'、'.join(names)} 不为空："
+                "是否必填在属性上设置，不写成规则"
+            ]
+    if culprits:
+        issues = [m for found in culprits.values() for m in found]
+        raise ServiceError(
+            "候选图校验未通过：" + "；".join(issues),
+            code="VALIDATION_FAILED",
+            status_code=422,
+            details={"issues": issues, "culprits": culprits},
+        )
 
 DRAFT_UNDO_CUTOFF_NAME = "draft_undo"
 SESSION_UNDO_CUTOFF_PREFIX = "session_undo:"

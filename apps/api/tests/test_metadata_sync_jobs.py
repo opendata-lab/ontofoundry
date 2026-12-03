@@ -324,12 +324,7 @@ def test_doris_unique_and_aggregate_models_report_primary_keys_while_duplicate_d
         engine.dispose()
 
 
-def test_doris_sync_job_persists_unique_and_aggregate_keys_to_modeling_input(client, tmp_path, monkeypatch):
-    import json
-
-    from ontofoundry_api.services.dataset_sources import linked_table_details
-    from ontofoundry_api.services.modeling_input import linked_tables_payload
-
+def test_doris_sync_job_persists_unique_and_aggregate_keys_in_snapshot(client, tmp_path, monkeypatch):
     engine = _doris_engine(
         tmp_path / "doris_sync.db",
         [
@@ -378,19 +373,11 @@ def test_doris_sync_job_persists_unique_and_aggregate_keys_to_modeling_input(cli
         assert job["state"] == "succeeded" and job["available"] == 3
 
         with client.app.state.session_factory() as db:
-            details = linked_table_details(
-                db,
-                str(DEMO_WORKSPACE_ID),
-                [
-                    {"connection_id": connection_id, "schema_name": "fiction_dw", "table_name": name}
-                    for name in ("uniq_stores", "agg_sales", "dup_logs")
-                ],
-            )
-        _, payload_bytes = linked_tables_payload(details)
-        payload = {t["table_name"]: t for t in json.loads(payload_bytes)["tables"]}
-        assert payload["uniq_stores"]["primary_key"] == ["store_id"]
-        assert payload["agg_sales"]["primary_key"] == ["stat_date"]
-        assert payload["dup_logs"]["primary_key"] == []
+            snapshot = db.get(MetadataSnapshotRecord, (connection_id, "fiction_dw"))
+            tables = {t["name"]: t for t in snapshot.snapshot_json["tables"]}
+        assert tables["uniq_stores"]["primary_key"] == ["store_id"]
+        assert tables["agg_sales"]["primary_key"] == ["stat_date"]
+        assert tables["dup_logs"]["primary_key"] == []
     finally:
         engine.dispose()
 

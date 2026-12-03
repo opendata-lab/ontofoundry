@@ -10,7 +10,6 @@ from ontofoundry_api.db_models import (
     MetadataSyncJobRecord,
     ModelingSessionRecord,
     OntologyVersionRecord,
-    ProposalItemRecord,
     WorkspaceRecord,
 )
 from ontofoundry_api.services.errors import (
@@ -49,24 +48,10 @@ def connection_references(db, workspace_id, connection_id):
         ModelingSessionRecord.workspace_id == workspace_id,
         ModelingSessionRecord.abandoned_at.is_(None),
     ).order_by(ModelingSessionRecord.id)).all()
-    titles = {session.id: session.title for session in sessions}
     for session in sessions:
         # Drafts carry the whole model; published datasets are reported once above,
         # so a session only adds what it introduced and has not published.
         datasets(session.draft_json, session.title, published)
-
-    for proposal in db.scalars(select(ProposalItemRecord).where(
-        ProposalItemRecord.workspace_id == workspace_id,
-        ProposalItemRecord.session_id.in_(titles),
-        ProposalItemRecord.target_kind == "dataset",
-        ProposalItemRecord.status == "pending",
-    ).order_by(ProposalItemRecord.id)):
-        dataset = proposal.after_json or proposal.before_json or {}
-        if dataset.get("connection_id") == connection_id:
-            references.append(ConnectionReference(
-                type="dataset_proposal", name=dataset.get("display_name") or dataset["name"],
-                location=titles[proposal.session_id],
-            ))
     return references
 
 

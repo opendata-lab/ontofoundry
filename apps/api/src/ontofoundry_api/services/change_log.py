@@ -27,22 +27,6 @@ DRAFT_ACTIONS = frozenset({"added", "updated", "removed"})
 VERSION_ACTIONS = frozenset({"published"})
 
 
-def proposal_snapshot(
-    *,
-    status: str,
-    operation: str,
-    before: dict[str, Any] | None,
-    after: dict[str, Any] | None,
-) -> dict[str, Any]:
-    """Canonical proposal-layer snapshot captured in change_events."""
-    return {
-        "status": status,
-        "operation": operation,
-        "before": deepcopy(before),
-        "after": deepcopy(after),
-    }
-
-
 def _next_seq(db: Session, session_id: str) -> int:
     pending_max = max(
         (
@@ -124,44 +108,6 @@ def append_event(
     )
     db.add(record)
     return record
-
-
-def record_proposal_event(
-    db: Session,
-    *,
-    workspace_id: str,
-    session_id: str,
-    actor_id: str,
-    actor_kind: ActorKind,
-    action: ChangeAction,
-    target_kind: str,
-    target_id: str,
-    proposal_id: str,
-    batch_id: str,
-    before: dict[str, Any] | None,
-    after: dict[str, Any] | None,
-    run_token: str | None = None,
-    cause_id: str | None = None,
-    at: datetime | None = None,
-) -> ChangeEventRecord:
-    return append_event(
-        db,
-        workspace_id=workspace_id,
-        session_id=session_id,
-        actor_id=actor_id,
-        actor_kind=actor_kind,
-        run_token=run_token,
-        subject="proposal",
-        action=action,
-        target_kind=target_kind,
-        target_id=target_id,
-        proposal_id=proposal_id,
-        batch_id=batch_id,
-        before=before,
-        after=after,
-        cause_id=cause_id,
-        at=at,
-    )
 
 
 def record_draft_event(

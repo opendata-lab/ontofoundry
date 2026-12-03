@@ -6,9 +6,8 @@ session, and instances stored before this rule are not hidden."""
 from uuid import uuid4
 
 import pytest
-from test_instance_store import accept_all
+from test_instance_store import accept_all, create
 from test_modeling import ONTOLOGY, create_session, publish, save
-from test_t4_proposal_decisions import create, decide, seed_batch
 
 from ontofoundry_api.domain.core import CoreDraft
 from ontofoundry_api.domain.instance_validation import value_issues
@@ -82,7 +81,7 @@ def test_database_reads_still_accept_decimals_carried_as_text():
     assert value_issues(model, type_id, {"member_no": "42", "balance": "12.50"}, "row") == []
 
 
-def test_a_proposal_may_say_text_but_accepting_needs_a_number(client):
+def test_draft_write_reports_text_number_issue_and_publish_blocks_until_fixed(client):
     session = create_session(client)
     customer = next(o for o in session["draft"]["object_types"] if o["name"] == "customer")
     session["draft"]["properties"].append({"id": str(uuid4()), "owner_type_id": customer["id"],
@@ -93,14 +92,24 @@ def test_a_proposal_may_say_text_but_accepting_needs_a_number(client):
         return create("c-" + uuid4().hex[:6], "material_object",
                       {"type_id": customer["id"], "values": {"label": "月湾客户", "visits": visits}, "evidence": []})
 
-    batch = seed_batch(client, session, [fact("42")])  # the proposal itself is fine
-    response = decide(client, session, [(batch["items"][0]["id"], "accept")])
-    assert response.status_code >= 400
-    assert "到店次数（visits）必须是整数，不能写成文本 '42'" in response.text
+    session, bad = accept_all(client, session, [fact("42")])
+    assert any("到店次数（visits）必须是整数，不能写成文本 '42'" in i["message"] for i in bad["issues"])
+    blocked = publish(client, session)
+    assert blocked.status_code == 409 and blocked.json()["error"]["code"] == "INSTANCE_REFERENCES_BLOCK_PUBLISH"
 
-    rejected = decide(client, session, [(batch["items"][0]["id"], "reject")])
-    assert rejected.status_code == 200, rejected.text
-    session, _ = accept_all(client, rejected.json()["session"], [fact(42)])
+    # Fix the value in place and publish cleanly.
+    target_id = bad["items"][0]["target_id"]
+    session, fixed = accept_all(
+        client,
+        session,
+        [{
+            "operation": "update",
+            "target_kind": "material_object",
+            "target_id": target_id,
+            "after": {"type_id": customer["id"], "values": {"label": "月湾客户", "visits": 42}, "evidence": []},
+        }],
+    )
+    assert fixed["issues"] == []
     published = publish(client, session)
     assert published.status_code == 200, published.text
     values = [o["values"].get("visits") for o in client.get(ONTOLOGY + "/objects").json()["items"]]

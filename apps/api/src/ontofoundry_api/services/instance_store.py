@@ -385,14 +385,8 @@ def write(
                 )
             except ValueError as exc:
                 raise ServiceError(str(exc), code="VALIDATION_FAILED", status_code=422) from exc
-        state = "staged" if draft_mode else state or state_for(
-            effective,
-            published_model(db, workspace_id),
-            kind,
-            after,
-            objects,
-            {i["target_id"] for i in current["items"] if i["state"] == "active"},
-        )
+        # Unpublished session instances always stay staged until publish (AI-11 / MM-01).
+        state = "staged" if draft_mode else state or ("staged" if session_id is not None else "active")
     else:
         state = "deleted"
     if draft_mode:
@@ -522,31 +516,6 @@ def published_model(db, workspace_id):
 
         return read_context(version).draft
     return OntologyDraft.model_validate(empty_snapshot(workspace_id))
-
-
-def state_for(model, published, kind, element, objects, active_ids):
-    """New/changed interpreting definitions, including link ends, stay staged."""
-    try:
-        relevant = (
-            [element]
-            if kind == "material_object"
-            else [objects[element["source_id"]], objects[element["target_id"]]]
-        )
-        validate_instances(
-            published, relevant, [] if kind == "material_object" else [element]
-        )
-        if interpretation(model, kind, element, objects) != interpretation(
-            published, kind, element, objects
-        ):
-            return "staged"
-        if (
-            kind == "material_link"
-            and not {element["source_id"], element["target_id"]} <= active_ids
-        ):
-            return "staged"
-        return "active"
-    except (ValueError, KeyError):
-        return "staged"
 
 
 def visible(db, workspace_id, model):
@@ -897,12 +866,6 @@ def abandon(db, workspace_id, session_id, actor):
         db.delete(pending)
     session.abandoned_at, session.abandoned_by = utc_now(), actor
     session.personal_owner_id = None
-    session.dataagent_run_token = None
-    session.task_status, session.result_state = "cancelled", "failed_permanent"
-    session.run_manifest_json = {
-        **(session.run_manifest_json or {}),
-        "invalidated": "SESSION_ABANDONED",
-    }
     session.revision += 1
     db.flush()
     return {

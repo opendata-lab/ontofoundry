@@ -18,22 +18,17 @@ from ontofoundry_api.api.agent_conversation import (
 from ontofoundry_api.db_models import (
     MaterialRecord,
     ModelingSessionRecord,
-    ProposalBatchRecord,
-    SessionMaterialImportRecord,
     WorkspaceMemberRecord,
 )
-from ontofoundry_api.services.dataagent import ACTIVE_TASK_STATUSES
+from ontofoundry_api.services.dataagent import ACTIVE_TASK_STATUSES, to_run_status
 from ontofoundry_api.services.demo import DEMO_WORKSPACE_ID
-from ontofoundry_api.services.run_status import to_run_status
 
 ROOT = f"/api/v1/workspaces/{DEMO_WORKSPACE_ID}"
 OTHER_WORKSPACE_ID = "00000000-0000-0000-0000-000000000099"
 
 
-def _create_session(
-    client, title: str = "Agent Conversation 契约", mode: str = "model"
-) -> dict:
-    response = client.post(ROOT + "/sessions", json={"title": title, "mode": mode})
+def _create_session(client, title: str = "Agent Conversation 契约") -> dict:
+    response = client.post(ROOT + "/sessions", json={"title": title})
     assert response.status_code == 201, response.text
     return response.json()
 
@@ -580,9 +575,8 @@ def test_sending_ossie_material_does_not_implicitly_import(client, monkeypatch):
         json={"content": "请分析这份文件", "attachments": [material["id"]]},
     )
     assert response.status_code == 202, response.text
-    with client.app.state.session_factory() as db:
-        assert db.scalar(select(SessionMaterialImportRecord.id)) is None
-        assert db.scalar(select(ProposalBatchRecord.id)) is None
+    after = client.get(ROOT + f"/sessions/{session['id']}").json()
+    assert after["draft"] == session["draft"]
 
 
 @pytest.mark.parametrize("active_status", sorted(ACTIVE_TASK_STATUSES))
@@ -591,7 +585,7 @@ def test_post_rejects_when_dataagent_topic_has_active_task(
 ):
     _configure(client)
     session = _create_session(client)
-    _set_session(client, session["id"], dataagent_topic_id="topic-1", task_status="idle")
+    _set_session(client, session["id"], dataagent_topic_id="topic-1")
     delivered = 0
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -617,19 +611,13 @@ def test_post_rejects_when_dataagent_topic_has_active_task(
     assert delivered == 0
 
 
-def test_post_allows_send_when_topic_idle_even_if_legacy_db_status_was_running(
+def test_post_allows_send_when_topic_idle(
     client, monkeypatch
 ):
-    """DataAgent topic status replaces session_gate's local DB occupation check."""
+    """DataAgent topic status controls conversation concurrency."""
     _configure(client)
     session = _create_session(client)
-    _set_session(
-        client,
-        session["id"],
-        dataagent_topic_id="topic-1",
-        task_status="running",
-        result_state="processing",
-    )
+    _set_session(client, session["id"], dataagent_topic_id="topic-1")
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "GET" and request.url.path.endswith("/topics/topic-1"):
@@ -806,8 +794,7 @@ def test_permission_mode_accepts_plan_and_accept_edits_defaulting_to_plan(
     client, monkeypatch, settings, expected
 ):
     _configure(client)
-    # Unified conversation mode: legacy mode='chat' still uses permission_mode.
-    session = _create_session(client, mode="chat")
+    session = _create_session(client)
     delivered: list[dict] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -1109,13 +1096,7 @@ def test_only_the_session_creator_sends_and_reads_go_as_the_creator(client, monk
 def test_session_reads_do_not_sync_runs_against_dataagent(client, monkeypatch):
     _configure(client)
     session = _create_session(client)
-    _set_session(
-        client,
-        session["id"],
-        task_status="running",
-        dataagent_topic_id="topic-1",
-        dataagent_task_id="task-1",
-    )
+    _set_session(client, session["id"], dataagent_topic_id="topic-1")
 
     def forbidden(request: httpx.Request) -> httpx.Response:
         raise AssertionError(f"session reads must not call DataAgent: {request.url}")
@@ -1155,20 +1136,12 @@ def test_present_messages_restores_attachments_from_blocks_without_db():
     ]
 
 
-def test_legacy_running_session_with_finished_upstream_can_edit_and_publish(
+def test_session_with_finished_upstream_can_edit_and_publish(
     client, monkeypatch
 ):
     _configure(client)
     session = _create_session(client)
-    _set_session(
-        client,
-        session["id"],
-        task_status="running",
-        result_state="",
-        dataagent_topic_id="topic-legacy",
-        dataagent_task_id="task-legacy",
-        dataagent_task_mode="model",
-    )
+    _set_session(client, session["id"], dataagent_topic_id="topic-legacy")
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/topics/topic-legacy"):

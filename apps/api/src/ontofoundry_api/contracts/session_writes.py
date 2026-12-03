@@ -5,20 +5,13 @@ from typing import Literal
 
 from pydantic import Field, JsonValue, TypeAdapter
 
-from ontofoundry_api.contracts.dataset_sources import LinkedTable
 from ontofoundry_api.contracts.read_models import AffectedItem
 from ontofoundry_api.domain.core import CoreDraft, Strict
-
-SessionMode = Literal["model", "chat"]
 
 
 class SessionPatch(Strict):
     revision: int = Field(ge=0)
     title: str | None = Field(default=None, min_length=1, max_length=240)
-    material_ids: list[str] | None = None
-    table_scope: Literal["all", "selected"] | None = None
-    linked_tables: list[LinkedTable] | None = None
-    mode: SessionMode | None = None
 
 
 class ElementSavePreview(Strict):
@@ -51,28 +44,12 @@ class SessionRead(Strict):
     base_version_sha256: str
     draft_sha256: str
     draft: CoreDraft
-    material_ids: list[str]
-    table_scope: Literal["all", "selected"]
-    linked_tables: list[LinkedTable]
-    mode: SessionMode
-    task_status: str
-    task_detail: str
     dataagent_topic_id: str | None
-    dataagent_task_id: str | None
-    dataagent_task_mode: str | None
-    dataagent_run_token: str | None
-    uploaded_material_ids: list[str]
-    last_result_task_id: str | None
-    result_state: str
-    result_warnings: list[str]
-    result_claimed_at: datetime | None
     updated_at: datetime
     abandoned_at: datetime | None
     abandoned_by: str | None
     graph: dict[str, JsonValue]
     import_source: dict[str, str] | None
-    pending_proposal_count: int = Field(ge=0)
-    latest_batch_id: str | None
     base_diff: list[dict[str, JsonValue]]
     unpublished_change_count: int = Field(ge=0)
     write_issues: list[DraftIssueRead] = Field(default_factory=list)

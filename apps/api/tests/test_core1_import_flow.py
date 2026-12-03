@@ -16,7 +16,6 @@ from ontofoundry_api.db_models import (
     ImportRecord,
     MaterialRecord,
     ModelingSessionRecord,
-    ProposalBatchRecord,
 )
 
 
@@ -192,7 +191,6 @@ def test_thirteen_native_files_preview_confirm_draft_publish(client, space, name
     assert "completion" not in p
     assert client.get(f"/api/v1/workspaces/{space}/sessions").json()["items"] == []
     with client.app.state.session_factory() as db:
-        assert db.scalar(select(ProposalBatchRecord.id)) is None
         record = db.get(ImportRecord, p["import_id"])
         material = db.get(MaterialRecord, p["material_id"])
         assert record.raw_sha256 == hashlib.sha256(raw).hexdigest()
@@ -214,7 +212,6 @@ def test_thirteen_native_files_preview_confirm_draft_publish(client, space, name
         "adapter": p["adapter"],
         "report_id": p["import_id"],
     }
-    assert current["pending_proposal_count"] == 0
     assert current["unpublished_change_count"] == expected_count
     with client.app.state.session_factory() as db:
         assert (
@@ -229,7 +226,6 @@ def test_thirteen_native_files_preview_confirm_draft_publish(client, space, name
             )
             == 1
         )
-        assert db.scalar(select(ProposalBatchRecord.id)) is None
         record = db.get(ImportRecord, p["import_id"])
         assert record.batch_id is None
         events = list(
@@ -292,8 +288,6 @@ def test_original_ossie_examples_write_draft_and_surface_missing_bindings(
     assert response.status_code == 200, response.text
     result = response.json()
     assert result["written_count"] == p["proposal_summary"]["create"]
-    with client.app.state.session_factory() as db:
-        assert db.scalar(select(ProposalBatchRecord.id)) is None
     current = session(client, space, result["session_id"])
     assert current["draft"]["object_types"]
     assert (

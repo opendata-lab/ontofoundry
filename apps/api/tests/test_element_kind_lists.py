@@ -40,9 +40,6 @@ from ontofoundry_api.services import (
     mcp_ontology,
     ontology_query,
     ontology_search,
-    proposal_alignment,
-    proposal_revision,
-    proposals,
     public_projection,
     version_diff,
 )
@@ -75,7 +72,7 @@ def test_core_and_model_registries_stay_in_sync():
         for name in core.CoreDraft.model_fields
         if name not in {"schema_version", "workspace_id"}
     }
-    assert CORE_COLLECTIONS == draft_list_fields
+    assert draft_list_fields == CORE_COLLECTIONS
     assert tuple(COLLECTIONS.values()) == core.COLLECTIONS
     assert CORE_KINDS | INSTANCE_KINDS == ALL_KINDS
     assert not (CORE_KINDS & INSTANCE_KINDS)
@@ -294,24 +291,6 @@ def test_proposals_and_diagnostics_lists():
         ALL_KINDS,
         frozenset({"mapping", *INSTANCE_KINDS}),
     )
-
-    # Proposal KIND_LABELS currently omits value_type (preserved for zero behavior change).
-    _assert_coverage(
-        set(proposals.KIND_LABELS),
-        ALL_KINDS,
-        frozenset({"value_type"}),
-    )
-
-    # Similar-definition hints run only on named semantic concepts where near-duplicates
-    # are common; rules, datasets, mappings, value_types and instances are excluded.
-    _assert_coverage(
-        proposal_alignment.SIMILAR_KINDS,
-        ALL_KINDS,
-        frozenset({"rule", "dataset", "mapping", "value_type", *INSTANCE_KINDS}),
-    )
-
-    # Proposal revision validates against ELEMENT_MODELS (covers all ElementKind values).
-    assert proposal_revision.ELEMENT_MODELS is models.ELEMENT_MODELS
 
 
 def test_element_diff_and_version_diff_lists():
