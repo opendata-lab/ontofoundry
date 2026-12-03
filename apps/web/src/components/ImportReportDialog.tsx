@@ -1,16 +1,14 @@
 import { Alert, Modal, Spin, Typography } from "antd";
 import { useEffect, useState } from "react";
 import { importApi } from "../api/client";
-import type { ImportConfirmed, ImportPreview, ImportSource, ModelingSession } from "../api/types";
+import type { ImportPreview, ImportSource, ModelingSession } from "../api/types";
 import { TranslationReport } from "./TranslationReport";
 
-// `onChanged` is accepted as a no-op compatibility prop until legacy ProposalPanel is removed.
 type ImportReportDialogProps = {
   open: boolean;
   source: ImportSource;
   session: ModelingSession;
   onClose: () => void;
-  onChanged?: (result: ImportConfirmed & { batch_id: string | null }) => void;
 };
 
 export function ImportReportDialog(props: ImportReportDialogProps) {

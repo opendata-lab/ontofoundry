@@ -147,7 +147,7 @@ describe("api client endpoint routes (step 1)", () => {
     );
   });
 
-  it("points publish-preview and proposals fact-revision to new paths", async () => {
+  it("points publish-preview to session-scoped path", async () => {
     const fetcher = vi.fn().mockImplementation(async (url: string) => {
       if (url.includes("/publish-preview")) {
         return new Response(
@@ -163,9 +163,6 @@ describe("api client endpoint routes (step 1)", () => {
           }),
         );
       }
-      if (url.includes("/fact-revision")) {
-        return new Response(JSON.stringify({ id: "batch-1", items: [] }));
-      }
       return new Response(JSON.stringify({}));
     });
     vi.stubGlobal("fetch", fetcher);
@@ -173,22 +170,6 @@ describe("api client endpoint routes (step 1)", () => {
     await publishApi.preview(session);
     expect(fetcher).toHaveBeenCalledWith(
       "/api/v1/workspaces/ws-1/sessions/session-1/publish-preview",
-      expect.objectContaining({ method: "POST" }),
-    );
-
-    await proposalsApi.reviseFact(session, "prop-1", {
-      expected_session_revision: 1,
-      target_id: "obj-1",
-      expected_target_hash: "hash-1",
-      after: {
-        id: "obj-1",
-        type_id: "type-1",
-        values: {},
-        evidence: [],
-      },
-    });
-    expect(fetcher).toHaveBeenCalledWith(
-      "/api/v1/workspaces/ws-1/sessions/session-1/proposals/prop-1/fact-revision",
       expect.objectContaining({ method: "POST" }),
     );
   });
@@ -245,7 +226,7 @@ describe("api client endpoint routes (step 1)", () => {
     expect("tableMaterial" in catalogApi).toBe(false);
   });
 
-  it("routes personal session, PATCH settings, and session-scoped element saves", async () => {
+  it("routes personal session and session-scoped element saves", async () => {
     const fetcher = vi.fn().mockImplementation(async (url: string) => {
       if (url.endsWith("/element-saves/preview")) {
         return new Response(JSON.stringify({ session_revision: 1, affected_items: [] }));
@@ -262,12 +243,6 @@ describe("api client endpoint routes (step 1)", () => {
       "/api/v1/workspaces/ws-1/sessions/personal",
       expect.objectContaining({ method: "GET" }),
     );
-
-    await modelingApi.updateSettings(session, { mode: "chat" });
-    const patchCall = fetcher.mock.calls.find(([u]) => u === "/api/v1/workspaces/ws-1/sessions/session-1");
-    expect(patchCall).toBeDefined();
-    expect(patchCall![1]).toMatchObject({ method: "PATCH" });
-    expect(JSON.parse(patchCall![1].body as string)).toEqual({ revision: 1, mode: "chat" });
 
     await modelingApi.previewElementSave("ws-1", "session-1", {
       target_kind: "object_type",

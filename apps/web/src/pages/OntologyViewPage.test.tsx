@@ -83,7 +83,7 @@ describe("ontology view", () => {
 
   it("points at a session whose accepted changes are not published yet", async () => {
     vi.mocked(modelingApi.sessions).mockResolvedValue({
-      items: [{ id: "s1", title: "t", task_status: "idle", updated_at: "", base_version_id: "v2", has_unpublished_changes: true }],
+      items: [{ id: "s1", title: "t", updated_at: "", base_version_id: "v2", has_unpublished_changes: true }],
     });
     show();
     expect(await screen.findByRole("link", { name: "有未发布的草稿修改 · 去发布" })).toHaveAttribute("href", "/delivery?session=s1");

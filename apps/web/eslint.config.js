@@ -108,7 +108,6 @@ export default tseslint.config(
       "src/components/SessionPicker.tsx",
       "src/pages/OntologyViewPage.tsx",
       "src/components/OntologyOverview.tsx",
-      "src/components/Markdown.tsx",
       "src/pages/InstancesPage.tsx",
       "src/pages/MappingsPage.tsx",
       "src/pages/TypeCatalogPage.tsx",

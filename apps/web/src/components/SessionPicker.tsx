@@ -1,22 +1,7 @@
 import { Button, Input, Modal, Popover, Table, Tooltip } from "antd";
-import { StatusMark, type StatusState } from "./layout";
 import { ChevronDown, History } from "lucide-react";
 import { useMemo, useState } from "react";
 import type { ModelingSession, ModelingSessionSummary } from "../api/types";
-
-const ACTIVE_STATUSES = new Set(["submitting", "queued", "running", "waiting_input", "waiting_permission"]);
-
-const STATUS: Record<string, { text: string; state: StatusState }> = {
-  idle: { text: "未开始", state: "unmapped" },
-  submitting: { text: "提交中", state: "info" },
-  queued: { text: "排队中", state: "info" },
-  running: { text: "运行中", state: "info" },
-  waiting_input: { text: "等待输入", state: "partial" },
-  waiting_permission: { text: "等待确认", state: "partial" },
-  finished: { text: "已完成", state: "mapped" },
-  failed: { text: "失败", state: "error" },
-  cancelled: { text: "已取消", state: "unmapped" },
-};
 
 function timestamp(value: string) {
   const date = new Date(value);
@@ -45,10 +30,7 @@ export function SessionPicker({
     const normalized = query.trim().toLocaleLowerCase("zh-CN");
     return [...sessions]
       .filter((item) => item.title.toLocaleLowerCase("zh-CN").includes(normalized))
-      .sort((left, right) => {
-        const activity = Number(ACTIVE_STATUSES.has(right.task_status)) - Number(ACTIVE_STATUSES.has(left.task_status));
-        return activity || new Date(right.updated_at).getTime() - new Date(left.updated_at).getTime();
-      });
+      .sort((left, right) => new Date(right.updated_at).getTime() - new Date(left.updated_at).getTime());
   }, [query, sessions]);
   const choose = (id: string) => {
     onSelect(id);
@@ -87,14 +69,6 @@ export function SessionPicker({
             })}
             columns={[
               { title: "标题", key: "title", ellipsis: true, render: (_, item) => <span title={item.title}>{item.title}{item.import_source && <span className="ml-2 text-xs text-muted">文件导入</span>}</span> },
-              {
-                title: "状态",
-                key: "status",
-                width: 96,
-                render: (_, item) => (
-                  <StatusMark state={STATUS[item.task_status]?.state ?? "unmapped"} label={STATUS[item.task_status]?.text ?? item.task_status} />
-                ),
-              },
               { title: "最近更新时间", key: "updated", width: 120, render: (_, item) => timestamp(item.updated_at) },
             ]}
           />

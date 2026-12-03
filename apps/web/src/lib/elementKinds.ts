@@ -97,9 +97,6 @@ export const PUBLISH_KIND_ORDER: TargetKind[] = [
   "material_link",
 ];
 
-// Fields locked against inline edits during proposal review (mirrors backend proposal_revision.LOCKED_FIELDS).
-export const LOCKED_PROPOSAL_FIELDS = new Set(["id", "evidence", "extends", "type_id", "parameters", "effects"]);
-
 // Resource kinds displayed in the semantic explorer sidebar and filter bar.
 export const SEMANTIC_RESOURCE_KINDS = ["object", "relation", "metric", "dataset", "action"] as const;
 export type SemanticResourceKind = (typeof SEMANTIC_RESOURCE_KINDS)[number];

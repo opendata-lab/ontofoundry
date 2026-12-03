@@ -440,7 +440,6 @@ function UnpublishedChangesReview({
               source={session.import_source}
               session={session}
               onClose={() => setReportOpen(false)}
-              onChanged={() => unpublished.reload()}
             />
           )}
         </>

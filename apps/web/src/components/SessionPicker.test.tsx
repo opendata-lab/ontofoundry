@@ -8,51 +8,47 @@ import { SessionPicker } from "./SessionPicker";
 afterEach(cleanup);
 
 const current = modelingSession(
-  { id: "running", title: "电商核心业务本体构建", task_status: "running", updated_at: "2026-09-22T07:00:00Z" },
+  { id: "older", title: "电商核心业务本体构建", updated_at: "2026-09-22T07:00:00Z" },
   example("01-basic-sales"),
 );
 
 const sessions = [
   sessionSummary({
-    id: "finished",
-    title: "供应链模型初始化",
-    task_status: "finished",
-    updated_at: "2026-09-22T08:00:00Z",
+    id: "older",
+    title: "电商核心业务本体构建",
+    updated_at: "2026-09-22T07:00:00Z",
   }),
   sessionSummary({
-    id: "running",
-    title: "电商核心业务本体构建",
-    task_status: "running",
-    updated_at: "2026-09-22T07:00:00Z",
+    id: "newer",
+    title: "供应链模型初始化",
+    updated_at: "2026-09-22T08:00:00Z",
   }),
 ];
 
-it("opens a searchable session table, pins active work, and selects a row", () => {
+it("opens a searchable session table sorted by updated_at descending without status badges", () => {
   const onSelect = vi.fn();
   renderWithProviders(
-    <SessionPicker session={current} sessionId="running" sessions={sessions} onSelect={onSelect} />,
+    <SessionPicker session={current} sessionId="older" sessions={sessions} onSelect={onSelect} />,
   );
 
   const trigger = screen.getByRole("button", { name: "电商核心业务本体构建" });
   fireEvent.click(trigger);
   expect(trigger).toHaveAttribute("aria-expanded", "true");
   const dialog = screen.getByRole("dialog", { name: "选择建模会话" });
-  // The running session comes first although the other one is newer.
+  expect(within(dialog).queryByRole("columnheader", { name: "状态" })).not.toBeInTheDocument();
   const rows = within(dialog).getAllByRole("row").filter((row) => row.getAttribute("data-row-key"));
   expect(rows).toHaveLength(2);
-  expect(rows[0]).toHaveTextContent("电商核心业务本体构建");
-  expect(rows[0]).toHaveTextContent("运行中");
-  expect(rows[0]).toHaveAttribute("aria-selected", "true");
-  expect(rows[1]).toHaveTextContent("供应链模型初始化");
-  expect(rows[1]).toHaveTextContent("已完成");
+  expect(rows[0]).toHaveTextContent("供应链模型初始化");
+  expect(rows[1]).toHaveTextContent("电商核心业务本体构建");
+  expect(rows[1]).toHaveAttribute("aria-selected", "true");
 
   fireEvent.change(within(dialog).getByRole("searchbox", { name: "搜索建模会话" }), {
     target: { value: "供应链" },
   });
-  expect(within(dialog).queryByText("运行中")).not.toBeInTheDocument();
+  expect(within(dialog).queryByText("电商核心业务本体构建")).not.toBeInTheDocument();
   fireEvent.click(within(dialog).getByText("供应链模型初始化"));
 
-  expect(onSelect).toHaveBeenCalledWith("finished");
+  expect(onSelect).toHaveBeenCalledWith("newer");
   expect(trigger).toHaveAttribute("aria-expanded", "false");
 });
 

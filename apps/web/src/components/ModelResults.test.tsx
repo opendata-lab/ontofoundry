@@ -25,10 +25,7 @@ function session(extra: Partial<ModelingSession> = {}): ModelingSession {
     draft: example("01-basic-sales"),
     graph: { workspace_id: "w", version_id: "", version_sha256: "", nodes: [], edges: [] },
     base_diff: [],
-    pending_proposal_count: 0,
     unpublished_change_count: 0,
-    latest_batch_id: null,
-    result_warnings: [],
     ...extra,
   } as unknown as ModelingSession;
 }
@@ -127,9 +124,8 @@ describe("modeling results", () => {
     expect(within(screen.getByText("旧对象").closest("tr")!).getByText("待删除")).toBeInTheDocument();
   });
 
-  it("draws the draft when the server graph is empty and shows notes from the last run", () => {
-    show(session({ result_warnings: ["有 1 张表没有主键"] }));
-    expect(screen.getByText("有 1 张表没有主键")).toBeInTheDocument();
+  it("draws the draft when the server graph is empty", () => {
+    show(session());
     fireEvent.click(screen.getByRole("tab", { name: "语义图谱" }));
     expect(screen.getByTestId("semantic-graph")).toHaveTextContent("2");
   });
@@ -196,7 +192,7 @@ describe("modeling results", () => {
   });
 
   it("enables publish on direct draft changes without requiring a legacy proposal batch", () => {
-    show(session({ unpublished_change_count: 3, latest_batch_id: null }));
+    show(session({ unpublished_change_count: 3 }));
     expect(screen.getByText("3 项待发布")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "发布本体" })).toBeEnabled();
   });

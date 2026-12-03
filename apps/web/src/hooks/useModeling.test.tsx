@@ -49,19 +49,17 @@ it.each(["resolve", "reject"])(
   },
 );
 
-it("automatically resumes the latest active session when the URL has none", async () => {
+it("does not auto-select a session when the URL has none", async () => {
   vi.mocked(modelingApi.sessions).mockResolvedValue({
     items: [
       sessionSummary({
-        id: "active",
+        id: "s-one",
         title: "电商核心业务本体构建",
-        task_status: "running",
         updated_at: "2026-09-22T07:00:00Z",
       }),
       sessionSummary({
-        id: "idle",
+        id: "s-two",
         title: "空白会话",
-        task_status: "idle",
         updated_at: "2026-09-22T08:00:00Z",
       }),
     ],
@@ -76,18 +74,18 @@ it("automatically resumes the latest active session when the URL has none", asyn
     ),
   });
 
-  await waitFor(() => expect(result.current.sessionId).toBe("active"));
-  await waitFor(() => expect(result.current.session?.id).toBe("active"));
-  expect(modelingApi.get).toHaveBeenCalledWith("w", "active");
+  await waitFor(() => expect(result.current.sessions).toHaveLength(2));
+  expect(result.current.sessionId).toBeNull();
+  expect(result.current.session).toBeNull();
+  expect(modelingApi.get).not.toHaveBeenCalled();
 });
 
-it("clears the current session to ?session=new without affecting delivery auto-resume", async () => {
+it("clears the current session to ?session=new without affecting other tabs", async () => {
   vi.mocked(modelingApi.sessions).mockResolvedValue({
     items: [
       sessionSummary({
-        id: "active",
+        id: "s-existing",
         title: "电商核心业务本体构建",
-        task_status: "running",
         updated_at: "2026-09-22T07:00:00Z",
       }),
     ],
@@ -98,18 +96,17 @@ it("clears the current session to ?session=new without affecting delivery auto-r
 
   const builder = renderHook(() => useModeling("w-shared"), {
     wrapper: ({ children }) => (
-      <MemoryRouter initialEntries={["/workspaces/w-shared/builder?session=active&panel=proposals"]}>
+      <MemoryRouter initialEntries={["/workspaces/w-shared/builder?session=s-existing&panel=changes"]}>
         {children}
       </MemoryRouter>
     ),
   });
 
-  await waitFor(() => expect(builder.result.current.session?.id).toBe("active"));
+  await waitFor(() => expect(builder.result.current.session?.id).toBe("s-existing"));
   act(() => builder.result.current.clear());
   await waitFor(() => expect(builder.result.current.sessionId).toBeNull());
   expect(builder.result.current.session).toBeNull();
 
-  // DeliveryPage in the same workspace still auto-resumes the running session.
   const delivery = renderHook(() => useModeling("w-shared"), {
     wrapper: ({ children }) => (
       <MemoryRouter initialEntries={["/workspaces/w-shared/delivery"]}>
@@ -117,9 +114,9 @@ it("clears the current session to ?session=new without affecting delivery auto-r
       </MemoryRouter>
     ),
   });
-  await waitFor(() => expect(delivery.result.current.sessionId).toBe("active"));
-  // Selecting on DeliveryPage does not yank the blank builder tab back to active.
-  act(() => delivery.result.current.select("active"));
+  await waitFor(() => expect(delivery.result.current.sessions).toHaveLength(1));
+  act(() => delivery.result.current.select("s-existing"));
+  await waitFor(() => expect(delivery.result.current.sessionId).toBe("s-existing"));
   expect(builder.result.current.sessionId).toBeNull();
 });
 
