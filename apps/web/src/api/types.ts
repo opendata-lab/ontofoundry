@@ -445,11 +445,7 @@ export type ModelingSession = {
   graph: Omit<TypeGraph, "version_id"> & { version_id: UUID | "" };
   /** The user the DataAgent conversation belongs to; only they send in it. */
   created_by: UUID;
-  task_status: string;
-  task_detail: string;
   dataagent_topic_id: string | null;
-  dataagent_task_id: string | null;
-  result_warnings?: string[];
   updated_at: ISOTime;
   validation?: ValidationReport;
   /** Non-blocking completeness issues returned by human element saves (MM-02). */
@@ -458,7 +454,7 @@ export type ModelingSession = {
 
 export type ModelingSessionSummary = Pick<
   ModelingSession,
-  "id" | "title" | "task_status" | "updated_at" | "base_version_id"
+  "id" | "title" | "updated_at" | "base_version_id"
 > & { has_unpublished_changes: boolean; import_source?: ImportSource | null };
 
 export type MergeConflict = {

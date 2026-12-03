@@ -278,7 +278,6 @@ test("builder keeps blank session across reload and promotes only the originatin
     base_version_id: "ver-visual-demo-2",
     title: "虚构新建会话",
     revision: 0,
-    task_status: "idle",
     updated_at: "2026-10-18T02:00:00Z",
   });
   let createCalls = 0;
@@ -322,9 +321,7 @@ test("builder keeps blank session across reload and promotes only the originatin
         await route.fulfill({ json: { messages: [], run: null } });
       } else {
         await route.fulfill({
-          json: sentMessages.length
-            ? { ...createdSession, task_status: "finished" }
-            : createdSession,
+          json: createdSession,
         });
       }
     },

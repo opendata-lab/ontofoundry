@@ -29,10 +29,7 @@ export function modelingSession(
       nodes: [],
       edges: [],
     },
-    task_status: "idle",
-    task_detail: "",
     dataagent_topic_id: null,
-    dataagent_task_id: null,
     updated_at: "2026-10-16T08:00:00Z",
     ...extra,
   };
@@ -42,7 +39,6 @@ export function sessionSummary(
   extra: Partial<ModelingSessionSummary> & Pick<ModelingSessionSummary, "id" | "title">,
 ): ModelingSessionSummary {
   return {
-    task_status: "idle",
     updated_at: "2026-10-16T08:00:00Z",
     base_version_id: null,
     has_unpublished_changes: false,

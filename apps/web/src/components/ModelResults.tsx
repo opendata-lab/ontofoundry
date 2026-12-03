@@ -1,4 +1,4 @@
-import { Alert, Button, Empty, Input, Table, Tabs, Tooltip, Typography } from "antd";
+import { Button, Empty, Input, Table, Tabs, Tooltip, Typography } from "antd";
 import { Rocket } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
@@ -202,7 +202,6 @@ export function ModelResults({
     (r) => !normalized || [r.name, r.technical, r.description].join(" ").toLowerCase().includes(normalized),
   );
   const count = (k: TargetKind) => (draft ? rowsOf(draft, k).length : 0);
-  const warnings = session?.result_warnings ?? [];
   const graph = draft ? (session?.graph?.nodes.length ? (session.graph as TypeGraph) : draftGraph(draft)) : null;
   const canPublish = !!session && !session.abandoned_at && (unpublishedCount > 0 || session.base_diff.length > 0) && !running && !busy;
   const publish = (
@@ -230,9 +229,6 @@ export function ModelResults({
   );
   return (
     <aside className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden">
-      {warnings.map((text) => (
-        <Alert key={text} type="warning" showIcon message={text} />
-      ))}
       <ResultPanel fill>
         <Tabs
           renderTabBar={(props, DefaultTabBar) => <PanelToolbar tabBar={<DefaultTabBar {...props} />} />}

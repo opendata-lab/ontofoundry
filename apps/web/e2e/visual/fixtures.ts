@@ -465,10 +465,7 @@ const REVIEW_SESSION: ModelingSession = {
     nodes: [],
     edges: [],
   },
-  task_status: "finished",
-  task_detail: "",
   dataagent_topic_id: null,
-  dataagent_task_id: null,
   updated_at: "2026-10-17T02:00:00Z",
 };
 

@@ -26,7 +26,6 @@ function session(extra: Partial<ModelingSession> = {}): ModelingSession {
     graph: { workspace_id: "w", version_id: "", version_sha256: "", nodes: [], edges: [] },
     base_diff: [],
     unpublished_change_count: 0,
-    result_warnings: [],
     ...extra,
   } as unknown as ModelingSession;
 }
@@ -125,9 +124,8 @@ describe("modeling results", () => {
     expect(within(screen.getByText("旧对象").closest("tr")!).getByText("待删除")).toBeInTheDocument();
   });
 
-  it("draws the draft when the server graph is empty and shows notes from the last run", () => {
-    show(session({ result_warnings: ["有 1 张表没有主键"] }));
-    expect(screen.getByText("有 1 张表没有主键")).toBeInTheDocument();
+  it("draws the draft when the server graph is empty", () => {
+    show(session());
     fireEvent.click(screen.getByRole("tab", { name: "语义图谱" }));
     expect(screen.getByTestId("semantic-graph")).toHaveTextContent("2");
   });
