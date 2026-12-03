@@ -10,6 +10,7 @@
     "test": "vitest",
     "test:visual": "playwright test",
     "test:visual:update": "playwright test --update-snapshots",
+    "test:fullflow": "../../apps/api/.venv/bin/python ../../scripts/e2e/run_fullflow.py",
     "preview": "vite preview --host 127.0.0.1",
     "generate:core-types": "node ../../scripts/generate_core_types.mjs",
     "check:core-types": "node ../../scripts/generate_core_types.mjs --check"
