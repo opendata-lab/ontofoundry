@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from typing import Any
 from uuid import UUID
@@ -38,6 +39,29 @@ def _match_table(dataset, tables_by_name):
     return matches[0] if len(matches) == 1 else None
 
 
+_DATE_COL_NAME_RE = re.compile(
+    r"^(?:ds|dt|pt|p_?dt|p_?date|ymd|date|day)$|(?:^|_)(?:date|dt|ds|day|ymd|rq)(?:$|_id$|_key$|_str$|_no$)",
+    re.IGNORECASE,
+)
+_DATE_COMMENT_RE = re.compile(r"日期|快照日|分区日|统计日|业务日|yyyy[-/]?mm[-/]?dd|\bdate\b", re.IGNORECASE)
+
+
+def _snapshot_column_basis(column: dict[str, Any], pk_set: set[str]) -> str | None:
+    """Match write-time snapshot_date_column rules: date/datetime, or key/comment-evidenced string/int."""
+    kind = physical_value_kind(column.get("type"))
+    if kind in (ValueKind.DATE, ValueKind.DATETIME):
+        return "日期类型"
+    if kind in (ValueKind.STRING, ValueKind.INTEGER):
+        name = column["name"]
+        comment = column.get("comment") or ""
+        in_key = name in pk_set or bool(column.get("primary_key"))
+        if in_key and (_DATE_COL_NAME_RE.search(name) or _DATE_COMMENT_RE.search(comment)):
+            return "键列中的文本日期"
+        if _DATE_COMMENT_RE.search(comment):
+            return "注释指明日期"
+    return None
+
+
 def _snapshot_candidates(draft: CoreDraft, tables_by_name: dict[str, list[dict]]):
     for dataset in draft.datasets:
         if dataset.snapshot_date_column:
@@ -45,16 +69,19 @@ def _snapshot_candidates(draft: CoreDraft, tables_by_name: dict[str, list[dict]]
         table = _match_table(dataset, tables_by_name)
         if table is None:
             continue
-        columns = [
-            {
-                "name": column["name"],
-                "physical_type": column["type"],
-                "comment": column.get("comment") or "",
-            }
-            for column in table["columns"]
-            if physical_value_kind(column.get("type"))
-            in (ValueKind.DATE, ValueKind.DATETIME)
-        ]
+        pk_set = set(table.get("primary_key") or ())
+        columns = []
+        for column in table["columns"]:
+            basis = _snapshot_column_basis(column, pk_set)
+            if basis is not None:
+                columns.append(
+                    {
+                        "name": column["name"],
+                        "physical_type": column["type"],
+                        "comment": column.get("comment") or "",
+                        "basis": basis,
+                    }
+                )
         if columns:
             yield {
                 "kind": "snapshot_date_candidate",
