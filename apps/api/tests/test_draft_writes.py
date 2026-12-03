@@ -13,7 +13,7 @@ import sqlalchemy as sa
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from pr23_fixtures import example_session
-from test_modeling import ROOT, create_session, publish
+from test_modeling import ONTOLOGY, ROOT, create_session, publish
 
 from ontofoundry_api.db_models import (
     ConnectionRecord,
@@ -2002,3 +2002,356 @@ def test_unpublished_changes_reports_session_revision_and_stale_undo_returns_409
     after_cur = _current(client, session["id"])
     vendor = next(o for o in after_cur["draft"]["object_types"] if o["id"] == vendor_id)
     assert vendor["description"] == "他人补充后的描述"
+
+
+# --- 10. Phase 3 Track H: core fixes (undo extends precision & publish 422) ---
+
+
+def test_undo_extends_change_keeps_independent_added_property(client):
+    """P1: undoing an extends change must not cascade-delete an independent property
+    added on the subtype afterward."""
+    seed = create_session(client)
+    created = _apply(
+        client,
+        seed["id"],
+        [
+            {
+                "operation": "create",
+                "target_kind": "object_type",
+                "client_ref": "asset",
+                "fields": {"name": "fiction_asset", "display_name": "资产"},
+            },
+            {
+                "operation": "create",
+                "target_kind": "property",
+                "client_ref": "asset_code",
+                "fields": {
+                    "owner_type_id": {"client_ref": "asset"},
+                    "name": "asset_code",
+                    "display_name": "资产编码",
+                    "value_kind": "string",
+                },
+            },
+            {
+                "operation": "create",
+                "target_kind": "object_type",
+                "client_ref": "device",
+                "fields": {"name": "fiction_device", "display_name": "设备"},
+            },
+        ],
+    )
+    ids = {w["client_ref"]: w["target_id"] for w in created["written"]}
+    assert publish(client, _current(client, seed["id"])).status_code == 200
+
+    session = create_session(client)
+    ext_res = _apply(
+        client,
+        session["id"],
+        [
+            {
+                "operation": "patch",
+                "target_kind": "object_type",
+                "target_id": ids["device"],
+                "fields": {"extends": ids["asset"]},
+            }
+        ],
+    )
+    extends_event_id = ext_res["written"][0]["event_id"]
+
+    note_res = _apply(
+        client,
+        session["id"],
+        [
+            {
+                "operation": "create",
+                "target_kind": "property",
+                "client_ref": "inspection_note",
+                "fields": {
+                    "owner_type_id": ids["device"],
+                    "name": "inspection_note",
+                    "display_name": "巡检备注",
+                    "value_kind": "string",
+                },
+            }
+        ],
+    )
+    note_prop_id = note_res["written"][0]["target_id"]
+
+    # Preview in unpublished-changes must report no dependent cascade for extends.
+    listing = _unpublished(client, session["id"])
+    device_entry = next(i for i in listing["items"] if i["target_id"] == ids["device"])
+    assert device_entry["undo_event_id"] == extends_event_id
+    assert device_entry["dependent_event_ids"] == []
+
+    # Undoing extends reverts only the extends patch and preserves inspection_note.
+    undone = _undo(client, session["id"], extends_event_id)
+    assert undone.status_code == 200, undone.text
+    assert undone.json()["undone_event_ids"] == [extends_event_id]
+
+    draft = undone.json()["session"]["draft"]
+    device = next(o for o in draft["object_types"] if o["id"] == ids["device"])
+    assert device["extends"] is None
+    assert any(p["id"] == note_prop_id and p["name"] == "inspection_note" for p in draft["properties"])
+
+
+def test_undo_extends_change_cascades_events_broken_by_losing_inherited_property(client):
+    """P1 counter-example: undoing an extends change must still cascade events that
+    actually become invalid without the parent (rule and instance using inherited
+    property), while keeping independent properties intact."""
+    seed = create_session(client)
+    created = _apply(
+        client,
+        seed["id"],
+        [
+            {
+                "operation": "create",
+                "target_kind": "object_type",
+                "client_ref": "asset",
+                "fields": {"name": "fiction_base_asset", "display_name": "基础资产"},
+            },
+            {
+                "operation": "create",
+                "target_kind": "property",
+                "client_ref": "asset_code",
+                "fields": {
+                    "owner_type_id": {"client_ref": "asset"},
+                    "name": "asset_code",
+                    "display_name": "资产编码",
+                    "value_kind": "string",
+                },
+            },
+            {
+                "operation": "create",
+                "target_kind": "object_type",
+                "client_ref": "device",
+                "fields": {"name": "fiction_field_device", "display_name": "现场设备"},
+            },
+        ],
+    )
+    ids = {w["client_ref"]: w["target_id"] for w in created["written"]}
+    assert publish(client, _current(client, seed["id"])).status_code == 200
+
+    session = create_session(client)
+    ext_res = _apply(
+        client,
+        session["id"],
+        [
+            {
+                "operation": "patch",
+                "target_kind": "object_type",
+                "target_id": ids["device"],
+                "fields": {"extends": ids["asset"]},
+            }
+        ],
+    )
+    extends_event_id = ext_res["written"][0]["event_id"]
+
+    # Independent property on device (must survive undo).
+    note_res = _apply(
+        client,
+        session["id"],
+        [
+            {
+                "operation": "create",
+                "target_kind": "property",
+                "client_ref": "inspection_note",
+                "fields": {
+                    "owner_type_id": ids["device"],
+                    "name": "inspection_note",
+                    "display_name": "巡检备注",
+                    "value_kind": "string",
+                },
+            }
+        ],
+    )
+    note_prop_id = note_res["written"][0]["target_id"]
+    note_event_id = note_res["written"][0]["event_id"]
+
+    # Rule referencing inherited asset_code (must cascade-undo).
+    rule_res = _apply(
+        client,
+        session["id"],
+        [
+            {
+                "operation": "create",
+                "target_kind": "rule",
+                "client_ref": "r_code_nonempty",
+                "fields": {
+                    "name": "device_asset_code_present",
+                    "display_name": "资产编码非空",
+                    "owner_kind": "object_type",
+                    "owner_id": ids["device"],
+                    "rule_kind": "constraint",
+                    "expression": "fiction_field_device.asset_code != ''",
+                },
+            }
+        ],
+    )
+    rule_id = rule_res["written"][0]["target_id"]
+    rule_event_id = rule_res["written"][0]["event_id"]
+
+    # Staged instance referencing inherited asset_code (must cascade-undo).
+    inst_res = _apply(
+        client,
+        session["id"],
+        [
+            {
+                "operation": "create",
+                "target_kind": "material_object",
+                "client_ref": "dev_inst",
+                "fields": {
+                    "type_id": ids["device"],
+                    "values": {"asset_code": "FA-001", "inspection_note": "正常"},
+                },
+            }
+        ],
+    )
+    inst_id = inst_res["written"][0]["target_id"]
+    inst_event_id = inst_res["written"][0]["event_id"]
+
+    listing = _unpublished(client, session["id"])
+    device_entry = next(i for i in listing["items"] if i["target_id"] == ids["device"])
+    assert set(device_entry["dependent_event_ids"]) == {rule_event_id, inst_event_id}
+    assert note_event_id not in device_entry["dependent_event_ids"]
+
+    undone = _undo(client, session["id"], extends_event_id)
+    assert undone.status_code == 200, undone.text
+    assert set(undone.json()["undone_event_ids"]) == {
+        extends_event_id,
+        rule_event_id,
+        inst_event_id,
+    }
+
+    draft = undone.json()["session"]["draft"]
+    device = next(o for o in draft["object_types"] if o["id"] == ids["device"])
+    assert device["extends"] is None
+    assert all(r["id"] != rule_id for r in draft["rules"])
+    assert any(p["id"] == note_prop_id for p in draft["properties"])
+    with client.app.state.session_factory() as db:
+        base = instance_store.baseline(db, session["workspace_id"], session["id"])
+        assert all(i["target_id"] != inst_id for i in base["items"])
+
+
+def test_publish_and_publish_issues_return_diagnostics_and_422_on_invalid_three_way_merge(client):
+    """P2: when a clean 3-way merge is structurally invalid (derived_by without extends),
+    /publish-issues returns 200 with diagnostics (publishable=False) and /publish returns
+    422 VALIDATION_FAILED with diagnostics instead of 500."""
+    seed = create_session(client)
+    created = _apply(
+        client,
+        seed["id"],
+        [
+            {
+                "operation": "create",
+                "target_kind": "object_type",
+                "client_ref": "parent",
+                "fields": {"name": "fiction_merge_parent", "display_name": "合并父类型"},
+            },
+            {
+                "operation": "create",
+                "target_kind": "property",
+                "client_ref": "tier",
+                "fields": {
+                    "owner_type_id": {"client_ref": "parent"},
+                    "name": "tier",
+                    "value_kind": "string",
+                },
+            },
+            {
+                "operation": "create",
+                "target_kind": "object_type",
+                "client_ref": "child",
+                "fields": {
+                    "name": "fiction_merge_child",
+                    "display_name": "合并子类型",
+                    "extends": {"client_ref": "parent"},
+                },
+            },
+        ],
+    )
+    ids = {w["client_ref"]: w["target_id"] for w in created["written"]}
+    assert publish(client, _current(client, seed["id"])).status_code == 200
+
+    session_a = create_session(client)
+    session_b = create_session(client)
+
+    # Session B adds derived_by referencing parent's property on child and publishes.
+    _apply(
+        client,
+        session_b["id"],
+        [
+            {
+                "operation": "patch",
+                "target_kind": "object_type",
+                "target_id": ids["child"],
+                "fields": {
+                    "derived_by": [
+                        {
+                            "kind": "simple",
+                            "conditions": [
+                                {
+                                    "path": {"property_id": ids["tier"], "links": []},
+                                    "operator": "eq",
+                                    "values": ["gold"],
+                                }
+                            ],
+                        }
+                    ]
+                },
+            }
+        ],
+    )
+    pub_b = publish(client, _current(client, session_b["id"]))
+    assert pub_b.status_code == 200, pub_b.text
+    latest_version_number = pub_b.json()["version"]["version"]
+
+    # Session A drops extends from child -> 3-way merge yields derived_by with extends=None.
+    _apply(
+        client,
+        session_a["id"],
+        [
+            {
+                "operation": "patch",
+                "target_kind": "object_type",
+                "target_id": ids["child"],
+                "fields": {"extends": None},
+            }
+        ],
+    )
+
+    # 1. /publish-issues returns 200 with publishable=False and structural diagnostic.
+    issues = _publish_issues(client, session_a["id"])
+    assert issues["publishable"] is False
+    assert any(
+        i["category"] == "structure" and i["code"] == "VALIDATION_FAILED" and i["message"]
+        for i in issues["issues"]
+    )
+
+    # 2. /publish-preview returns 200 with publishable=False and a fallback merged hash.
+    sa_cur = _current(client, session_a["id"])
+    preview_resp = client.post(
+        ROOT + f"/sessions/{sa_cur['id']}/publish-preview",
+        json={"expected_session_revision": sa_cur["revision"]},
+    )
+    assert preview_resp.status_code == 200, preview_resp.text
+    preview_body = preview_resp.json()
+    assert preview_body["validation"]["publishable"] is False
+
+    # 3. Strict /publish using preview's version and hash returns 422 with diagnostics (not 500).
+    pub_strict = client.post(
+        ROOT + f"/sessions/{sa_cur['id']}/publish",
+        json={
+            "expected_session_revision": sa_cur["revision"],
+            "expected_current_version_id": preview_body["current_version_id"],
+            "expected_merged_snapshot_sha256": preview_body["merged_snapshot_sha256"],
+            "expected_instance_change_sequence": preview_body["instance_change_sequence"],
+            "message": "should fail with 422",
+        },
+    )
+    assert pub_strict.status_code == 422, pub_strict.text
+    err = pub_strict.json()["error"]
+    assert err["code"] == "VALIDATION_FAILED"
+    assert err["errors"] and err["errors"][0]["message"]
+
+    # Published version did not advance.
+    assert client.get(ONTOLOGY + "/version").json()["version"] == latest_version_number
