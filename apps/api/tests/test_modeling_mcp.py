@@ -2319,7 +2319,7 @@ def test_apply_changes_structural_rejection_completeness_issues_and_auth(mcp_cli
                 }
             ],
             "reference_unknown",
-            "/ops/0/fields",
+            "/ops/0/fields/owner_type_id",
         ),
         (
             [
@@ -2334,9 +2334,9 @@ def test_apply_changes_structural_rejection_completeness_issues_and_auth(mcp_cli
                 }
             ],
             "client_ref_unknown",
-            "/ops/0/fields",
+            "/ops/0/fields/owner_type_id",
         ),
-        # Atomic rollback: valid op + duplicate-name op must reject completely.
+        # Atomic rollback: valid op + duplicate-name op must reject completely and point to op 1.
         (
             [
                 {
@@ -2352,9 +2352,9 @@ def test_apply_changes_structural_rejection_completeness_issues_and_auth(mcp_cli
                 },
             ],
             "validation_failed",
-            "/ops",
+            "/ops/1/fields/name",
         ),
-        # Unsafe SQL rejected.
+        # Unsafe SQL rejected at op 0 query_sql.
         (
             [
                 {
@@ -2369,9 +2369,9 @@ def test_apply_changes_structural_rejection_completeness_issues_and_auth(mcp_cli
                 }
             ],
             "sql_not_read_only",
-            "/ops",
+            "/ops/0/fields/query_sql",
         ),
-        # Unauthorized system schema rejected.
+        # Unauthorized system schema rejected at op 0 schema_name.
         (
             [
                 {
@@ -2387,7 +2387,7 @@ def test_apply_changes_structural_rejection_completeness_issues_and_auth(mcp_cli
                 }
             ],
             "source_not_registered",
-            "/ops",
+            "/ops/0/fields/schema_name",
         ),
     ]
     for ops, expected_code, expected_path in structural_cases:
@@ -3418,3 +3418,368 @@ def test_apply_changes_coupled_ratio_metric_migration_groups_atomically_and_undo
     assert num_after["dataset_id"] == ds1_id
     assert den_after["dataset_id"] == ds1_id
     assert obj_after["description"] == "独立无关修改"
+
+
+def test_apply_changes_diagnostics_point_to_op_index_including_batch_snapshot_column(mcp_client):
+    session = create_session(mcp_client)
+    order_id = next(o["id"] for o in session["draft"]["object_types"] if o["name"] == "order")
+    conn_id = _seed_tables(
+        mcp_client,
+        "星港快照仓",
+        "doris",
+        "dw_snap",
+        [
+            {
+                "name": "dim_store_snap",
+                "kind": "table",
+                "comment": "门店快照表",
+                "primary_key": ["store_id", "ds"],
+                "columns": [
+                    {"name": "store_id", "type": "VARCHAR(32)", "nullable": False, "comment": "门店号"},
+                    {"name": "ds", "type": "DATE", "nullable": False, "comment": "快照日期"},
+                    {"name": "amount", "type": "DECIMAL(12,2)", "nullable": True, "comment": "金额"},
+                ],
+            }
+        ],
+    )
+
+    # 1. Per-op element validation error at op index 3 carries /ops/3/fields/expression.
+    rule_res = _call(
+        mcp_client,
+        "apply_changes",
+        {
+            "session_id": session["id"],
+            "ops": [
+                {"operation": "create", "target_kind": "object_type", "fields": {"name": "fiction_ok_0"}},
+                {"operation": "create", "target_kind": "object_type", "fields": {"name": "fiction_ok_1"}},
+                {"operation": "create", "target_kind": "object_type", "fields": {"name": "fiction_ok_2"}},
+                {
+                    "operation": "create",
+                    "target_kind": "rule",
+                    "fields": {
+                        "name": "fiction_bad_rule",
+                        "owner_kind": "object_type",
+                        "owner_id": order_id,
+                        "rule_kind": "constraint",
+                        "expression": "",
+                    },
+                },
+            ],
+        },
+    )
+    assert rule_res["isError"] is False
+    assert rule_res["structuredContent"]["ok"] is False
+    assert rule_res["structuredContent"]["errors"][0]["path"] == "/ops/3/fields/expression"
+
+    # 2. Whole-batch synced-table snapshot column check locates failing op index 2.
+    snap_res = _call(
+        mcp_client,
+        "apply_changes",
+        {
+            "session_id": session["id"],
+            "ops": [
+                {
+                    "operation": "create",
+                    "target_kind": "dataset",
+                    "fields": {
+                        "name": "ds_ok_snap_0",
+                        "source_kind": "table",
+                        "connection_id": conn_id,
+                        "schema_name": "dw_snap",
+                        "table_name": "dim_store_snap",
+                        "snapshot_date_column": "ds",
+                    },
+                },
+                {
+                    "operation": "create",
+                    "target_kind": "object_type",
+                    "fields": {"name": "fiction_snap_obj"},
+                },
+                {
+                    "operation": "create",
+                    "target_kind": "dataset",
+                    "fields": {
+                        "name": "ds_bad_snap_2",
+                        "source_kind": "table",
+                        "connection_id": conn_id,
+                        "schema_name": "dw_snap",
+                        "table_name": "dim_store_snap",
+                        "snapshot_date_column": "amount",
+                    },
+                },
+            ],
+        },
+    )
+    assert snap_res["isError"] is False
+    ssc = snap_res["structuredContent"]
+    assert ssc["ok"] is False
+    assert ssc["code"] == "column_not_found"
+    assert ssc["errors"][0]["path"] == "/ops/2/fields/snapshot_date_column"
+
+    # 3. Nested container error uses JSON Pointer segments with op index (no bracket notation).
+    filter_res = _call(
+        mcp_client,
+        "apply_changes",
+        {
+            "session_id": session["id"],
+            "ops": [
+                {"operation": "create", "target_kind": "object_type", "fields": {"name": "fiction_ok_first"}},
+                {
+                    "operation": "create",
+                    "target_kind": "metric",
+                    "fields": {
+                        "name": "fiction_bad_filter",
+                        "kind": "simple",
+                        "dataset_id": session["draft"]["datasets"][0]["id"],
+                        "aggregation": "count",
+                        "filters": [{"column": None, "operator": "eq", "values": ["a"]}],
+                    },
+                },
+            ],
+        },
+    )
+    assert filter_res["isError"] is False
+    assert filter_res["structuredContent"]["errors"][0]["path"] == "/ops/1/fields/filters/0/column"
+
+
+def test_add_objects_from_tables_diagnostics_include_object_and_value_type_index(mcp_client):
+    session = create_session(mcp_client)
+    mat = mcp_client.post(
+        ROOT + "/materials",
+        params={"name": "星港多表材料.md"},
+        content="第一行正文\n第二行正文\n第三行正文".encode(),
+    ).json()
+    _seed_tables(
+        mcp_client,
+        "星港多表仓",
+        "doris",
+        "dw_idx",
+        [
+            {
+                "name": f"dim_item_{i}",
+                "kind": "table",
+                "comment": f"表{i}",
+                "primary_key": ["id"],
+                "columns": [
+                    {"name": "id", "type": "BIGINT", "nullable": False, "comment": "主键"},
+                    {"name": "status", "type": "VARCHAR(32)", "nullable": True, "comment": "状态：A/B"},
+                ],
+            }
+            for i in range(3)
+        ],
+    )
+
+    # Object index 2 missing evidence locator -> /objects/2/evidence/0/locator.
+    bad_obj_ev = _call(
+        mcp_client,
+        "add_objects_from_tables",
+        {
+            "session_id": session["id"],
+            "objects": [
+                {"table": "dw_idx.dim_item_0", "name": "idx_obj_0"},
+                {"table": "dw_idx.dim_item_1", "name": "idx_obj_1"},
+                {
+                    "table": "dw_idx.dim_item_2",
+                    "name": "idx_obj_2",
+                    "evidence": [{"kind": "material", "material_id": mat["id"]}],
+                },
+            ],
+        },
+    )
+    assert bad_obj_ev["isError"] is False
+    assert bad_obj_ev["structuredContent"]["errors"][0]["path"] == "/objects/2/evidence/0/locator"
+
+    # Extra field inside material evidence locator omits pydantic union discriminator 'material'.
+    bad_locator_field = _call(
+        mcp_client,
+        "add_objects_from_tables",
+        {
+            "session_id": session["id"],
+            "objects": [
+                {"table": "dw_idx.dim_item_0", "name": "idx_obj_a"},
+                {
+                    "table": "dw_idx.dim_item_1",
+                    "name": "idx_obj_b",
+                    "evidence": [
+                        {
+                            "kind": "material",
+                            "material_id": mat["id"],
+                            "locator": {"line_start": 1, "line_end": 1, "quote_text": "第一行正文"},
+                        }
+                    ],
+                },
+            ],
+        },
+    )
+    assert bad_locator_field["isError"] is False
+    bad_path = bad_locator_field["structuredContent"]["errors"][0]["path"]
+    assert bad_path == "/objects/1/evidence/0/locator/quote_text"
+    assert "/material/" not in bad_path
+
+    # Existing object name collision at objects[2] points to /objects/2/name.
+    existing_name = session["draft"]["object_types"][0]["name"]
+    dup_obj = _call(
+        mcp_client,
+        "add_objects_from_tables",
+        {
+            "session_id": session["id"],
+            "objects": [
+                {"table": "dw_idx.dim_item_0", "name": "idx_dup_0"},
+                {"table": "dw_idx.dim_item_1", "name": "idx_dup_1"},
+                {"table": "dw_idx.dim_item_2", "name": existing_name},
+            ],
+        },
+    )
+    assert dup_obj["isError"] is False
+    assert dup_obj["structuredContent"]["errors"][0]["path"] == "/objects/2/name"
+
+    # Value type index 1 bad evidence -> /value_types/1/evidence/0/locator.
+    bad_vt_ev = _call(
+        mcp_client,
+        "add_objects_from_tables",
+        {
+            "session_id": session["id"],
+            "objects": [
+                {"table": "dw_idx.dim_item_0", "name": "idx_vt_obj_0"},
+                {"table": "dw_idx.dim_item_1", "name": "idx_vt_obj_1"},
+            ],
+            "value_types": [
+                {"name": "idx_vt_0", "columns": ["idx_vt_obj_0.status"]},
+                {
+                    "name": "idx_vt_1",
+                    "columns": ["idx_vt_obj_1.status"],
+                    "evidence": [{"kind": "material", "material_id": mat["id"]}],
+                },
+            ],
+        },
+    )
+    assert bad_vt_ev["isError"] is False
+    assert bad_vt_ev["structuredContent"]["errors"][0]["path"] == "/value_types/1/evidence/0/locator"
+
+
+def test_apply_changes_metric_errors_validate_only_declared_kind_without_pydantic_internals(
+    mcp_client,
+):
+    session = create_session(mcp_client)
+    ds_id = session["draft"]["datasets"][0]["id"]
+
+    # 1. Missing or invalid kind -> single error listing all legal kinds.
+    for fields in (
+        {"name": "fiction_missing_kind", "dataset_id": ds_id},
+        {"name": "fiction_illegal_kind", "kind": "derived", "dataset_id": ds_id},
+    ):
+        res = _call(
+            mcp_client,
+            "apply_changes",
+            {
+                "session_id": session["id"],
+                "ops": [
+                    {"operation": "create", "target_kind": "object_type", "fields": {"name": "fiction_pad"}},
+                    {"operation": "create", "target_kind": "metric", "fields": fields},
+                ],
+            },
+        )
+        assert res["isError"] is False
+        sc = res["structuredContent"]
+        assert sc["ok"] is False
+        assert len(sc["errors"]) == 1
+        assert sc["errors"][0]["path"] == "/ops/1/fields/kind"
+        for legal in ("simple", "ratio", "expression"):
+            assert legal in sc["errors"][0]["message"]
+
+    # 2. Declared kind validates only that branch; zero pydantic internal names in paths.
+    per_kind_cases = [
+        (
+            {
+                "name": "fiction_bad_simple",
+                "kind": "simple",
+                "dataset_id": ds_id,
+                "aggregation": "sum",
+                "measure_property_id": str(uuid4()),
+            },
+            {"/ops/1/fields/measure_property_id"},
+            {"RatioMetric", "ExpressionMetric", "SimpleMetric", "function-after", "numerator_id"},
+        ),
+        (
+            {
+                "name": "fiction_bad_ratio",
+                "kind": "ratio",
+                "dataset_id": ds_id,
+            },
+            {"/ops/1/fields/numerator_id", "/ops/1/fields/denominator_id", "/ops/1/fields/dataset_id"},
+            {"RatioMetric", "ExpressionMetric", "SimpleMetric", "function-after", "aggregation", "expression"},
+        ),
+        (
+            {
+                "name": "fiction_bad_expr",
+                "kind": "expression",
+                "dataset_id": ds_id,
+            },
+            {"/ops/1/fields/expression"},
+            {"RatioMetric", "ExpressionMetric", "SimpleMetric", "function-after", "numerator_id", "aggregation"},
+        ),
+    ]
+    for metric_fields, expected_paths, forbidden_tokens in per_kind_cases:
+        res = _call(
+            mcp_client,
+            "apply_changes",
+            {
+                "session_id": session["id"],
+                "ops": [
+                    {"operation": "create", "target_kind": "object_type", "fields": {"name": "fiction_pad_m"}},
+                    {"operation": "create", "target_kind": "metric", "fields": metric_fields},
+                ],
+            },
+        )
+        assert res["isError"] is False
+        errors = res["structuredContent"]["errors"]
+        paths = {err["path"] for err in errors}
+        assert expected_paths <= paths, (metric_fields["kind"], paths)
+        for path in paths:
+            assert path.startswith("/ops/1/fields")
+            for forbidden in forbidden_tokens:
+                assert forbidden not in path, (forbidden, path)
+
+
+def test_apply_changes_description_provides_valid_metric_and_evidence_examples(mcp_client):
+    from ontofoundry_api.api.mcp_modeling import (
+        MATERIAL_EVIDENCE_EXAMPLE,
+        METRIC_CREATE_EXAMPLES,
+    )
+    from ontofoundry_api.domain.core import (
+        ExpressionMetric,
+        MaterialEvidence,
+        RatioMetric,
+        SimpleMetric,
+    )
+
+    listed = {
+        tool["name"]: tool
+        for tool in _rpc(mcp_client, "tools/list").json()["result"]["tools"]
+    }
+    tool = listed["apply_changes"]
+    description = tool["description"]
+    validator = Draft202012Validator(tool["inputSchema"])
+
+    metric_models = {
+        "simple": SimpleMetric,
+        "ratio": RatioMetric,
+        "expression": ExpressionMetric,
+    }
+    for kind, model_cls in metric_models.items():
+        example = METRIC_CREATE_EXAMPLES[kind]
+        assert json.dumps(example, ensure_ascii=False) in description
+        validator.validate(example)
+        op, = example["ops"]
+        assert op["operation"] == "create"
+        assert op["target_kind"] == "metric"
+        model_cls.model_validate({"id": str(uuid4()), **op["fields"]})
+
+    assert json.dumps(MATERIAL_EVIDENCE_EXAMPLE, ensure_ascii=False) in description
+    MaterialEvidence.model_validate(
+        {
+            "id": str(uuid4()),
+            "material_sha256": "0" * 64,
+            **MATERIAL_EVIDENCE_EXAMPLE,
+        }
+    )

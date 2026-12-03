@@ -198,7 +198,9 @@ def test_turn_prompt_roundtrips_session_id_and_attachments():
         session_id="sess-42",
         attachments=attachments,
     )
-    assert prompt.startswith("[OntoFoundry 会话]\nsession_id: sess-42\n本条消息附带材料：\n")
+    assert prompt.startswith(
+        "[OntoFoundry 会话]\nsession_id: sess-42\n权限模式: 计划（plan）\n本条消息附带材料：\n"
+    )
     assert "- 《采购说明.md》（mat-1）" in prompt
     assert "- 《规格（v2）》副本.yaml》（mat-2）" in prompt
 
@@ -208,6 +210,29 @@ def test_turn_prompt_roundtrips_session_id_and_attachments():
         {"name": "采购说明.md", "id": "mat-1"},
         {"name": "规格（v2）》副本.yaml", "id": "mat-2"},
     ]
+
+
+@pytest.mark.parametrize(
+    ("permission_mode", "expected_line"),
+    [
+        ("plan", "权限模式: 计划（plan）"),
+        ("acceptEdits", "权限模式: 自动写入（acceptEdits）"),
+    ],
+)
+def test_turn_prompt_includes_permission_mode_and_strips_header(
+    permission_mode: str, expected_line: str
+):
+    prompt = build_turn_prompt(
+        "只改虚构工单说明",
+        session_id="sess-77",
+        permission_mode=permission_mode,
+        attachments=[{"id": "mat-7", "name": "说明.md"}],
+    )
+    header, body = split_turn_prompt(prompt)
+    assert expected_line in header.splitlines()
+    assert body == "只改虚构工单说明"
+    assert "权限模式:" not in body
+    assert parse_header_attachments(header) == [{"name": "说明.md", "id": "mat-7"}]
 
 
 def test_turn_prompt_without_text_or_without_attachments():

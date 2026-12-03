@@ -34,7 +34,14 @@ def test_modeling_skill_guides_review_after_import_or_handoff():
     method = skill.split("导入或接手已有草稿后：", 1)[1].split("专题方法：", 1)[0]
     assert method.index("list_changes") < method.index("分页读完相关表结构")
     assert "有依据就补全快照列、物理连接" in method
+    assert "data_join" in method
+    assert "新外键属性" in method and "关系重化成对象" in method and "新观测映射" in method
     assert "业务取舍才用提问卡" in method
+    assert "卡片只放这部分" in method
+
+    principles = (BASE / "skills/ontology-modeling/references/principles.md").read_text(encoding="utf-8")
+    assert "小补全，直接写入" in principles
+    assert "新外键属性" in principles and "新建观测映射" in principles
 
 
 def test_migration_guide_covers_upgrade_order_token_odw_and_non_preview_snapshot_sql():

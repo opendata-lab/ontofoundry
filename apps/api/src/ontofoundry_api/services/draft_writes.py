@@ -53,8 +53,11 @@ from ontofoundry_api.domain.canonical import canonical, element_sha256
 from ontofoundry_api.domain.core import (
     CoreDraft,
     DatasetColumn,
+    ExpressionMetric,
     MaterialLink,
     MaterialObject,
+    RatioMetric,
+    SimpleMetric,
 )
 from ontofoundry_api.domain.dependencies import reference_index
 from ontofoundry_api.domain.evidence import (
@@ -81,6 +84,7 @@ from ontofoundry_api.domain.models import (
 )
 from ontofoundry_api.domain.snapshot import draft_sha256
 from ontofoundry_api.domain.validation import (
+    GraphValidationError,
     _action,
     _derived,
     _join,
@@ -130,6 +134,225 @@ def _unfold_groups(items: list[ParsedItem]) -> None:
             item.depends_on = sorted({*item.depends_on, *peers})
 
 
+_METRIC_MODELS = {
+    "simple": SimpleMetric,
+    "ratio": RatioMetric,
+    "expression": ExpressionMetric,
+}
+_METRIC_KINDS_TEXT = "、".join(_METRIC_MODELS)
+_PYDANTIC_WRAPPER_PREFIXES = (
+    "function-after[",
+    "function-before[",
+    "function-wrap[",
+    "function-plain[",
+    "tagged-union[",
+)
+_UNION_BRANCH_NAMES = frozenset(
+    {
+        "SimpleMetric",
+        "RatioMetric",
+        "ExpressionMetric",
+        "MaterialEvidence",
+        "ManualEvidence",
+        "DirectJoin",
+        "MappingTableJoin",
+        "MappingKey",
+        "PropertiesKey",
+        "DerivedSimple",
+        "DerivedExpression",
+        "SetPropertyEffect",
+        "AddLinkEffect",
+        "RemoveLinkEffect",
+        "CreateObjectEffect",
+        "ColumnBinding",
+        "ExpressionBinding",
+    }
+)
+
+
+def _clean_pydantic_loc(
+    loc: tuple[Any, ...], data: Any, *, err_type: str = ""
+) -> list[str]:
+    """Strip Pydantic internal validator/union branch wrappers from an error location."""
+    parts: list[str] = []
+    cur = data
+    last_idx = len(loc) - 1
+    for idx, seg in enumerate(loc):
+        text = str(seg)
+        if text.startswith(_PYDANTIC_WRAPPER_PREFIXES) or text in _UNION_BRANCH_NAMES:
+            continue
+        if isinstance(cur, dict):
+            if seg in cur:
+                parts.append(text)
+                cur = cur[seg]
+                continue
+            # Discriminator tag (e.g. 'material' or 'expression') appears as an intermediate
+            # union wrapper or on a branch-level value_error, never as a missing/extra leaf field.
+            if (
+                isinstance(seg, str)
+                and cur.get("kind") == seg
+                and (idx < last_idx or err_type == "value_error")
+            ):
+                continue
+        elif isinstance(cur, list) and isinstance(seg, int):
+            parts.append(text)
+            if 0 <= seg < len(cur):
+                cur = cur[seg]
+            continue
+        parts.append(text)
+    return parts
+
+
+def _find_value_path(node: Any, needle: Any) -> list[str] | None:
+    if node == needle:
+        return []
+    if isinstance(node, dict):
+        for key, value in node.items():
+            sub = _find_value_path(value, needle)
+            if sub is not None:
+                return [str(key), *sub]
+    elif isinstance(node, list):
+        for idx, item in enumerate(node):
+            sub = _find_value_path(item, needle)
+            if sub is not None:
+                return [str(idx), *sub]
+    return None
+
+
+def _tag_service_error(
+    exc: ServiceError,
+    *,
+    op_index: int | None,
+    field_path: str = "",
+    scope: str = "fields",
+) -> ServiceError:
+    if op_index is None:
+        return exc
+    raw_errors = exc.details.get("errors")
+    tagged: list[dict[str, Any]] = []
+    if isinstance(raw_errors, list) and raw_errors:
+        for entry in raw_errors:
+            if not isinstance(entry, dict):
+                continue
+            item = dict(entry)
+            item.setdefault("op_index", op_index)
+            item.setdefault("scope", scope)
+            if not item.get("path") and field_path:
+                item["path"] = field_path
+            tagged.append(item)
+    if not tagged:
+        tagged = [
+            {
+                "path": field_path,
+                "op_index": op_index,
+                "scope": scope,
+                "code": exc.code.lower(),
+                "message": str(exc),
+            }
+        ]
+    return ServiceError(
+        str(exc),
+        code=exc.code,
+        status_code=exc.status_code,
+        details={**exc.details, "op_index": op_index, "errors": tagged},
+    )
+
+
+def _extract_graph_error(exc: Exception) -> GraphValidationError | None:
+    if isinstance(exc, GraphValidationError):
+        return exc
+    if isinstance(exc, ValidationError):
+        for err in exc.errors():
+            cause = (err.get("ctx") or {}).get("error")
+            if isinstance(cause, GraphValidationError):
+                return cause
+    return None
+
+
+def _resolve_op_index(
+    target_ids: list[str] | None, op_index_by_target_id: dict[str, int] | None
+) -> int | None:
+    if not target_ids or not op_index_by_target_id:
+        return None
+    for tid in target_ids:
+        if tid in op_index_by_target_id:
+            return op_index_by_target_id[tid]
+    return None
+
+
+def _graph_error_to_service_error(
+    exc: GraphValidationError,
+    op_index_by_target_id: dict[str, int] | None,
+    *,
+    prefix: str = "定义引用校验失败：",
+) -> ServiceError:
+    errors: list[dict[str, Any]] = []
+    for entry in exc.entries:
+        target_ids = entry.get("target_ids")
+        op_index = _resolve_op_index(
+            [str(tid) for tid in target_ids] if isinstance(target_ids, list) else None,
+            op_index_by_target_id,
+        )
+        err_item: dict[str, Any] = {
+            "path": str(entry.get("field_path") or ""),
+            "code": "validation_failed",
+            "message": str(entry.get("message") or str(exc)),
+        }
+        if op_index is not None:
+            err_item["op_index"] = op_index
+            err_item["scope"] = "fields"
+        errors.append(err_item)
+    details: dict[str, Any] = {}
+    if errors:
+        details["errors"] = errors
+        first_op = next((e["op_index"] for e in errors if "op_index" in e), None)
+        if first_op is not None:
+            details["op_index"] = first_op
+    return ServiceError(
+        prefix + str(exc),
+        code="VALIDATION_FAILED",
+        status_code=422,
+        details=details,
+    )
+
+
+def _validate_element_model(
+    target_kind: str, after: dict[str, Any], *, op_index: int
+) -> dict[str, Any]:
+    if target_kind == "metric":
+        metric_kind = after.get("kind")
+        model_cls = _METRIC_MODELS.get(metric_kind) if isinstance(metric_kind, str) else None
+        if model_cls is None:
+            msg = (
+                f"指标缺少 kind，合法 kind 为：{_METRIC_KINDS_TEXT}"
+                if metric_kind is None
+                else f"指标 kind '{metric_kind}' 非法，合法 kind 为：{_METRIC_KINDS_TEXT}"
+            )
+            raise ServiceError(
+                msg,
+                code="VALIDATION_FAILED",
+                status_code=422,
+                details={
+                    "op_index": op_index,
+                    "errors": [
+                        {
+                            "path": "kind",
+                            "op_index": op_index,
+                            "scope": "fields",
+                            "code": "validation_failed",
+                            "message": msg,
+                        }
+                    ],
+                },
+            )
+        return model_cls.model_validate(after).model_dump(mode="json")
+    return (
+        TypeAdapter(ELEMENT_MODELS[ElementKind(target_kind)])
+        .validate_python(after)
+        .model_dump(mode="json")
+    )
+
+
 def check_batch_evidence(db, workspace_id, before, candidate, items, lookup) -> None:
     owners: dict[str, str] = {}
     for snapshot in (before, candidate):
@@ -137,17 +360,29 @@ def check_batch_evidence(db, workspace_id, before, candidate, items, lookup) -> 
         for collection in PROPOSAL_COLLECTIONS.values():
             for element in snapshot.get(collection, []):
                 owner = element["id"]
-                for evidence in element.get("evidence", []):
+                for ev_idx, evidence in enumerate(element.get("evidence", [])):
                     identity = evidence["id"]
                     if identity in seen or (identity in owners and owners[identity] != owner):
-                        raise EvidenceError("EVIDENCE_ID_DUPLICATE", "证据 UUID 不能重复或转移归属")
+                        raise EvidenceError(
+                            "EVIDENCE_ID_DUPLICATE",
+                            "证据 UUID 不能重复或转移归属",
+                            element_id=str(owner),
+                            field_path=f"evidence/{ev_idx}/id",
+                        )
                     seen[identity] = owner
                     owners[identity] = owner
     for item in items:
-        for evidence in [*item.evidence, *((item.after or {}).get("evidence", []))]:
+        for ev_idx, evidence in enumerate(
+            [*item.evidence, *((item.after or {}).get("evidence", []))]
+        ):
             identity = evidence["id"]
             if identity in owners and owners[identity] != item.target_id:
-                raise EvidenceError("EVIDENCE_ID_DUPLICATE", "同一批内的证据 UUID 不能复用于其他目标")
+                raise EvidenceError(
+                    "EVIDENCE_ID_DUPLICATE",
+                    "同一批内的证据 UUID 不能复用于其他目标",
+                    element_id=item.target_id,
+                    field_path=f"evidence/{ev_idx}/id",
+                )
             owners[identity] = item.target_id
             collision = db.get(InstanceEvidenceRecord, identity)
             if collision and (
@@ -156,9 +391,20 @@ def check_batch_evidence(db, workspace_id, before, candidate, items, lookup) -> 
                 or item.target_kind not in INSTANCE_KINDS
                 or collision.owner_kind != instance_store.OWNERS[item.target_kind]
             ):
-                raise EvidenceError("EVIDENCE_ID_DUPLICATE", "证据 UUID 不能转移到其他实例")
+                raise EvidenceError(
+                    "EVIDENCE_ID_DUPLICATE",
+                    "证据 UUID 不能转移到其他实例",
+                    element_id=item.target_id,
+                    field_path=f"evidence/{ev_idx}/id",
+                )
             if evidence["kind"] == "material":
-                check_material_evidence(evidence, lookup, "证据")
+                check_material_evidence(
+                    evidence,
+                    lookup,
+                    "证据",
+                    element_id=item.target_id,
+                    path_prefix=f"evidence/{ev_idx}",
+                )
 
 
 def _no_required_rules(model: OntologyDraft, items: list[ParsedItem]) -> None:
@@ -167,20 +413,36 @@ def _no_required_rules(model: OntologyDraft, items: list[ParsedItem]) -> None:
 
     rules = {str(r.id): r for r in model.rules}
     culprits: dict[str, list[str]] = {}
+    errors: list[dict[str, Any]] = []
     for item in items:
         rule = rules.get(item.target_id) if item.target_kind == "rule" and item.after is not None else None
         if rule is not None and (names := only_says_required(model, rule)):
-            culprits[item.target_id] = [
+            msg = (
                 f"规则 {rule_label(rule)}（{rule.expression}）只要求 {'、'.join(names)} 不为空："
                 "是否必填在属性上设置，不写成规则"
-            ]
+            )
+            culprits[item.target_id] = [msg]
+            errors.append(
+                {
+                    "path": "expression",
+                    "op_index": item.ordinal,
+                    "scope": "fields",
+                    "code": "validation_failed",
+                    "message": msg,
+                }
+            )
     if culprits:
         issues = [m for found in culprits.values() for m in found]
         raise ServiceError(
             "候选图校验未通过：" + "；".join(issues),
             code="VALIDATION_FAILED",
             status_code=422,
-            details={"issues": issues, "culprits": culprits},
+            details={
+                "issues": issues,
+                "culprits": culprits,
+                "op_index": errors[0]["op_index"],
+                "errors": errors,
+            },
         )
 
 DRAFT_UNDO_CUTOFF_NAME = "draft_undo"
@@ -261,6 +523,7 @@ def _prepare_evidence(
     actor: str,
     now,
     preserve_manual_evidence: bool = False,
+    op_index: int | None = None,
 ) -> None:
     """Fill server-owned fields on new evidence before Pydantic validation (MM-08).
 
@@ -280,57 +543,63 @@ def _prepare_evidence(
         if kind == "material":
             material_id = entry.get("material_id")
             if not isinstance(material_id, str) or not material_id.strip():
+                err_item: dict[str, Any] = {
+                    "path": f"evidence/{ev_idx}/material_id",
+                    "code": "evidence_invalid",
+                    "message": "材料证据缺少有效的 material_id",
+                }
+                if op_index is not None:
+                    err_item["op_index"] = op_index
+                    err_item["scope"] = "fields"
                 raise ServiceError(
                     "材料证据缺少有效的 material_id",
                     code="VALIDATION_FAILED",
                     status_code=422,
-                    details={
-                        "errors": [
-                            {
-                                "path": f"evidence.{ev_idx}.material_id",
-                                "code": "evidence_invalid",
-                                "message": "材料证据缺少有效的 material_id",
-                            }
-                        ]
-                    },
+                    details={"errors": [err_item]},
                 )
             locator = entry.get("locator")
             if not isinstance(locator, dict):
+                err_item = {
+                    "path": f"evidence/{ev_idx}/locator",
+                    "code": "evidence_invalid",
+                    "message": "材料证据缺少有效的 locator",
+                }
+                if op_index is not None:
+                    err_item["op_index"] = op_index
+                    err_item["scope"] = "fields"
                 raise ServiceError(
                     "材料证据缺少有效的 locator",
                     code="VALIDATION_FAILED",
                     status_code=422,
-                    details={
-                        "errors": [
-                            {
-                                "path": f"evidence.{ev_idx}.locator",
-                                "code": "evidence_invalid",
-                                "message": "材料证据缺少有效的 locator",
-                            }
-                        ]
-                    },
+                    details={"errors": [err_item]},
                 )
             for bound_field in ("line_start", "line_end"):
                 bound_val = locator.get(bound_field)
                 if isinstance(bound_val, bool) or not isinstance(bound_val, int):
+                    err_item = {
+                        "path": f"evidence/{ev_idx}/locator/{bound_field}",
+                        "code": "evidence_invalid",
+                        "message": f"材料证据 locator 缺少有效的整数 {bound_field}",
+                    }
+                    if op_index is not None:
+                        err_item["op_index"] = op_index
+                        err_item["scope"] = "fields"
                     raise ServiceError(
                         f"材料证据 locator 缺少有效的整数 {bound_field}",
                         code="VALIDATION_FAILED",
                         status_code=422,
-                        details={
-                            "errors": [
-                                {
-                                    "path": f"evidence.{ev_idx}.locator.{bound_field}",
-                                    "code": "evidence_invalid",
-                                    "message": f"材料证据 locator 缺少有效的整数 {bound_field}",
-                                }
-                            ]
-                        },
+                        details={"errors": [err_item]},
                     )
             _fill_material_sha(entry, lookup)
             if not entry.get("id"):
                 entry["id"] = str(uuid5(UUID(target_id), canonical(entry)))
-            check_material_evidence(entry, lookup, "证据")
+            check_material_evidence(
+                entry,
+                lookup,
+                "证据",
+                element_id=target_id,
+                path_prefix=f"evidence/{ev_idx}",
+            )
         elif kind == "manual":
             if not entry.get("id"):
                 entry["id"] = str(uuid4())
@@ -348,18 +617,30 @@ def _check_datasets_for_write(
     workspace_id: str,
     before_defs: dict[str, Any],
     after_defs: dict[str, Any],
+    *,
+    op_index_by_target_id: dict[str, int] | None = None,
 ) -> list[dict[str, str]]:
     """Reject unauthorized sources, bad dialects, unsafe SQL and known missing columns;
     return unbound/unsynced datasets as non-blocking completeness issues (MM-02)."""
     issues: list[dict[str, str]] = []
     snapshot_tables_cache: dict[tuple[str, str], dict[str, dict[str, Any]] | None] = {}
     for index, dataset in datasets_to_check(before_defs, after_defs):
+        ds_op_idx = (
+            op_index_by_target_id.get(str(dataset.id))
+            if op_index_by_target_id
+            else None
+        )
         label = dataset.display_name or dataset.name
         if not dataset.connection_id:
             # Query datasets must still pass read-only SQL validation before a
             # connection is bound, using the explicit or default dialect (fix #7).
             if dataset.source_kind == "query":
-                parse_query(dataset.query_sql, dataset.dialect)
+                try:
+                    parse_query(dataset.query_sql, dataset.dialect)
+                except ServiceError as exc:
+                    raise _tag_service_error(
+                        exc, op_index=ds_op_idx, field_path="query_sql"
+                    ) from exc
             issues.append(
                 {
                     "target_kind": "dataset",
@@ -370,14 +651,25 @@ def _check_datasets_for_write(
                 }
             )
             continue
-        source = resolve_dataset(db, workspace_id, dataset, registered=False)
+        try:
+            source = resolve_dataset(db, workspace_id, dataset, registered=False)
+        except ServiceError as exc:
+            raise _tag_service_error(
+                exc, op_index=ds_op_idx, field_path="connection_id"
+            ) from exc
         if dataset.source_kind == "query":
-            tree = parse_query(dataset.query_sql, source.connection.kind)
+            try:
+                tree = parse_query(dataset.query_sql, source.connection.kind)
+            except ServiceError as exc:
+                raise _tag_service_error(
+                    exc, op_index=ds_op_idx, field_path="query_sql"
+                ) from exc
             refs = physical_tables(tree)
         else:
             refs = [TableReference(dataset.schema_name, dataset.table_name)]
         tables: dict[tuple[str, str], dict[str, Any]] = {}
         unsynced = False
+        source_field = "query_sql" if dataset.source_kind == "query" else "schema_name"
         for ref in refs:
             schema = ref.schema or source.schema or ""
             config = source.connection.config_json
@@ -387,12 +679,20 @@ def _check_datasets_for_write(
                 else None
             )
             if ref.catalog and ref.catalog != source.database:
-                raise DatasetSourceError(
-                    "数据集不能跨连接或数据库引用", code="SOURCE_NOT_REGISTERED"
+                raise _tag_service_error(
+                    DatasetSourceError(
+                        "数据集不能跨连接或数据库引用", code="SOURCE_NOT_REGISTERED"
+                    ),
+                    op_index=ds_op_idx,
+                    field_path=source_field,
                 )
             if schema.lower() in _SYSTEM_SCHEMAS or (allowed and schema not in allowed):
-                raise DatasetSourceError(
-                    "来源不在连接允许的业务范围", code="SOURCE_NOT_REGISTERED"
+                raise _tag_service_error(
+                    DatasetSourceError(
+                        "来源不在连接允许的业务范围", code="SOURCE_NOT_REGISTERED"
+                    ),
+                    op_index=ds_op_idx,
+                    field_path=source_field,
                 )
             snap_key = (source.connection.id, schema)
             if snap_key not in snapshot_tables_cache:
@@ -452,18 +752,40 @@ def _check_datasets_for_write(
                     "string",
                     "integer",
                 }:
-                    raise DatasetSourceError(
-                        "快照日期列不存在，或不是日期类、可按日期排序的文本/整数列",
-                        code="COLUMN_NOT_FOUND",
+                    raise _tag_service_error(
+                        DatasetSourceError(
+                            f"数据集 {label} 的快照日期列 {dataset.snapshot_date_column} 不存在，"
+                            "或不是日期类、可按日期排序的文本/整数列",
+                            code="COLUMN_NOT_FOUND",
+                        ),
+                        op_index=ds_op_idx,
+                        field_path="snapshot_date_column",
                     )
             updated = dataset.model_copy(
                 update={"columns": [DatasetColumn.model_validate(c) for c in synced_cols]}
             )
             after_defs["datasets"][index] = updated.model_dump(mode="json")
 
-    validate_source_columns(after_defs)
+    try:
+        validate_source_columns(after_defs)
+    except ServiceError as exc:
+        target_id = exc.details.get("target_id")
+        dataset_id = exc.details.get("dataset_id")
+        op_idx = _resolve_op_index(
+            [str(tid) for tid in (target_id, dataset_id) if tid],
+            op_index_by_target_id,
+        )
+        raise _tag_service_error(
+            exc,
+            op_index=op_idx,
+            field_path=str(exc.details.get("field_path") or ""),
+        ) from exc
     try:
         validate_core_graph(CoreDraft.model_validate(after_defs))
+    except GraphValidationError as exc:
+        raise _graph_error_to_service_error(
+            exc, op_index_by_target_id, prefix="定义引用校验失败："
+        ) from exc
     except ValueError as exc:
         raise ServiceError(
             "定义引用校验失败：" + str(exc), code="VALIDATION_FAILED", status_code=422
@@ -605,14 +927,19 @@ def _parse_ops(
             op = raw if isinstance(raw, DraftChangeOp) else DraftChangeOp.model_validate(raw)
         except ValidationError as exc:
             details = [
-                {"path": ".".join(str(p) for p in err["loc"]), "message": err["msg"]}
+                {
+                    "path": "/".join(_clean_pydantic_loc(err["loc"], raw)),
+                    "op_index": index,
+                    "scope": "op",
+                    "message": err["msg"],
+                }
                 for err in exc.errors()[:10]
             ]
             raise ServiceError(
                 f"第 {index + 1} 项修改格式无效：{exc}",
                 code="VALIDATION_FAILED",
                 status_code=422,
-                details={"errors": details},
+                details={"op_index": index, "errors": details},
             ) from exc
         parsed_ops.append(op)
 
@@ -624,27 +951,47 @@ def _parse_ops(
     for n, op in enumerate(parsed_ops):
         if op.client_ref:
             if op.client_ref in refs:
-                raise ServiceError(
-                    f"client_ref {op.client_ref} 重复",
-                    code="CLIENT_REF_DUPLICATE",
-                    status_code=422,
+                raise _tag_service_error(
+                    ServiceError(
+                        f"client_ref {op.client_ref} 重复",
+                        code="CLIENT_REF_DUPLICATE",
+                        status_code=422,
+                    ),
+                    op_index=n,
+                    field_path="client_ref",
+                    scope="op",
                 )
             refs[op.client_ref] = n
         if op.operation == "create":
             if op.fields is None:
-                raise ServiceError(
-                    "新增操作必须提供 fields", code="OPERATION_SHAPE", status_code=422
+                raise _tag_service_error(
+                    ServiceError(
+                        "新增操作必须提供 fields", code="OPERATION_SHAPE", status_code=422
+                    ),
+                    op_index=n,
+                    field_path="fields",
+                    scope="op",
                 )
             if op.target_id is not None:
                 try:
                     tid = str(UUID(op.target_id))
                 except ValueError as exc:
-                    raise ServiceError(
-                        "新增目标 UUID 格式无效", code="VALIDATION_FAILED", status_code=422
+                    raise _tag_service_error(
+                        ServiceError(
+                            "新增目标 UUID 格式无效", code="VALIDATION_FAILED", status_code=422
+                        ),
+                        op_index=n,
+                        field_path="target_id",
+                        scope="op",
                     ) from exc
                 if tid in existing:
-                    raise ServiceError(
-                        "新增目标已存在", code="TARGET_ALREADY_EXISTS", status_code=422
+                    raise _tag_service_error(
+                        ServiceError(
+                            "新增目标已存在", code="TARGET_ALREADY_EXISTS", status_code=422
+                        ),
+                        op_index=n,
+                        field_path="target_id",
+                        scope="op",
                     )
                 targets[n] = tid
             else:
@@ -653,36 +1000,66 @@ def _parse_ops(
             hashes[n] = None
         else:
             if not op.target_id:
-                raise ServiceError(
-                    "更新或删除操作必须提供 target_id",
-                    code="OPERATION_SHAPE",
-                    status_code=422,
+                raise _tag_service_error(
+                    ServiceError(
+                        "更新或删除操作必须提供 target_id",
+                        code="OPERATION_SHAPE",
+                        status_code=422,
+                    ),
+                    op_index=n,
+                    field_path="target_id",
+                    scope="op",
                 )
             if op.target_id not in existing:
-                raise ServiceError(
-                    f"目标不存在：{op.target_id}",
-                    code="TARGET_NOT_FOUND",
-                    status_code=422,
+                raise _tag_service_error(
+                    ServiceError(
+                        f"目标不存在：{op.target_id}",
+                        code="TARGET_NOT_FOUND",
+                        status_code=422,
+                    ),
+                    op_index=n,
+                    field_path="target_id",
+                    scope="op",
                 )
             kind_str, current = existing[op.target_id]
             if kind_str != op.target_kind:
-                raise ServiceError(
-                    f"目标类型不符：期望 {kind_str}，实际 {op.target_kind}",
-                    code="TARGET_KIND_MISMATCH",
-                    status_code=422,
+                raise _tag_service_error(
+                    ServiceError(
+                        f"目标类型不符：期望 {kind_str}，实际 {op.target_kind}",
+                        code="TARGET_KIND_MISMATCH",
+                        status_code=422,
+                    ),
+                    op_index=n,
+                    field_path="target_kind",
+                    scope="op",
                 )
             if op.operation == "patch":
                 if op.fields is None:
-                    raise ServiceError(
-                        "更新操作必须提供 fields", code="OPERATION_SHAPE", status_code=422
+                    raise _tag_service_error(
+                        ServiceError(
+                            "更新操作必须提供 fields", code="OPERATION_SHAPE", status_code=422
+                        ),
+                        op_index=n,
+                        field_path="fields",
+                        scope="op",
                     )
                 if "id" in op.fields and str(op.fields["id"]) != op.target_id:
-                    raise ServiceError(
-                        "不能修改元素 id", code="VALIDATION_FAILED", status_code=422
+                    raise _tag_service_error(
+                        ServiceError(
+                            "不能修改元素 id", code="VALIDATION_FAILED", status_code=422
+                        ),
+                        op_index=n,
+                        field_path="id",
+                        scope="fields",
                     )
             elif op.fields is not None:
-                raise ServiceError(
-                    "删除操作不能提供 fields", code="OPERATION_SHAPE", status_code=422
+                raise _tag_service_error(
+                    ServiceError(
+                        "删除操作不能提供 fields", code="OPERATION_SHAPE", status_code=422
+                    ),
+                    op_index=n,
+                    field_path="fields",
+                    scope="op",
                 )
             targets[n] = op.target_id
             befores[n] = deepcopy(current)
@@ -693,10 +1070,19 @@ def _parse_ops(
                     current, collection=COLLECTIONS[ElementKind(kind_str)]
                 )
 
-    if len(set(targets.values())) != len(targets):
-        raise ServiceError(
-            "同一次写入不能重复作用于同一目标", code="TARGET_DUPLICATE", status_code=422
-        )
+    seen_targets: set[str] = set()
+    for n in range(len(parsed_ops)):
+        tid = targets[n]
+        if tid in seen_targets:
+            raise _tag_service_error(
+                ServiceError(
+                    "同一次写入不能重复作用于同一目标", code="TARGET_DUPLICATE", status_code=422
+                ),
+                op_index=n,
+                field_path="target_id",
+                scope="op",
+            )
+        seen_targets.add(tid)
 
     item_ids = [str(uuid4()) for _ in parsed_ops]
     all_ids = set(existing) | set(targets.values())
@@ -706,47 +1092,75 @@ def _parse_ops(
     for n, op in enumerate(parsed_ops):
         deps: set[str] = set()
 
-        def resolve(value, n=n, deps=deps):
+        def resolve(value, n=n, deps=deps, fields_node=op.fields):
+            found_path = _find_value_path(fields_node, value) if fields_node is not None else None
+            rel_path = "/".join(found_path) if found_path else ""
             if isinstance(value, dict):
                 if "client_ref" not in value or set(value) != {"client_ref"}:
-                    raise ServiceError(
-                        f"无效的 client_ref 引用：{value}",
-                        code="VALIDATION_FAILED",
-                        status_code=422,
+                    raise _tag_service_error(
+                        ServiceError(
+                            f"无效的 client_ref 引用：{value}",
+                            code="VALIDATION_FAILED",
+                            status_code=422,
+                        ),
+                        op_index=n,
+                        field_path=rel_path,
                     )
                 ref = value["client_ref"]
                 if ref not in refs or parsed_ops[refs[ref]].operation != "create":
-                    raise ServiceError(
-                        f"未知新增引用 {ref}", code="CLIENT_REF_UNKNOWN", status_code=422
+                    raise _tag_service_error(
+                        ServiceError(
+                            f"未知新增引用 {ref}", code="CLIENT_REF_UNKNOWN", status_code=422
+                        ),
+                        op_index=n,
+                        field_path=rel_path,
                     )
                 target_index = refs[ref]
                 if target_index != n:
                     deps.add(item_ids[target_index])
                 return targets[target_index]
             if not isinstance(value, str):
-                raise ServiceError(
-                    f"引用字段类型无效：{value!r}",
-                    code="VALIDATION_FAILED",
-                    status_code=422,
-                    details={"errors": [{"path": "reference", "message": "期望 UUID 字符串或 client_ref 对象"}]},
+                raise _tag_service_error(
+                    ServiceError(
+                        f"引用字段类型无效：{value!r}",
+                        code="VALIDATION_FAILED",
+                        status_code=422,
+                        details={
+                            "errors": [
+                                {
+                                    "path": rel_path or "reference",
+                                    "message": "期望 UUID 字符串或 client_ref 对象",
+                                }
+                            ]
+                        },
+                    ),
+                    op_index=n,
+                    field_path=rel_path or "reference",
                 )
             if value not in all_ids:
-                raise ServiceError(
-                    f"未知引用 {value}", code="REFERENCE_UNKNOWN", status_code=422
+                raise _tag_service_error(
+                    ServiceError(
+                        f"未知引用 {value}", code="REFERENCE_UNKNOWN", status_code=422
+                    ),
+                    op_index=n,
+                    field_path=rel_path,
                 )
             return value
 
         after: dict[str, Any] | None = None
-        if op.operation == "create":
-            raw_after = deepcopy(op.fields)
-            raw_after["id"] = targets[n]
-            _validate_container_shapes(op.target_kind, raw_after)
-            after = walk_references(op.target_kind, raw_after, resolve)
-        elif op.operation == "patch":
-            merged = {**deepcopy(befores[n]), **deepcopy(op.fields)}
-            merged["id"] = targets[n]
-            _validate_container_shapes(op.target_kind, merged)
-            after = walk_references(op.target_kind, merged, resolve)
+        try:
+            if op.operation == "create":
+                raw_after = deepcopy(op.fields)
+                raw_after["id"] = targets[n]
+                _validate_container_shapes(op.target_kind, raw_after)
+                after = walk_references(op.target_kind, raw_after, resolve)
+            elif op.operation == "patch":
+                merged = {**deepcopy(befores[n]), **deepcopy(op.fields)}
+                merged["id"] = targets[n]
+                _validate_container_shapes(op.target_kind, merged)
+                after = walk_references(op.target_kind, merged, resolve)
+        except ServiceError as exc:
+            raise _tag_service_error(exc, op_index=n) from exc
 
         if after is not None:
             try:
@@ -758,28 +1172,43 @@ def _parse_ops(
                     actor=actor,
                     now=now,
                     preserve_manual_evidence=preserve_manual_evidence,
+                    op_index=n,
                 )
-                after = (
-                    TypeAdapter(ELEMENT_MODELS[ElementKind(op.target_kind)])
-                    .validate_python(after)
-                    .model_dump(mode="json")
-                )
+                after = _validate_element_model(op.target_kind, after, op_index=n)
             except EvidenceError as exc:
-                raise ServiceError(str(exc), code=exc.code, status_code=422) from exc
+                raise _tag_service_error(
+                    ServiceError(str(exc), code=exc.code, status_code=422),
+                    op_index=n,
+                    field_path=exc.field_path or "evidence",
+                ) from exc
             except ValidationError as exc:
                 details = [
-                    {"path": ".".join(str(p) for p in err["loc"]), "message": err["msg"]}
+                    {
+                        "path": "/".join(
+                            _clean_pydantic_loc(
+                                err["loc"], after, err_type=str(err.get("type") or "")
+                            )
+                        ),
+                        "op_index": n,
+                        "scope": "fields",
+                        "message": err["msg"],
+                    }
                     for err in exc.errors()[:10]
                 ]
                 raise ServiceError(
                     f"元素校验失败：{exc}",
                     code="VALIDATION_FAILED",
                     status_code=422,
-                    details={"errors": details},
+                    details={"op_index": n, "errors": details},
                 ) from exc
+            except ServiceError as exc:
+                raise _tag_service_error(exc, op_index=n) from exc
             except ValueError as exc:
-                raise ServiceError(
-                    f"元素校验失败：{exc}", code="VALIDATION_FAILED", status_code=422
+                raise _tag_service_error(
+                    ServiceError(
+                        f"元素校验失败：{exc}", code="VALIDATION_FAILED", status_code=422
+                    ),
+                    op_index=n,
                 ) from exc
 
         if op.operation == "patch" and canonical(befores[n]) == canonical(after):
@@ -1059,6 +1488,7 @@ def apply_changes(
         instance_entries = {e["target_id"]: e for e in baseline.get("items", [])}
         lookup = material_lookup(db, resolved_settings, workspace_id)
 
+        op_index_by_target_id: dict[str, int] = {}
         try:
             items, _noops = _parse_ops(
                 ops,
@@ -1076,6 +1506,7 @@ def apply_changes(
                     "notices": [],
                     "session_revision": locked.revision,
                 }
+            op_index_by_target_id = {item.target_id: item.ordinal for item in items}
             if atomic_group_all and len(items) > 1:
                 group = str(uuid4())
                 for item in items:
@@ -1087,19 +1518,26 @@ def apply_changes(
             # instance_store.content() during undo comparison.
             for item in items:
                 if item.after is not None and item.target_kind in INSTANCE_KINDS:
-                    reconciled = instance_store.reconcile_evidence(
-                        item.before,
-                        item.after,
-                        item.target_kind,
-                        lookup=lookup,
-                        actor=actor,
-                        now=now,
-                    )
-                    item.after = (
-                        TypeAdapter(ELEMENT_MODELS[ElementKind(item.target_kind)])
-                        .validate_python(reconciled)
-                        .model_dump(mode="json")
-                    )
+                    try:
+                        reconciled = instance_store.reconcile_evidence(
+                            item.before,
+                            item.after,
+                            item.target_kind,
+                            lookup=lookup,
+                            actor=actor,
+                            now=now,
+                        )
+                        item.after = (
+                            TypeAdapter(ELEMENT_MODELS[ElementKind(item.target_kind)])
+                            .validate_python(reconciled)
+                            .model_dump(mode="json")
+                        )
+                    except EvidenceError as exc:
+                        raise _tag_service_error(
+                            ServiceError(str(exc), code=exc.code, status_code=422),
+                            op_index=item.ordinal,
+                            field_path=exc.field_path or "evidence",
+                        ) from exc
 
             candidate = apply_items(before_combined, items)
             checked_defs = definitions(candidate)
@@ -1112,7 +1550,11 @@ def apply_changes(
                 preserve_manual_evidence=preserve_manual_evidence,
             )
             dataset_issues = _check_datasets_for_write(
-                db, workspace_id, definitions(before_combined), checked_defs
+                db,
+                workspace_id,
+                definitions(before_combined),
+                checked_defs,
+                op_index_by_target_id=op_index_by_target_id,
             )
             normalized = {
                 e["id"]: e for c in COLLECTIONS.values() for e in checked_defs.get(c, [])
@@ -1266,7 +1708,14 @@ def apply_changes(
         except EvidenceError as exc:
             if commit:
                 db.rollback()
-            raise ServiceError(str(exc), code=exc.code, status_code=422) from exc
+            op_idx = (
+                op_index_by_target_id.get(exc.element_id) if exc.element_id else None
+            )
+            raise _tag_service_error(
+                ServiceError(str(exc), code=exc.code, status_code=422),
+                op_index=op_idx,
+                field_path=exc.field_path or "evidence",
+            ) from exc
         except ServiceError:
             if commit:
                 db.rollback()
@@ -1274,6 +1723,11 @@ def apply_changes(
         except (ValidationError, ValueError) as exc:
             if commit:
                 db.rollback()
+            graph_err = _extract_graph_error(exc)
+            if graph_err is not None:
+                raise _graph_error_to_service_error(
+                    graph_err, op_index_by_target_id, prefix="候选图校验未通过："
+                ) from exc
             raise ServiceError(
                 "候选图校验未通过：" + str(exc), code="VALIDATION_FAILED", status_code=422
             ) from exc

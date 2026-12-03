@@ -555,8 +555,13 @@ def test_terminal_status_timeout_and_cli_exit_code(tmp_path: Path, monkeypatch: 
     assert exit_fail == 1
 
 
-@pytest.mark.parametrize("scenario", ["answer", "unmatched", "ambiguous", "empty", "auto_timeout"])
+@pytest.mark.parametrize(
+    "scenario",
+    ["answer", "free_text_fallback", "no_free_text", "ambiguous", "empty", "auto_timeout"],
+)
 def test_case_question_card_replies(tmp_path: Path, scenario: str):
+    from regression.config import CASE_FREE_TEXT_REPLIES
+
     cfg = RegressionConfig(
         cases=("arch164",),
         poll_interval_seconds=0,
@@ -588,16 +593,21 @@ def test_case_question_card_replies(tmp_path: Path, scenario: str):
             "options": [{"label": "新建值类型", "recommended": True}, {"label": "保持约束规则"}],
         },
     ]
-    if scenario == "unmatched":
+    block_extra: dict = {}
+    if scenario == "free_text_fallback":
         questions[1]["options"].pop()
+    elif scenario == "no_free_text":
+        questions[1]["options"].pop()
+        questions[1]["allow_other"] = False
     elif scenario == "ambiguous":
         questions[1]["options"].append({"label": "先不执行（推荐）"})
     elif scenario == "empty":
         questions.clear()
 
     class QuestionApi:
-        submitted = []
-        cancelled = []
+        def __init__(self) -> None:
+            self.submitted: list[dict] = []
+            self.cancelled: list[dict] = []
 
         def request(self, path, *, body=None):
             if path.endswith("/agent-conversation/messages"):
@@ -619,6 +629,7 @@ def test_case_question_card_replies(tmp_path: Path, scenario: str):
                         "answered": answered,
                         "source": "auto_timeout" if timed_out else "user" if answered else None,
                         "questions": questions,
+                        **block_extra,
                     }]}],
                 }
             if "/unpublished-changes" in path:
@@ -634,31 +645,84 @@ def test_case_question_card_replies(tmp_path: Path, scenario: str):
     raw_card, = json.loads((cfg.private_dir / "arch164-cards.json").read_text())
     assert [q["question"] for q in raw_card["questions"]] == [q["question"] for q in questions]
     assert all(q["reason"] for q in card["questions"])
+    expected_answered = scenario in {"answer", "free_text_fallback"}
     if scenario == "answer":
         chosen = ["只补材料内的绑定缺口", "先不执行", "保持约束规则"]
         assert api.submitted == [{
             "task_id": "t1", "request_id": "q1", "kind": "question",
             "payload": {"answers": [
-                {"question": q["question"], "selected": [label]} for q, label in zip(questions, chosen, strict=True)
+                {
+                    "header": q["header"],
+                    "question": q["question"],
+                    "selected": [label],
+                    "other": "",
+                    "skipped": False,
+                }
+                for q, label in zip(questions, chosen, strict=True)
             ]},
         }]
         assert not api.cancelled
         assert result["status"] == "finished"
         assert result["question_cards_answered"] == 1
+        assert card["source"] == "option_match"
         assert [q["chosen"] for q in card["questions"]] == chosen
+        assert [q["source"] for q in card["questions"]] == ["option_match"] * 3
+    elif scenario == "free_text_fallback":
+        free_text = CASE_FREE_TEXT_REPLIES["arch164"].text
+        assert api.submitted == [{
+            "task_id": "t1", "request_id": "q1", "kind": "question",
+            "payload": {"answers": [
+                {
+                    "header": questions[0]["header"],
+                    "question": questions[0]["question"],
+                    "selected": ["只补材料内的绑定缺口"],
+                    "other": "",
+                    "skipped": False,
+                },
+                {
+                    "header": questions[1]["header"],
+                    "question": questions[1]["question"],
+                    "selected": [],
+                    "other": free_text,
+                    "skipped": False,
+                },
+                {
+                    "header": questions[2]["header"],
+                    "question": questions[2]["question"],
+                    "selected": ["保持约束规则"],
+                    "other": "",
+                    "skipped": False,
+                },
+            ]},
+        }]
+        assert not api.cancelled
+        assert result["status"] == "finished"
+        assert result["question_cards_answered"] == 1
+        assert card["source"] == "mixed"
+        assert [q["source"] for q in card["questions"]] == [
+            "option_match", "free_text_fallback", "option_match"
+        ]
+        assert card["questions"][1]["chosen"] is None
+        assert card["questions"][1]["other"] == free_text
+        assert card["questions"][1]["reply_text"] == free_text
+        assert raw_card["questions"][1]["source"] == "free_text_fallback"
+        assert raw_card["questions"][1]["reply_text"] == free_text
     else:
         assert not api.submitted
         assert api.cancelled == [{"task_id": "t1"}]
         assert result["status"] == card["status"] == "blocked"
         assert result["timed_out"] is False
         assert result["question_cards_answered"] == 0
-        assert all(q["chosen"] is None for q in card["questions"])
+        assert all(q["chosen"] is None and not q["other"] for q in card["questions"])
 
     report = {"cases": {"arch164": result}}
-    assert summarize_report(report)["ok"] is (scenario == "answer")
+    assert summarize_report(report)["ok"] is expected_answered
     markdown = render_markdown_report(report)
-    assert f"卡片 `q1`，{'已作答' if scenario == 'answer' else '阻塞'}" in markdown
+    assert f"卡片 `q1`，{'已作答' if expected_answered else '阻塞'}" in markdown
     assert all(q["question"] not in markdown for q in questions)
+    if scenario == "free_text_fallback":
+        assert "free_text_fallback" in markdown
+        assert CASE_FREE_TEXT_REPLIES["arch164"].text in markdown
 
 
 # --- Review #4: event-based write latency excludes reads and catches incomplete writes ---
