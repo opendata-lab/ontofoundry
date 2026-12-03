@@ -327,9 +327,10 @@ def walk_references(kind, value, resolve):
         else:
             refs(node, "dataset_id")
             for side in ("source_key", "target_key"):
-                if node[side]["kind"] == "properties":
-                    node[side]["property_ids"] = [
-                        resolve(v) for v in node[side]["property_ids"]
+                key_node = node.get(side)
+                if isinstance(key_node, dict) and key_node.get("kind") == "properties":
+                    key_node["property_ids"] = [
+                        resolve(v) for v in key_node["property_ids"]
                     ]
 
     if kind == "object_type":

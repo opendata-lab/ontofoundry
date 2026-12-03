@@ -532,15 +532,24 @@ def test_list_changes_review_tracks_import_gaps_and_snapshot_candidates(mcp_clie
     query = {"session_id": sid, "view": "review"}
     review = {}
     cursor = None
-    for _ in range(3):
+    for _ in range(4):
         page = _call(mcp_client, "list_changes", {**query, "limit": 1, "cursor": cursor})[
             "structuredContent"
         ]
-        assert page["total"] == 3
+        assert page["total"] == 4
         [item] = page["review_items"]
         review[item["kind"]] = item
         cursor = page["next_cursor"]
     assert cursor is None
+    join_cand = review["link_join_candidate"]
+    assert join_cand["target_kind"] == "link_type" and join_cand["target_id"] == link["id"]
+    assert join_cand["candidates"], join_cand
+    first_cand = join_cand["candidates"][0]
+    assert first_cand["dataset_id"] == source_ds["id"]
+    assert first_cand["source_columns"] == ["code"]
+    assert first_cand["target_columns"] == ["shop_code"]
+    assert first_cand["basis"]["kind"] == "import_declaration"
+    assert first_cand["basis"]["is_clue"] is False
     physical = review["physical_relationship"]
     assert physical["target_kind"] == "dataset" and physical["target_id"] == source_ds["id"]
     assert physical["basis"]["datasets"]["from"] == {
@@ -584,7 +593,7 @@ def test_list_changes_review_tracks_import_gaps_and_snapshot_candidates(mcp_clie
     scoped = _call(mcp_client, "list_changes", {**query, "element_id": target_ds["id"]})
     assert scoped["structuredContent"]["review_items"] == [physical, binding]
     scoped_link = _call(mcp_client, "list_changes", {**query, "element_id": link["id"]})
-    assert scoped_link["structuredContent"]["review_items"] == [physical, binding]
+    assert scoped_link["structuredContent"]["review_items"] == [join_cand, physical, binding]
     other_session = create_session(mcp_client)
     unrelated = _call(mcp_client, "list_changes", {**query, "session_id": other_session["id"]})
     assert unrelated["structuredContent"]["review_items"] == []
@@ -3814,9 +3823,9 @@ def test_apply_changes_description_provides_valid_metric_and_evidence_examples(m
     join_op, = LINK_DATA_JOIN_PATCH_EXAMPLE["ops"]
     assert join_op["operation"] == "patch"
     assert join_op["target_kind"] == "link_type"
-    MappingTableJoin.model_validate(join_op["fields"]["data_join"])
+    assert set(join_op["fields"]["data_join"]) == {"dataset_id", "source_columns", "target_columns"}
 
-    # Execute the documented mapping_table patch shape against a live session where
+    # Execute the documented minimal mapping_table patch shape against a live session where
     # the source object has no foreign-key property and reuses its own source table.
     session = create_session(mcp_client)
     conn_id = _seed_tables(
@@ -3914,7 +3923,16 @@ def test_apply_changes_description_provides_valid_metric_and_evidence_examples(m
     patched = _call(mcp_client, "apply_changes", live_patch)["structuredContent"]
     assert patched["ok"], patched
     saved_link = _call(mcp_client, "get_element", {"session_id": session["id"], "id": created_by_ref["ord_cust"]})["structuredContent"]
-    assert saved_link["definition"]["data_join"] == live_patch["ops"][0]["fields"]["data_join"]
+    saved_join = saved_link["definition"]["data_join"]
+    MappingTableJoin.model_validate(saved_join)
+    assert saved_join == {
+        "kind": "mapping_table",
+        "dataset_id": created_by_ref["ord_ds"],
+        "source_columns": ["order_id"],
+        "target_columns": ["customer_code"],
+        "source_key": {"kind": "mapping_key"},
+        "target_key": {"kind": "mapping_key"},
+    }
 
     metric_models = {
         "simple": SimpleMetric,
@@ -3928,7 +3946,10 @@ def test_apply_changes_description_provides_valid_metric_and_evidence_examples(m
         op, = example["ops"]
         assert op["operation"] == "create"
         assert op["target_kind"] == "metric"
-        model_cls.model_validate({"id": str(uuid4()), **op["fields"]})
+        fields = deepcopy(op["fields"])
+        if kind == "simple" and isinstance(fields.get("measure"), dict):
+            fields["measure"].setdefault("dataset_id", fields["dataset_id"])
+        model_cls.model_validate({"id": str(uuid4()), **fields})
 
     assert json.dumps(MATERIAL_EVIDENCE_EXAMPLE, ensure_ascii=False) in description
     MaterialEvidence.model_validate(

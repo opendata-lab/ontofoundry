@@ -1,7 +1,7 @@
 """Check applicable declared source columns separately from final graph validity."""
 
 from ontofoundry_api.domain.core import CoreDraft
-from ontofoundry_api.domain.validation import validate_core_graph
+from ontofoundry_api.domain.validation import _rank_names, validate_core_graph
 from ontofoundry_api.services.errors import ServiceError
 
 
@@ -16,26 +16,48 @@ def validate_source_columns(draft):
     objects = {o["id"]: o for o in draft["object_types"]}
     mappings = {m["type_id"]: m for m in draft["mappings"]}
 
-    def columns(dataset_id, names, target_id):
+    def columns(dataset_id, names, target_id, *, path: str = ""):
         dataset = datasets.get(dataset_id)
         if dataset is None or not dataset.get("columns"):
             return
-        known = {c["name"] for c in dataset["columns"]}
-        if any(name not in known for name in names):
-            raise ServiceError(
-                "声明的来源列不存在",
-                code="JOIN_COLUMN_NOT_FOUND",
-                status_code=422,
-                details={"target_id": str(target_id)},
-            )
+        col_names = [c["name"] for c in dataset["columns"]]
+        known = set(col_names)
+        for idx, name in enumerate(names):
+            if name not in known:
+                cands = _rank_names(name, col_names, limit=10)
+                err_path = f"{path}/{idx}" if path and len(names) > 1 else path
+                msg = f"数据集 {dataset['name']} 不存在列 {name}"
+                raise ServiceError(
+                    f"声明的来源列不存在：{msg}",
+                    code="JOIN_COLUMN_NOT_FOUND",
+                    status_code=422,
+                    details={
+                        "target_id": str(target_id),
+                        "errors": [
+                            {
+                                "path": err_path,
+                                "code": "column_not_found",
+                                "message": msg,
+                                "fix": f"请改用数据集 {dataset['name']} 中的实际列名",
+                                **({"candidates": cands} if cands else {}),
+                            }
+                        ],
+                    },
+                )
 
-    def join(value, target_id):
+    def join(value, target_id, *, prefix: str = "data_join"):
         if value and value["kind"] == "mapping_table":
-            columns(value["dataset_id"], value["source_columns"] + value["target_columns"], target_id)
+            columns(value["dataset_id"], value["source_columns"], target_id, path=f"{prefix}/source_columns")
+            columns(value["dataset_id"], value["target_columns"], target_id, path=f"{prefix}/target_columns")
 
     for dataset in datasets.values():
         if dataset.get("snapshot_date_column"):
-            columns(dataset["id"], [dataset["snapshot_date_column"]], dataset["id"])
+            columns(
+                dataset["id"],
+                [dataset["snapshot_date_column"]],
+                dataset["id"],
+                path="snapshot_date_column",
+            )
     for mapping in draft["mappings"]:
         sources, visited, current = {}, set(), mapping["type_id"]
         chain = []
@@ -48,15 +70,25 @@ def validate_source_columns(draft):
             if ancestor["binding_mode"] == "independent":
                 sources = {}
             sources.update({s["id"]: s for s in ancestor["sources"]})
-        for source in mapping["sources"]:
-            columns(source["dataset_id"], source["key_columns"], mapping["id"])
-        for field in mapping["fields"].values():
+        for src_idx, source in enumerate(mapping["sources"]):
+            columns(
+                source["dataset_id"],
+                source["key_columns"],
+                mapping["id"],
+                path=f"sources/{src_idx}/key_columns",
+            )
+        for prop_name, field in mapping["fields"].items():
             if field["kind"] == "column" and field["source_id"] in sources:
-                columns(sources[field["source_id"]]["dataset_id"], [field["column"]], mapping["id"])
-        for value in mapping.get("inherited_link_bindings", {}).values():
-            join(value, mapping["id"])
+                columns(
+                    sources[field["source_id"]]["dataset_id"],
+                    [field["column"]],
+                    mapping["id"],
+                    path=f"fields/{prop_name}/column",
+                )
+        for link_id, value in mapping.get("inherited_link_bindings", {}).items():
+            join(value, mapping["id"], prefix=f"inherited_link_bindings/{link_id}")
     for link in draft["link_types"]:
-        join(link.get("data_join"), link["id"])
+        join(link.get("data_join"), link["id"], prefix="data_join")
 
 
 def datasets_to_check(before, after):

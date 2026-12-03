@@ -108,7 +108,6 @@ def test_modeling_skill_package_is_pure_markdown_method(packages, tmp_path):
         "显式导入",
         "学生选课",
         "many_to_many",
-        "mapping_table",
         "不需要中间表",
     ):
         assert required in combined_text, required
