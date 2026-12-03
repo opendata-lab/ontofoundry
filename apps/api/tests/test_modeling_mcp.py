@@ -531,16 +531,15 @@ def test_list_changes_review_tracks_import_gaps_and_snapshot_candidates(mcp_clie
 
     query = {"session_id": sid, "view": "review"}
     review = {}
-    cursor = None
-    for _ in range(4):
-        page = _call(mcp_client, "list_changes", {**query, "limit": 1, "cursor": cursor})[
+    for page_no in range(1, 5):
+        page = _call(mcp_client, "list_changes", {**query, "limit": 1, "page": page_no})[
             "structuredContent"
         ]
         assert page["total"] == 4
+        assert page["page"] == page_no and page["total_pages"] == 4
+        assert page["remaining"] == 4 - page_no
         [item] = page["review_items"]
         review[item["kind"]] = item
-        cursor = page["next_cursor"]
-    assert cursor is None
     join_cand = review["link_join_candidate"]
     assert join_cand["target_kind"] == "link_type" and join_cand["target_id"] == link["id"]
     assert join_cand["candidates"], join_cand
@@ -586,11 +585,17 @@ def test_list_changes_review_tracks_import_gaps_and_snapshot_candidates(mcp_clie
     candidate = review["snapshot_date_candidate"]
     assert candidate["target_kind"] == "dataset" and candidate["target_id"] == source_ds["id"]
     assert candidate["basis"]["connection_id"] == conn_id
-    assert candidate["basis"]["columns"] == [
+    assert [{k: v for k, v in col.items() if k != "apply_op"} for col in candidate["basis"]["columns"]] == [
         {"name": "as_of", "physical_type": "DATEV2", "comment": "当日全量状态", "basis": "日期类型"},
         {"name": "received_at", "physical_type": "DATETIMEV2(3)", "comment": "登记时间", "basis": "日期类型"},
         {"name": "date_label", "physical_type": "VARCHAR(32)", "comment": "日期字符串", "basis": "注释指明日期"},
     ]
+    assert candidate["basis"]["columns"][0]["apply_op"] == {
+        "operation": "patch",
+        "target_kind": "dataset",
+        "target_id": source_ds["id"],
+        "fields": {"connection_id": conn_id, "snapshot_date_column": "as_of"},
+    }
     scoped = _call(mcp_client, "list_changes", {**query, "element_id": target_ds["id"]})
     assert scoped["structuredContent"]["review_items"] == [physical, binding]
     scoped_link = _call(mcp_client, "list_changes", {**query, "element_id": link["id"]})

@@ -877,17 +877,17 @@ def test_review_link_join_candidates_draft_binding_pagination_and_disappear(mcp_
     ids = {w["client_ref"]: w["target_id"] for w in setup["written"] if w.get("client_ref")}
 
     collected = []
-    cursor = None
+    page_no = 1
     while True:
         page = _call(
             mcp_client,
             "list_changes",
-            {"session_id": session["id"], "view": "review", "limit": 2, "cursor": cursor},
+            {"session_id": session["id"], "view": "review", "limit": 2, "page": page_no},
         )["structuredContent"]
         collected.extend(page["review_items"])
-        cursor = page["next_cursor"]
-        if cursor is None:
+        if page["remaining"] == 0:
             break
+        page_no += 1
     by_target = {item["target_id"]: item for item in collected if item["kind"] == "link_join_candidate"}
 
     buyer_cand = by_target[ids["lnk_buyer"]]["candidates"][0]
@@ -1402,11 +1402,19 @@ def test_snapshot_candidates_include_key_and_comment_varchar_dates_but_not_plain
     })["structuredContent"]
     by_target = {item["target_id"]: item for item in rev["review_items"]}
     assert ids["ds_plain"] not in by_target
-    assert by_target[ids["ds_snap"]]["basis"]["columns"] == [
+    assert [{k: v for k, v in c.items() if k != "apply_op"} for c in by_target[ids["ds_snap"]]["basis"]["columns"]] == [
         {"name": "ds", "physical_type": "VARCHAR(255)", "comment": "", "basis": "键列中的文本日期"},
         {"name": "biz_ymd", "physical_type": "INT", "comment": "统计日期 yyyymmdd", "basis": "注释指明日期"},
         {"name": "updated_at", "physical_type": "DATETIME", "comment": "更新时间", "basis": "日期类型"},
     ]
+    # Verbatim snapshot apply_op succeeds in apply_changes!
+    snap_op = by_target[ids["ds_snap"]]["basis"]["columns"][0]["apply_op"]
+    applied_snap = _call(mcp_client, "apply_changes", {"session_id": session["id"], "ops": [snap_op]})["structuredContent"]
+    assert applied_snap["ok"] is True, applied_snap
+    after_snap = _call(mcp_client, "list_changes", {
+        "session_id": session["id"], "view": "review", "review_kind": "snapshot_date_candidate",
+    })["structuredContent"]
+    assert after_snap["review_items"] == []
 
 
 def test_review_overview_counts_review_kind_filter_and_remaining(mcp_client):  # noqa: F811
@@ -1438,30 +1446,40 @@ def test_review_overview_counts_review_kind_filter_and_remaining(mcp_client):  #
     })["structuredContent"]
     assert setup["ok"] is True, setup
 
-    # Page 1 overview (limit=1): total=3, remaining=2, counts_by_kind present.
+    # Page 1 overview (limit=1): total=3, total_pages=3, remaining=2, counts_by_kind present.
     p1 = _call(mcp_client, "list_changes", {"session_id": session["id"], "view": "review", "limit": 1})["structuredContent"]
-    assert p1["total"] == 3
-    assert p1["remaining"] == 2
+    assert p1["page"] == 1 and p1["total_pages"] == 3 and p1["total"] == 3 and p1["remaining"] == 2
     assert p1["counts_by_kind"] == {"link_join_candidate": 1, "snapshot_date_candidate": 2}
-    assert p1["next_cursor"] is not None
+    assert "next_cursor" not in p1
 
-    # Page 2: remaining=1, counts_by_kind omitted on subsequent pages.
-    p2 = _call(mcp_client, "list_changes", {"session_id": session["id"], "view": "review", "limit": 1, "cursor": p1["next_cursor"]})["structuredContent"]
-    assert p2["remaining"] == 1
-    assert "counts_by_kind" not in p2
+    # Arbitrary page jump (page=3) and out-of-range page (page=9) never error, even with bogus cursor!
+    p3 = _call(mcp_client, "list_changes", {"session_id": session["id"], "view": "review", "limit": 1, "page": 3, "cursor": "stale-token"})["structuredContent"]
+    assert p3["page"] == 3 and p3["remaining"] == 0 and len(p3["review_items"]) == 1
+    assert "counts_by_kind" not in p3
+    p9 = _call(mcp_client, "list_changes", {"session_id": session["id"], "view": "review", "limit": 1, "page": 9})["structuredContent"]
+    assert p9["page"] == 9 and p9["remaining"] == 0 and p9["review_items"] == []
 
-    # Filtered by review_kind="snapshot_date_candidate".
-    snaps = _call(mcp_client, "list_changes", {"session_id": session["id"], "view": "review", "review_kind": "snapshot_date_candidate", "limit": 1})["structuredContent"]
-    assert snaps["total"] == 2 and snaps["remaining"] == 1
+    # Switching review_kind and paginating works cleanly without cursor errors.
+    snaps = _call(mcp_client, "list_changes", {"session_id": session["id"], "view": "review", "review_kind": "snapshot_date_candidate", "limit": 1, "page": 1})["structuredContent"]
+    assert snaps["total"] == 2 and snaps["total_pages"] == 2 and snaps["remaining"] == 1
     assert snaps["counts_by_kind"] == {"snapshot_date_candidate": 2}
     assert all(i["kind"] == "snapshot_date_candidate" for i in snaps["review_items"])
-    snaps_p2 = _call(mcp_client, "list_changes", {"session_id": session["id"], "view": "review", "review_kind": "snapshot_date_candidate", "limit": 1, "cursor": snaps["next_cursor"]})["structuredContent"]
-    assert snaps_p2["remaining"] == 0 and snaps_p2["next_cursor"] is None
+    snaps_p2 = _call(mcp_client, "list_changes", {"session_id": session["id"], "view": "review", "review_kind": "snapshot_date_candidate", "limit": 1, "page": 2})["structuredContent"]
+    assert snaps_p2["page"] == 2 and snaps_p2["remaining"] == 0
 
-    # review_kind on view=changes is rejected.
+    # Verbatim link_join_candidate apply_op + snapshot_date_candidate apply_op both succeed in one batch!
+    lnk_op = p1["review_items"][0]["candidates"][0]["apply_op"]
+    snap_op = snaps["review_items"][0]["basis"]["columns"][0]["apply_op"]
+    applied = _call(mcp_client, "apply_changes", {"session_id": session["id"], "ops": [lnk_op, snap_op]})["structuredContent"]
+    assert applied["ok"] is True, applied
+    after = _call(mcp_client, "list_changes", {"session_id": session["id"], "view": "review"})["structuredContent"]
+    assert after["total"] == 1 and after["counts_by_kind"] == {"snapshot_date_candidate": 1}
+
+    # review_kind and page>1 on view=changes are rejected; view=changes cursor still works.
     bad = _call(mcp_client, "list_changes", {"session_id": session["id"], "view": "changes", "review_kind": "snapshot_date_candidate"})
-    assert bad["structuredContent"]["ok"] is False
-    assert bad["structuredContent"]["errors"][0]["path"] == "/review_kind"
+    assert bad["structuredContent"]["ok"] is False and bad["structuredContent"]["errors"][0]["path"] == "/review_kind"
+    bad_page = _call(mcp_client, "list_changes", {"session_id": session["id"], "view": "changes", "page": 2})
+    assert bad_page["structuredContent"]["ok"] is False and bad_page["structuredContent"]["errors"][0]["path"] == "/page"
 
 
 def test_link_verbalizes_multiplicity_cardinality_and_metric_time_field_fixes(mcp_client):  # noqa: F811
@@ -1546,3 +1564,70 @@ def test_link_verbalizes_multiplicity_cardinality_and_metric_time_field_fixes(mc
     assert sc["errors"][0]["path"] == "/ops/0/fields/time_field/column"
     assert "snapshot_date_column" in sc["errors"][0]["fix"]
     assert sc["errors"][0]["candidates"] == ["biz_date"]
+
+
+def test_evidence_placement_and_array_shape_fixes(mcp_client):  # noqa: F811
+    """round6 #3: Verify actionable fix hints for evidence errors in apply_changes (dataset/mapping
+    fields.evidence, op top-level evidence, non-array fields.evidence) and add_objects_from_tables
+    (object instead of array)."""
+    session = create_session(mcp_client)
+    conn_id = _seed_tables(mcp_client, "星港证据库", "doris", "dw_ev", [
+        {"name": "dim_ev", "primary_key": ["id"], "columns": [{"name": "id", "type": "VARCHAR(32)"}]},
+    ])
+    ev_obj = {"kind": "manual", "note": "口述说明"}
+
+    # 1. add_objects_from_tables: evidence passed as dict instead of array -> fix.
+    bad_batch = _call(mcp_client, "add_objects_from_tables", {
+        "session_id": session["id"],
+        "objects": [{"table": "dw_ev.dim_ev", "name": "ev_obj", "evidence": ev_obj}],
+    })
+    sc = _assert_business_rejection(bad_batch)
+    assert sc["errors"][0]["path"] == "/objects/0/evidence"
+    assert "数组" in sc["errors"][0]["fix"]
+
+    # 2. apply_changes: dataset op putting evidence inside fields -> fix explaining dataset/mapping don't support it.
+    bad_ds_ev = _call(mcp_client, "apply_changes", {
+        "session_id": session["id"],
+        "ops": [{
+            "operation": "create",
+            "target_kind": "dataset",
+            "fields": {
+                "name": "ds_ev_bad",
+                "source_kind": "table",
+                "connection_id": conn_id,
+                "schema_name": "dw_ev",
+                "table_name": "dim_ev",
+                "evidence": [ev_obj],
+            },
+        }],
+    })
+    sc = _assert_business_rejection(bad_ds_ev)
+    assert sc["errors"][0]["path"] == "/ops/0/fields/evidence"
+    assert "dataset" in sc["errors"][0]["fix"] and "fields.evidence" in sc["errors"][0]["fix"]
+
+    # 3. apply_changes: op putting evidence at top level (sibling to fields) -> fix to move into fields.evidence.
+    bad_top_ev = _call(mcp_client, "apply_changes", {
+        "session_id": session["id"],
+        "ops": [{
+            "operation": "create",
+            "target_kind": "object_type",
+            "fields": {"name": "ev_top_obj"},
+            "evidence": [ev_obj],
+        }],
+    })
+    sc = _assert_business_rejection(bad_top_ev)
+    assert sc["errors"][0]["path"] == "/ops/0/evidence"
+    assert "fields.evidence" in sc["errors"][0]["fix"]
+
+    # 4. apply_changes: fields.evidence passed as dict instead of array -> fix.
+    bad_fields_ev = _call(mcp_client, "apply_changes", {
+        "session_id": session["id"],
+        "ops": [{
+            "operation": "create",
+            "target_kind": "object_type",
+            "fields": {"name": "ev_dict_obj", "evidence": ev_obj},
+        }],
+    })
+    sc = _assert_business_rejection(bad_fields_ev)
+    assert sc["errors"][0]["path"] == "/ops/0/fields/evidence"
+    assert "数组" in sc["errors"][0]["fix"]

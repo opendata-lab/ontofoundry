@@ -750,6 +750,12 @@ def _validate_container_shapes(kind: str, value: dict[str, Any]) -> bool:
     """Validate nested container shapes before ``walk_references`` traverses them (fix #8, fix2 #7)."""
     needs_join_inference = False
     if "evidence" in value:
+        if not isinstance(value["evidence"], list):
+            raise _field_type_error(
+                "evidence",
+                "数组",
+                fix='evidence 必须是证据对象数组，最小写法：[{"kind": "material", "material_id": "...", "locator": {"line_start": 1, "line_end": 1}, "quote": "..."}] 或 [{"kind": "manual", "note": "..."}]',
+            )
         _require_list_of_dicts(value["evidence"], "evidence")
 
     if kind == "object_type":
@@ -841,6 +847,10 @@ def _element_validation_fix(target_kind: str, path: str) -> dict[str, Any]:
     if target_kind == "metric" and (path == "time_field" or path.startswith("time_field/")):
         return {
             "fix": 'time_field 必须是列引用对象 {"column": "日期列名"}（同数据集可省略 dataset_id），且目标列须为 date/datetime；无日期列时可省略',
+        }
+    if path == "evidence" and target_kind in ("dataset", "mapping"):
+        return {
+            "fix": "dataset 与 mapping 不支持 evidence，请从 fields 中删除 evidence（证据只能附在对象、属性、关系、规则、指标、值类型、动作或文档实例的 fields.evidence 数组中）",
         }
     return {}
 
