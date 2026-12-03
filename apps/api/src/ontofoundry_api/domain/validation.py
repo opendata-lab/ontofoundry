@@ -271,7 +271,14 @@ def _join(draft, index, link, join: DataJoin, *, source_type_id=None, path_prefi
                 _require(all(not isinstance(fb, ExpressionBinding) for fb in fbs), "计算表达式不能作为关联键")
                 if all(isinstance(fb, ColumnBinding) for fb in fbs):
                     bound_cols = [fb.column for fb in fbs]
-            if bound_cols and len(columns) > 1 and columns != bound_cols and set(columns) == set(bound_cols):
+            if (
+                source_type_id != link.target_type_id
+                and link.source_type_id != link.target_type_id
+                and bound_cols
+                and len(columns) > 1
+                and columns != bound_cols
+                and set(columns) == set(bound_cols)
+            ):
                 raise GraphValidationError(
                     f"映射表 {side}_columns {columns} 与端点键绑定列序不一致，期望顺序为 {bound_cols}",
                     path=f"{path_prefix}/{side}_columns",

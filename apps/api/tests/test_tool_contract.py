@@ -1288,3 +1288,75 @@ def test_review_import_conflicting_target_declarations_emit_no_candidates(mcp_cl
     assert cand_item["candidates"] == [], cand_item
     missing_text = " ".join(cand_item["missing"])
     assert "customer_id" in missing_text and "legacy_id" in missing_text, cand_item
+
+
+def test_self_link_explicit_reversed_composite_columns_allowed(mcp_client):  # noqa: F811
+    """fix4 Regression (P2): A self-link ('return route') with explicit mapping_key pairing
+    [origin_id, destination_id] -> [destination_id, origin_id] must pass core validation._join,
+    while omitting keys still rejects reversed composite columns at inference time."""
+    session = create_session(mcp_client)
+    conn_id = _seed_tables(mcp_client, "星港航线库", "doris", "dw_rt", [
+        {
+            "name": "sample_routes",
+            "primary_key": ["origin_id", "destination_id"],
+            "columns": [
+                {"name": "origin_id", "type": "VARCHAR(32)", "nullable": False},
+                {"name": "destination_id", "type": "VARCHAR(32)", "nullable": False},
+            ],
+        },
+    ])
+    setup = _call(mcp_client, "apply_changes", {
+        "session_id": session["id"],
+        "ops": [
+            {"operation": "create", "target_kind": "object_type", "client_ref": "rt", "fields": {"name": "sample_route"}},
+            {"operation": "create", "target_kind": "dataset", "client_ref": "ds_rt", "fields": {"name": "ds_sample_routes", "source_kind": "table", "connection_id": conn_id, "schema_name": "dw_rt", "table_name": "sample_routes"}},
+            {"operation": "create", "target_kind": "mapping", "fields": {"type_id": {"client_ref": "rt"}, "binding_mode": "independent", "sources": [{"id": "main", "dataset_id": {"client_ref": "ds_rt"}, "key_columns": ["origin_id", "destination_id"]}], "fields": {}}},
+        ],
+    })["structuredContent"]
+    assert setup["ok"] is True, setup
+    ids = {w["client_ref"]: w["target_id"] for w in setup["written"] if w.get("client_ref")}
+
+    # 1. Explicit mapping_key with reversed composite columns on self-link -> allowed!
+    ok_res = _call(mcp_client, "apply_changes", {
+        "session_id": session["id"],
+        "ops": [{
+            "operation": "create",
+            "target_kind": "link_type",
+            "fields": {
+                "name": "return_route",
+                "source_type_id": ids["rt"],
+                "target_type_id": ids["rt"],
+                "multiplicity": "one_to_one",
+                "data_join": {
+                    "kind": "mapping_table",
+                    "dataset_id": ids["ds_rt"],
+                    "source_columns": ["origin_id", "destination_id"],
+                    "target_columns": ["destination_id", "origin_id"],
+                    "source_key": {"kind": "mapping_key"},
+                    "target_key": {"kind": "mapping_key"},
+                },
+            },
+        }],
+    })["structuredContent"]
+    assert ok_res["ok"] is True, ok_res
+
+    # 2. Omitting target_key with reversed composite columns -> inference still rejects!
+    inferred_rev = _call(mcp_client, "apply_changes", {
+        "session_id": session["id"],
+        "ops": [{
+            "operation": "create",
+            "target_kind": "link_type",
+            "fields": {
+                "name": "return_route_inferred",
+                "source_type_id": ids["rt"],
+                "target_type_id": ids["rt"],
+                "multiplicity": "one_to_one",
+                "data_join": {
+                    "dataset_id": ids["ds_rt"],
+                    "source_columns": ["origin_id", "destination_id"],
+                    "target_columns": ["destination_id", "origin_id"],
+                },
+            },
+        }],
+    })
+    _assert_business_rejection(inferred_rev, expected_code="data_join_key_order_mismatch")
