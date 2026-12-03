@@ -1859,14 +1859,7 @@ def _infer_op_error_path(
 
 
 _BRACKET_INDEX_RE = re.compile(r"\[(\d+)\]")
-_INTERNAL_ERROR_DETAIL_KEYS = frozenset({"op_index", "target_id", "dataset_id", "field_path"})
-
-
-def _normalize_relative_pointer(raw_path: str) -> str:
-    cleaned = _BRACKET_INDEX_RE.sub(r"/\1", raw_path.strip())
-    cleaned = cleaned.replace(".", "/")
-    parts = [part for part in cleaned.split("/") if part]
-    return "/".join(parts)
+_INTERNAL_ERROR_KEYS = frozenset({"op_index", "target_id", "target_ids"})
 
 
 def _normalize_write_error(
@@ -1881,14 +1874,16 @@ def _normalize_write_error(
         return exc
     err_code = exc.code.lower()
     raw_errors = exc.details.get("errors")
-    fallback_op_index = exc.details.get("op_index")
-    if not isinstance(fallback_op_index, int) or isinstance(fallback_op_index, bool):
-        fallback_op_index = None
+    default_op = exc.details.get("op_index")
+    if not isinstance(default_op, int) or isinstance(default_op, bool):
+        default_op = None
 
-    def _resolve_path(raw_path: str, op_index: int | None, scope: str) -> str:
+    def _build_path(raw_path: str, op_index: int | None, scope: str) -> str:
         if raw_path.startswith("/"):
             return raw_path
-        rel = _normalize_relative_pointer(raw_path)
+        rel = "/".join(
+            p for p in _BRACKET_INDEX_RE.sub(r"/\1", raw_path.strip()).replace(".", "/").split("/") if p
+        )
         if op_index is not None:
             if op_prefixes is not None and 0 <= op_index < len(op_prefixes):
                 base = op_prefixes[op_index]
@@ -1908,28 +1903,22 @@ def _normalize_write_error(
         for entry in raw_errors:
             if not isinstance(entry, dict):
                 continue
-            raw_path = str(entry.get("path") or "").strip()
             entry_op = entry.get("op_index")
-            op_index = (
-                entry_op
-                if isinstance(entry_op, int) and not isinstance(entry_op, bool)
-                else fallback_op_index
-            )
-            scope = str(entry.get("scope") or "fields")
-            path = _resolve_path(raw_path, op_index, scope)
+            op_idx = entry_op if isinstance(entry_op, int) and not isinstance(entry_op, bool) else default_op
             normalized_errors.append(
                 {
-                    "path": path,
+                    "path": _build_path(
+                        str(entry.get("path") or ""), op_idx, str(entry.get("scope") or "fields")
+                    ),
                     "code": str(entry.get("code") or err_code),
                     "message": str(entry.get("message") or str(exc)),
                 }
             )
     if not normalized_errors:
-        path = _resolve_path("", fallback_op_index, "fields")
-        normalized_errors = [{"path": path, "code": err_code, "message": str(exc)}]
-    public_details = {
-        k: v for k, v in exc.details.items() if k not in _INTERNAL_ERROR_DETAIL_KEYS
-    }
+        normalized_errors = [
+            {"path": _build_path("", default_op, "fields"), "code": err_code, "message": str(exc)}
+        ]
+    public_details = {k: v for k, v in exc.details.items() if k not in _INTERNAL_ERROR_KEYS}
     return ServiceError(
         str(exc),
         code=exc.code,

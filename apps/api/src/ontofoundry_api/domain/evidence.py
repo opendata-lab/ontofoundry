@@ -23,66 +23,29 @@ MaterialLookup = Callable[[str], tuple[str, list[str]] | None]
 
 
 class EvidenceError(ValueError):
-    def __init__(
-        self,
-        code: str,
-        message: str,
-        *,
-        element_id: str | None = None,
-        field_path: str | None = None,
-    ) -> None:
+    def __init__(self, code: str, message: str, *, element_id: str | None = None) -> None:
         super().__init__(message)
         self.code = code
         self.element_id = element_id
-        self.field_path = field_path
 
 
-def _join_evidence_path(prefix: str | None, leaf: str) -> str:
-    if not prefix:
-        return leaf
-    return f"{prefix}/{leaf}" if leaf else prefix
-
-
-def check_material_evidence(
-    evidence: dict,
-    lookup: MaterialLookup,
-    where: str,
-    *,
-    element_id: str | None = None,
-    path_prefix: str | None = None,
-) -> None:
+def check_material_evidence(evidence: dict, lookup: MaterialLookup, where: str) -> None:
     material_id = evidence.get("material_id")
     if not isinstance(material_id, str) or not material_id.strip():
-        raise EvidenceError(
-            "EVIDENCE_INVALID",
-            f"{where}：材料证据缺少有效的 material_id",
-            element_id=element_id,
-            field_path=_join_evidence_path(path_prefix, "material_id"),
-        )
+        raise EvidenceError("EVIDENCE_INVALID", f"{where}：材料证据缺少有效的 material_id")
     found = lookup(material_id)
     if found is None:
         raise EvidenceError(
-            "EVIDENCE_INVALID",
-            f"{where}：材料 {material_id} 不属于当前空间",
-            element_id=element_id,
-            field_path=_join_evidence_path(path_prefix, "material_id"),
+            "EVIDENCE_INVALID", f"{where}：材料 {material_id} 不属于当前空间"
         )
     sha, lines = found
     if evidence.get("material_sha256") != sha:
         raise EvidenceError(
-            "EVIDENCE_INVALID",
-            f"{where}：材料哈希缺失或与已保存的材料不一致",
-            element_id=element_id,
-            field_path=_join_evidence_path(path_prefix, "material_sha256"),
+            "EVIDENCE_INVALID", f"{where}：材料哈希缺失或与已保存的材料不一致"
         )
     locator = evidence.get("locator")
     if not isinstance(locator, dict):
-        raise EvidenceError(
-            "EVIDENCE_INVALID",
-            f"{where}：材料证据缺少有效的 locator",
-            element_id=element_id,
-            field_path=_join_evidence_path(path_prefix, "locator"),
-        )
+        raise EvidenceError("EVIDENCE_INVALID", f"{where}：材料证据缺少有效的 locator")
     start, end = locator.get("line_start"), locator.get("line_end")
     if (
         isinstance(start, bool)
@@ -93,24 +56,14 @@ def check_material_evidence(
         raise EvidenceError(
             "EVIDENCE_INVALID",
             f"{where}：材料证据 locator 缺少有效的整数 line_start / line_end",
-            element_id=element_id,
-            field_path=_join_evidence_path(path_prefix, "locator"),
         )
     if start < 1 or end < start or end > len(lines):
-        raise EvidenceError(
-            "EVIDENCE_INVALID",
-            f"{where}：证据行号超出材料范围",
-            element_id=element_id,
-            field_path=_join_evidence_path(path_prefix, "locator"),
-        )
+        raise EvidenceError("EVIDENCE_INVALID", f"{where}：证据行号超出材料范围")
     quote = " ".join((evidence.get("quote") or "").split())
     window = " ".join(" ".join(lines[start - 1 : end]).split())
     if quote and quote not in window:
         raise EvidenceError(
-            "EVIDENCE_INVALID",
-            f"{where}：引用原文与材料第 {start}–{end} 行不符",
-            element_id=element_id,
-            field_path=_join_evidence_path(path_prefix, "quote"),
+            "EVIDENCE_INVALID", f"{where}：引用原文与材料第 {start}–{end} 行不符"
         )
 
 
@@ -145,20 +98,14 @@ def reconcile_draft_evidence(
             ids = [str(e["id"]) for e in element.get("evidence") or []]
             if len(ids) != len(set(ids)):
                 raise EvidenceError(
-                    "EVIDENCE_ID_DUPLICATE",
-                    f"{collection}[{element_id}]：证据 id 重复",
-                    element_id=element_id,
-                    field_path="evidence",
+                    "EVIDENCE_ID_DUPLICATE", f"{collection}[{element_id}]：证据 id 重复", element_id=element_id
                 )
             kept_ids = set()
             for position, evidence in enumerate(element.get("evidence") or []):
                 evidence_id = str(evidence["id"])
                 if evidence_id in owners and owners[evidence_id] != element_id:
                     raise EvidenceError(
-                        "EVIDENCE_ID_DUPLICATE",
-                        "证据 UUID 不能转移到其他元素",
-                        element_id=element_id,
-                        field_path=f"evidence/{position}/id",
+                        "EVIDENCE_ID_DUPLICATE", "证据 UUID 不能转移到其他元素", element_id=element_id
                     )
                 kept_ids.add(evidence_id)
                 where = f"{collection}[{element_id}].evidence[{position}]"
@@ -172,7 +119,6 @@ def reconcile_draft_evidence(
                                 "MANUAL_EVIDENCE_IMMUTABLE",
                                 f"{where}：人工证据保存后不能修改",
                                 element_id=element_id,
-                                field_path=f"evidence/{position}",
                             )
                         continue
                     if not (
@@ -184,13 +130,11 @@ def reconcile_draft_evidence(
                         evidence["created_at"] = now.isoformat()
                     continue
                 if not unchanged:
-                    check_material_evidence(
-                        evidence,
-                        lookup,
-                        where,
-                        element_id=element_id,
-                        path_prefix=f"evidence/{position}",
-                    )
+                    try:
+                        check_material_evidence(evidence, lookup, where)
+                    except EvidenceError as exc:
+                        exc.element_id = element_id
+                        raise
             for evidence_id, evidence in old.items():
                 if (
                     evidence_id not in kept_ids
@@ -201,6 +145,5 @@ def reconcile_draft_evidence(
                         "MANUAL_EVIDENCE_IMMUTABLE",
                         f"{collection}[{element_id}]：不能删除他人录入的人工证据",
                         element_id=element_id,
-                        field_path="evidence",
                     )
     return draft

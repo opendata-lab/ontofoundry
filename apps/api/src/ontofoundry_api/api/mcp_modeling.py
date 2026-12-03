@@ -41,63 +41,44 @@ PATCH_EXAMPLE = {
 METRIC_CREATE_EXAMPLES = {
     "simple": {
         "session_id": "当前会话ID",
-        "ops": [
-            {
-                "operation": "create",
-                "target_kind": "metric",
-                "fields": {
-                    "name": "fiction_order_amount_sum",
-                    "display_name": "虚构订单总额",
-                    "kind": "simple",
-                    "dataset_id": "11111111-1111-4111-8111-111111111111",
-                    "aggregation": "sum",
-                    "measure": {
-                        "dataset_id": "11111111-1111-4111-8111-111111111111",
-                        "column": "order_amount",
-                    },
-                },
-            }
-        ],
+        "ops": [{
+            "operation": "create", "target_kind": "metric",
+            "fields": {
+                "name": "fiction_order_amount_sum", "display_name": "虚构订单总额",
+                "kind": "simple", "dataset_id": "11111111-1111-4111-8111-111111111111",
+                "aggregation": "sum",
+                "measure": {"dataset_id": "11111111-1111-4111-8111-111111111111", "column": "order_amount"},
+            },
+        }],
     },
     "ratio": {
         "session_id": "当前会话ID",
-        "ops": [
-            {
-                "operation": "create",
-                "target_kind": "metric",
-                "fields": {
-                    "name": "fiction_order_paid_rate",
-                    "display_name": "虚构订单支付率",
-                    "kind": "ratio",
-                    "numerator_id": "22222222-2222-4222-8222-222222222222",
-                    "denominator_id": "33333333-3333-4333-8333-333333333333",
-                },
-            }
-        ],
+        "ops": [{
+            "operation": "create", "target_kind": "metric",
+            "fields": {
+                "name": "fiction_order_paid_rate", "display_name": "虚构订单支付率",
+                "kind": "ratio",
+                "numerator_id": "22222222-2222-4222-8222-222222222222",
+                "denominator_id": "33333333-3333-4333-8333-333333333333",
+            },
+        }],
     },
     "expression": {
         "session_id": "当前会话ID",
-        "ops": [
-            {
-                "operation": "create",
-                "target_kind": "metric",
-                "fields": {
-                    "name": "fiction_high_value_orders",
-                    "display_name": "虚构高价值订单数",
-                    "kind": "expression",
-                    "dataset_id": "11111111-1111-4111-8111-111111111111",
-                    "expression": "COUNT_DISTINCT(CASE WHEN order_amount >= 100 THEN order_id END)",
-                },
-            }
-        ],
+        "ops": [{
+            "operation": "create", "target_kind": "metric",
+            "fields": {
+                "name": "fiction_high_value_orders", "display_name": "虚构高价值订单数",
+                "kind": "expression", "dataset_id": "11111111-1111-4111-8111-111111111111",
+                "expression": "COUNT_DISTINCT(CASE WHEN order_amount >= 100 THEN order_id END)",
+            },
+        }],
     },
 }
 
 MATERIAL_EVIDENCE_EXAMPLE = {
-    "kind": "material",
-    "material_id": "材料ID",
-    "locator": {"line_start": 1, "line_end": 3},
-    "quote": "材料原文摘录",
+    "kind": "material", "material_id": "材料ID",
+    "locator": {"line_start": 1, "line_end": 3}, "quote": "材料原文摘录",
 }
 
 TOOLS = {

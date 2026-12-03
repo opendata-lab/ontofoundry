@@ -2319,7 +2319,7 @@ def test_apply_changes_structural_rejection_completeness_issues_and_auth(mcp_cli
                 }
             ],
             "reference_unknown",
-            "/ops/0/fields/owner_type_id",
+            "/ops/0/fields",
         ),
         (
             [
@@ -2334,7 +2334,7 @@ def test_apply_changes_structural_rejection_completeness_issues_and_auth(mcp_cli
                 }
             ],
             "client_ref_unknown",
-            "/ops/0/fields/owner_type_id",
+            "/ops/0/fields",
         ),
         # Atomic rollback: valid op + duplicate-name op must reject completely and point to op 1.
         (
@@ -2352,9 +2352,9 @@ def test_apply_changes_structural_rejection_completeness_issues_and_auth(mcp_cli
                 },
             ],
             "validation_failed",
-            "/ops/1/fields/name",
+            "/ops/1/fields",
         ),
-        # Unsafe SQL rejected at op 0 query_sql.
+        # Unsafe SQL rejected at op 0.
         (
             [
                 {
@@ -2369,9 +2369,9 @@ def test_apply_changes_structural_rejection_completeness_issues_and_auth(mcp_cli
                 }
             ],
             "sql_not_read_only",
-            "/ops/0/fields/query_sql",
+            "/ops/0/fields",
         ),
-        # Unauthorized system schema rejected at op 0 schema_name.
+        # Unauthorized system schema rejected at op 0.
         (
             [
                 {
@@ -2387,7 +2387,7 @@ def test_apply_changes_structural_rejection_completeness_issues_and_auth(mcp_cli
                 }
             ],
             "source_not_registered",
-            "/ops/0/fields/schema_name",
+            "/ops/0/fields",
         ),
     ]
     for ops, expected_code, expected_path in structural_cases:
@@ -3616,7 +3616,7 @@ def test_add_objects_from_tables_diagnostics_include_object_and_value_type_index
     assert bad_path == "/objects/1/evidence/0/locator/quote_text"
     assert "/material/" not in bad_path
 
-    # Existing object name collision at objects[2] points to /objects/2/name.
+    # Existing object name collision at objects[2] points to /objects/2.
     existing_name = session["draft"]["object_types"][0]["name"]
     dup_obj = _call(
         mcp_client,
@@ -3631,7 +3631,7 @@ def test_add_objects_from_tables_diagnostics_include_object_and_value_type_index
         },
     )
     assert dup_obj["isError"] is False
-    assert dup_obj["structuredContent"]["errors"][0]["path"] == "/objects/2/name"
+    assert dup_obj["structuredContent"]["errors"][0]["path"] == "/objects/2"
 
     # Value type index 1 bad evidence -> /value_types/1/evidence/0/locator.
     bad_vt_ev = _call(
