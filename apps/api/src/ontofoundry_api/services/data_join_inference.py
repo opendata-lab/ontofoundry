@@ -81,40 +81,51 @@ def dedupe_equivalent(keys: list[EndpointKey]) -> list[EndpointKey]:
     return [k for k in keys if k.is_mapping_key or (k.source_id, k.dataset_id, frozenset(k.columns)) not in main_keys]
 
 
+def _key_error(code: str, path: str, msg: str, fix: str, cands: list[dict[str, Any]]) -> ServiceError:
+    return ServiceError(
+        msg, code=code, status_code=422,
+        details={"errors": [{"path": path, "code": code.lower(), "message": msg, "fix": fix, **({"candidates": cands} if cands else {})}]},
+    )
+
+
 def infer_endpoint_key(
     draft: CoreDraft, index: DraftIndex, *, side: str, type_id: UUID, columns: list[str], path_prefix: str = "data_join"
 ) -> dict[str, Any]:
-    """Infer source_key or target_key: exact bound-column match first, else unique same-width key."""
-    keys = endpoint_keys(draft, index, type_id)
+    """Infer source_key/target_key: exact ordered match first; width fallback only for single-column keys."""
+    keys = dedupe_equivalent(endpoint_keys(draft, index, type_id))
     col_tuple = tuple(columns)
-    exact: list[EndpointKey] = []
-    for k in keys:
-        if not k.columns or len(k.columns) != len(col_tuple):
-            continue
-        if k.is_mapping_key or len(k.property_ids) == 1:
-            if k.columns == col_tuple:
-                exact.append(k)
-        elif set(k.columns) == set(col_tuple):
-            pos = {c: i for i, c in enumerate(k.columns)}
-            pids = tuple(k.property_ids[pos[c]] for c in col_tuple)
-            names = tuple(k.property_names[pos[c]] for c in col_tuple)
-            exact.append(EndpointKey({"kind": "properties", "property_ids": [str(p) for p in pids]}, k.source_id, k.dataset_id, col_tuple, pids, names, False))
-    exact = dedupe_equivalent(exact)
+    exact = [k for k in keys if k.columns == col_tuple]
     if len(exact) == 1:
         return exact[0].key_spec
-    same_width = [] if exact else dedupe_equivalent([k for k in keys if k.width == len(col_tuple)])
-    if len(same_width) == 1:
-        return same_width[0].key_spec
-
-    cands = [k.to_candidate() for k in (exact or same_width or keys)[:MAX_CANDIDATES]]
     obj = index.objects.get(type_id)
     label, side_zh = (obj.name if obj else str(type_id)), ("源端" if side == "source" else "目标端")
-    ambig = len(exact) > 1 or len(same_width) > 1
+    if len(col_tuple) > 1 and not exact:
+        reordered = [k for k in keys if len(k.columns) == len(col_tuple) and set(k.columns) == set(col_tuple)]
+        if reordered:
+            expected = list(reordered[0].columns)
+            raise _key_error(
+                "DATA_JOIN_KEY_ORDER_MISMATCH",
+                f"{path_prefix}/{side}_columns",
+                f"{side_zh}复合列 {columns} 与对象 {label} 的可用键列序不一致，期望顺序为 {expected}",
+                f"请将 {path_prefix}.{side}_columns 列序调整为 {expected}，或显式指定 {path_prefix}.{side}_key",
+                [k.to_candidate() for k in reordered[:MAX_CANDIDATES]],
+            )
+    same_width = [] if exact else [k for k in keys if k.width == len(col_tuple)]
+    if len(col_tuple) == 1 and len(same_width) == 1:
+        return same_width[0].key_spec
+
+    ambig = len(exact) > 1 or (len(col_tuple) == 1 and len(same_width) > 1) or (len(col_tuple) > 1 and bool(same_width))
+    cands = [k.to_candidate() for k in (exact or same_width or keys)[:MAX_CANDIDATES]]
     msg = (
-        f"{side_zh}列 {columns} 命中对象 {label} 的多个可用键，无法唯一推断 {side}_key"
+        f"{side_zh}复合列 {columns} 未按列名命中对象 {label} 的可用键，需显式指定 {side}_key"
+        if len(col_tuple) > 1 and same_width
+        else f"{side_zh}列 {columns} 命中对象 {label} 的多个可用键，无法唯一推断 {side}_key"
         if ambig else f"无法为对象 {label} 推断与 {side_zh}列 {columns} 匹配的 {side}_key"
     )
-    raise ServiceError(
-        msg, code="DATA_JOIN_KEY_AMBIGUOUS" if ambig else "DATA_JOIN_KEY_NOT_FOUND", status_code=422,
-        details={"errors": [{"path": f"{path_prefix}/{side}_key", "code": "data_join_key_ambiguous" if ambig else "data_join_key_not_found", "message": msg, "fix": f"请在 {path_prefix}.{side}_key 中显式指定可用键，或检查端点映射与列数", **({"candidates": cands} if cands else {})}]},
+    raise _key_error(
+        "DATA_JOIN_KEY_AMBIGUOUS" if ambig else "DATA_JOIN_KEY_NOT_FOUND",
+        f"{path_prefix}/{side}_key",
+        msg,
+        f"请在 {path_prefix}.{side}_key 中显式指定可用键，或检查端点映射与列数",
+        cands,
     )

@@ -297,10 +297,11 @@ class _Problems:
             msg = f"{label}：{exc}"
             self.found.append(msg)
             tids = list(exc.target_ids) if isinstance(exc, GraphValidationError) else []
-            if target_id is not None:
-                self.target_ids.append(str(target_id))
-                if str(target_id) not in tids:
-                    tids.insert(0, str(target_id))
+            if target_id is not None and str(target_id) not in tids:
+                tids.insert(0, str(target_id))
+            for tid in tids:
+                if tid not in self.target_ids:
+                    self.target_ids.append(tid)
             is_g = isinstance(exc, GraphValidationError)
             entry: dict[str, Any] = {
                 "path": exc.path if is_g else "",
@@ -480,10 +481,15 @@ def _metric(draft, index, metrics, metric):
         _require(
             all(isinstance(m, SimpleMetric) for m in components),
             "比率分量必须是 simple 指标",
+            metric.id,
+            *(m.id for m in components if m is not None),
         )
         _require(
             components[0].dataset_id == components[1].dataset_id,
             "比率分量必须属于同一数据集",
+            metric.id,
+            components[0].id,
+            components[1].id,
         )
         _require(
             all(
@@ -491,6 +497,9 @@ def _metric(draft, index, metrics, metric):
                 for m in components
             ),
             "比率分量必须是数值型",
+            metric.id,
+            components[0].id,
+            components[1].id,
         )
         return
     _require(metric.dataset_id in index.datasets, "指标数据集不存在")

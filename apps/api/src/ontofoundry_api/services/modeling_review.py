@@ -13,6 +13,7 @@ from ontofoundry_api.domain.core import CoreDraft, MappingTableJoin, ValueKind
 from ontofoundry_api.domain.graph import draft_index
 from ontofoundry_api.domain.validation import _join, physical_value_kind
 from ontofoundry_api.services.data_join_inference import (
+    EndpointKey,
     dedupe_equivalent,
     endpoint_keys,
     infer_endpoint_key,
@@ -70,6 +71,23 @@ def _snapshot_candidates(draft: CoreDraft, tables_by_name: dict[str, list[dict]]
             }
 
 
+def _match_import_key(raw_keys: list[EndpointKey], ds_id: UUID | None, columns: list[str]) -> dict[str, Any] | None:
+    """Resolve an endpoint key strictly from the import projection's declared ordered columns."""
+    col_tuple, exact = tuple(columns), []
+    for k in raw_keys:
+        if not k.columns or len(k.columns) != len(col_tuple) or (ds_id is not None and k.dataset_id != ds_id):
+            continue
+        if k.columns == col_tuple:
+            exact.append(k)
+        elif not k.is_mapping_key and len(k.property_ids) > 1 and set(k.columns) == set(col_tuple):
+            pos = {c: i for i, c in enumerate(k.columns)}
+            pids = tuple(k.property_ids[pos[c]] for c in col_tuple)
+            names = tuple(k.property_names[pos[c]] for c in col_tuple)
+            exact.append(EndpointKey({"kind": "properties", "property_ids": [str(p) for p in pids]}, k.source_id, k.dataset_id, col_tuple, pids, names, False))
+    exact = dedupe_equivalent(exact)
+    return exact[0].key_spec if len(exact) == 1 else None
+
+
 def _link_join_candidates(
     draft: CoreDraft,
     tables_by_name: dict[str, list[dict]],
@@ -104,70 +122,110 @@ def _link_join_candidates(
         if not src_b.mappings and not tgt_b.mappings and not rb_by_link.get(link.id) and not pr_by_link.get(link.id):
             continue
 
-        src_keys = dedupe_equivalent(endpoint_keys(draft, index, link.source_type_id))
-        tgt_keys = dedupe_equivalent(endpoint_keys(draft, index, link.target_type_id))
+        src_raw = endpoint_keys(draft, index, link.source_type_id)
+        tgt_raw = endpoint_keys(draft, index, link.target_type_id)
+        src_keys, tgt_keys = dedupe_equivalent(src_raw), dedupe_equivalent(tgt_raw)
         missing = [
             *([] if src_keys else [f"源对象 {index.objects[link.source_type_id].name} 缺少可用键"]),
             *([] if tgt_keys else [f"目标对象 {index.objects[link.target_type_id].name} 缺少可用键"]),
         ]
         candidates: list[dict[str, Any]] = []
         seen: set[tuple[Any, ...]] = set()
+        import_conflict = False
 
-        def try_add(ds_id: UUID, src_cols: list[str], tgt_cols: list[str], basis: dict[str, Any], _link=link, _seen=seen, _out=candidates) -> None:
+        def try_add(ds_id: UUID, src_cols: list[str], tgt_cols: list[str], basis: dict[str, Any], sk=None, tk=None, _link=link, _seen=seen, _out=candidates) -> None:
             if not src_cols or not tgt_cols or (_link.source_type_id == _link.target_type_id and src_cols == tgt_cols):
                 return
             known = ds_cols(ds_id)
             if known and not (set(src_cols) <= known and set(tgt_cols) <= known):
                 return
             try:
-                sk = infer_endpoint_key(draft, index, side="source", type_id=_link.source_type_id, columns=src_cols)
-                tk = infer_endpoint_key(draft, index, side="target", type_id=_link.target_type_id, columns=tgt_cols)
+                sk_res = sk if sk is not None else infer_endpoint_key(draft, index, side="source", type_id=_link.source_type_id, columns=src_cols)
+                tk_res = tk if tk is not None else infer_endpoint_key(draft, index, side="target", type_id=_link.target_type_id, columns=tgt_cols)
                 _join(draft, index, _link, MappingTableJoin.model_validate({
                     "kind": "mapping_table", "dataset_id": str(ds_id),
                     "source_columns": list(src_cols), "target_columns": list(tgt_cols),
-                    "source_key": sk, "target_key": tk,
+                    "source_key": sk_res, "target_key": tk_res,
                 }))
             except (ServiceError, ValueError):
                 return
-            sig = (str(ds_id), tuple(src_cols), tuple(tgt_cols), repr(sk), repr(tk))
+            sig = (str(ds_id), tuple(src_cols), tuple(tgt_cols), repr(sk_res), repr(tk_res))
             if sig not in _seen:
                 _seen.add(sig)
                 _out.append({
                     "dataset_id": ds_id, "source_columns": list(src_cols), "target_columns": list(tgt_cols),
-                    "source_key": sk, "target_key": tk, "basis": basis,
+                    "source_key": sk_res, "target_key": tk_res, "basis": basis,
                 })
 
         if src_keys and tgt_keys:
-            # (a) PR #155 import gap evidence (adapters/ossie/review.py)
+            # (a) PR #155 import gap evidence (adapters/ossie/review.py): resolve keys from from/to physical_columns.
+            pr_to_by_from: dict[tuple[UUID, tuple[str, ...]], list[tuple[UUID | None, tuple[str, ...]]]] = defaultdict(list)
+            for pr in pr_by_link.get(link.id, ()):
+                ds_map = pr["basis"].get("datasets") or {}
+                frm, to = ds_map.get("from") or {}, ds_map.get("to") or {}
+                if frm.get("id") and frm.get("physical_columns") and to.get("physical_columns"):
+                    pr_to_by_from[(frm["id"], tuple(frm["physical_columns"]))].append((to.get("id"), tuple(to["physical_columns"])))
+
+            def resolve_import_tk(to_id: UUID | None, to_cols: list[str] | None, frm_cols: list[str], _tgt_raw=tgt_raw, _link=link) -> dict[str, Any] | None:
+                if to_cols is not None:
+                    return _match_import_key(_tgt_raw, to_id, to_cols) if len(to_cols) == len(frm_cols) else None
+                try:
+                    return infer_endpoint_key(draft, index, side="target", type_id=_link.target_type_id, columns=frm_cols)
+                except ServiceError:
+                    return None
+
             for rb in rb_by_link.get(link.id, ()):
-                frm = rb["basis"].get("datasets", {}).get("from") or {}
-                if frm.get("id") and frm.get("source_columns") and frm.get("physical_columns"):
+                ds_map = rb["basis"].get("datasets") or {}
+                frm, to = ds_map.get("from") or {}, ds_map.get("to") or {}
+                if not (frm.get("id") and frm.get("source_columns") and frm.get("physical_columns")):
+                    continue
+                pr_targets = list(dict.fromkeys(pr_to_by_from.get((frm["id"], tuple(frm["physical_columns"])), ())))
+                if len(pr_targets) > 1:
+                    import_conflict = True
+                    missing.append("导入报告对同一关系的物理目标列存在多条冲突声明，请人工核对")
+                    continue
+                to_id, to_cols = (pr_targets[0][0], list(pr_targets[0][1])) if pr_targets else (to.get("id"), to.get("physical_columns"))
+                sk = _match_import_key(src_raw, frm["id"], list(frm["source_columns"])) or _match_import_key(src_raw, None, list(frm["source_columns"]))
+                tk = resolve_import_tk(to_id, list(to_cols) if to_cols else None, list(frm["physical_columns"]))
+                if sk is None or tk is None:
+                    import_conflict = True
+                    missing.append(f"导入关系绑定列对与草稿可用键冲突（目标列 {to_cols or frm['physical_columns']}），请人工核对")
+                else:
                     try_add(frm["id"], list(frm["source_columns"]), list(frm["physical_columns"]), {
                         "kind": "import_declaration", "summary": "依据：导入报告中的关系绑定列对",
                         "source_path": rb["basis"].get("source_path"), "material_id": rb["basis"].get("material_id"),
-                    })
+                    }, sk, tk)
             for pr in pr_by_link.get(link.id, ()):
-                frm = pr["basis"].get("datasets", {}).get("from") or {}
-                if frm.get("id") and frm.get("physical_columns"):
-                    for sk in src_keys:
-                        if sk.dataset_id == frm["id"] and sk.columns:
-                            try_add(frm["id"], list(sk.columns), list(frm["physical_columns"]), {
-                                "kind": "import_declaration", "summary": "依据：导入报告中的物理关联列对",
-                                "source_path": pr["basis"].get("source_path"), "material_id": pr["basis"].get("material_id"),
-                            })
-            # (b) Draft bindings: source object's mapped dataset has columns matching a target key's bound columns
-            for src in src_b.sources.values():
-                cols = ds_cols(src.dataset_id)
-                if not cols:
+                ds_map = pr["basis"].get("datasets") or {}
+                frm, to = ds_map.get("from") or {}, ds_map.get("to") or {}
+                if not (frm.get("id") and frm.get("physical_columns")):
+                    continue
+                to_cols = to.get("physical_columns")
+                tk = resolve_import_tk(to.get("id"), list(to_cols) if to_cols else None, list(frm["physical_columns"]))
+                if to_cols is not None and tk is None:
+                    import_conflict = True
+                    missing.append(f"导入物理关联目标列 {to_cols} 与目标对象可用键冲突，请人工核对")
                     continue
                 for sk in src_keys:
-                    if not (sk.columns and set(sk.columns) <= cols):
+                    if sk.dataset_id == frm["id"] and sk.columns:
+                        try_add(frm["id"], list(sk.columns), list(frm["physical_columns"]), {
+                            "kind": "import_declaration", "summary": "依据：导入报告中的物理关联列对",
+                            "source_path": pr["basis"].get("source_path"), "material_id": pr["basis"].get("material_id"),
+                        }, sk.key_spec, tk)
+            # (b) Draft bindings: only source keys actually bound on that source (main key_columns or properties on it).
+            if not import_conflict and not candidates:
+                for src in src_b.sources.values():
+                    cols = ds_cols(src.dataset_id)
+                    if not cols:
                         continue
-                    for tk in tgt_keys:
-                        if tk.columns and set(tk.columns) <= cols:
-                            try_add(src.dataset_id, list(sk.columns), list(tk.columns), {
-                                "kind": "draft_binding", "summary": "依据：列名与目标键绑定列相同",
-                            })
+                    for sk in src_keys:
+                        if sk.source_id != src.id or sk.dataset_id != src.dataset_id or not (sk.columns and set(sk.columns) <= cols):
+                            continue
+                        for tk in tgt_keys:
+                            if tk.columns and set(tk.columns) <= cols:
+                                try_add(src.dataset_id, list(sk.columns), list(tk.columns), {
+                                    "kind": "draft_binding", "summary": "依据：列名与目标键绑定列相同",
+                                })
 
         if not candidates and not missing:
             missing.append("源对象已映射数据集中未找到与目标键绑定列同名的列，也无完整导入列对")
@@ -178,7 +236,7 @@ def _link_join_candidates(
             "target_id": link.id,
             "message": f"关系 {label} 未配置 data_join，已提供 {len(candidates)} 个候选" if candidates else f"关系 {label} 未配置 data_join，依据不足",
             "candidates": candidates[:5],
-            "missing": missing,
+            "missing": list(dict.fromkeys(missing)),
             "basis": {
                 "link_type_id": link.id,
                 "source_keys": [k.to_candidate() for k in src_keys[:5]],

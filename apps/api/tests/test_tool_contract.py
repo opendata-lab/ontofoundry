@@ -2,10 +2,37 @@
 
 from __future__ import annotations
 
+import json
 from uuid import uuid4
 
+from test_core1_import_flow import confirm as confirm_import
+from test_core1_import_flow import preview as preview_import
+from test_core1_ossie_import import (
+    dataset as ossie_dataset,
+)
+from test_core1_ossie_import import (
+    document as ossie_document,
+)
+from test_core1_ossie_import import (
+    entity as ossie_entity,
+)
+from test_core1_ossie_import import (
+    field as ossie_field,
+)
+from test_core1_ossie_import import (
+    mapped_concept as ossie_mapped_concept,
+)
+from test_core1_ossie_import import (
+    ontology_map as ossie_ontology_map,
+)
+from test_core1_ossie_import import (
+    property_mapping as ossie_property_mapping,
+)
+from test_core1_ossie_import import (
+    rel as ossie_rel,
+)
 from test_modeling import create_session
-from test_modeling_mcp import _call, _seed_tables, mcp_client  # noqa: F401
+from test_modeling_mcp import WID, _call, _seed_tables, mcp_client  # noqa: F401
 
 
 def _assert_business_rejection(
@@ -364,8 +391,9 @@ def test_data_join_inference_ambiguity_composite_order_and_missing_column(mcp_cl
     assert sc["errors"][0]["path"] == "/ops/0/fields/data_join/target_key"
     assert sc["errors"][0]["candidates"]
 
-    # 4. Composite key exact order -> mapping_key; reversed order -> reordered PropertiesKey!
-    comp_res = _call(
+    # 4. Composite key exact order -> mapping_key; reversed order -> rejected with expected order;
+    #    different column name set -> rejected as ambiguous (no width fallback for composite keys).
+    comp_ok = _call(
         mcp_client,
         "apply_changes",
         {
@@ -383,10 +411,22 @@ def test_data_join_inference_ambiguity_composite_order_and_missing_column(mcp_cl
                         "data_join": {"dataset_id": ids["ds_evt"], "source_columns": ["event_id"], "target_columns": ["tenant_id", "shop_no"]},
                     },
                 },
+            ],
+        },
+    )["structuredContent"]
+    assert comp_ok["ok"] is True, comp_ok
+    main_join = _call(mcp_client, "get_element", {"session_id": session["id"], "id": comp_ok["written"][0]["target_id"]})["structuredContent"]["definition"]["data_join"]
+    assert main_join["target_key"] == {"kind": "mapping_key"}
+
+    comp_rev = _call(
+        mcp_client,
+        "apply_changes",
+        {
+            "session_id": session["id"],
+            "ops": [
                 {
                     "operation": "create",
                     "target_kind": "link_type",
-                    "client_ref": "lnk_comp_rev",
                     "fields": {
                         "name": "event_shop_reversed",
                         "source_type_id": ids["evt"],
@@ -397,13 +437,34 @@ def test_data_join_inference_ambiguity_composite_order_and_missing_column(mcp_cl
                 },
             ],
         },
-    )["structuredContent"]
-    assert comp_res["ok"] is True, comp_res
-    cids = {w["client_ref"]: w["target_id"] for w in comp_res["written"]}
-    main_join = _call(mcp_client, "get_element", {"session_id": session["id"], "id": cids["lnk_comp_main"]})["structuredContent"]["definition"]["data_join"]
-    rev_join = _call(mcp_client, "get_element", {"session_id": session["id"], "id": cids["lnk_comp_rev"]})["structuredContent"]["definition"]["data_join"]
-    assert main_join["target_key"] == {"kind": "mapping_key"}
-    assert rev_join["target_key"] == {"kind": "properties", "property_ids": [ids["p_shop_no"], ids["p_tenant"]]}
+    )
+    sc = _assert_business_rejection(comp_rev, expected_code="data_join_key_order_mismatch")
+    assert sc["errors"][0]["path"] == "/ops/0/fields/data_join/target_columns"
+    assert "['tenant_id', 'shop_no']" in sc["errors"][0]["fix"]
+
+    comp_diff = _call(
+        mcp_client,
+        "apply_changes",
+        {
+            "session_id": session["id"],
+            "ops": [
+                {
+                    "operation": "create",
+                    "target_kind": "link_type",
+                    "fields": {
+                        "name": "event_shop_diff_names",
+                        "source_type_id": ids["evt"],
+                        "target_type_id": ids["shop"],
+                        "multiplicity": "many_to_one",
+                        "data_join": {"dataset_id": ids["ds_evt"], "source_columns": ["event_id"], "target_columns": ["acct_code", "ambig_ref"]},
+                    },
+                },
+            ],
+        },
+    )
+    sc = _assert_business_rejection(comp_diff, expected_code="data_join_key_ambiguous")
+    assert sc["errors"][0]["path"] == "/ops/0/fields/data_join/target_key"
+    assert sc["errors"][0]["candidates"]
 
     # 5. Non-existent column returns column_not_found + actual columns as candidates.
     missing_col = _call(
@@ -420,7 +481,12 @@ def test_data_join_inference_ambiguity_composite_order_and_missing_column(mcp_cl
                         "source_type_id": ids["evt"],
                         "target_type_id": ids["shop"],
                         "multiplicity": "many_to_one",
-                        "data_join": {"dataset_id": ids["ds_evt"], "source_columns": ["event_id"], "target_columns": ["tenant_id", "nonexistent_col"]},
+                        "data_join": {
+                            "dataset_id": ids["ds_evt"],
+                            "source_columns": ["event_id"],
+                            "target_columns": ["tenant_id", "nonexistent_col"],
+                            "target_key": {"kind": "mapping_key"},
+                        },
                     },
                 }
             ],
@@ -854,6 +920,7 @@ def test_review_link_join_candidates_draft_binding_pagination_and_disappear(mcp_
                             "dataset_id": ids["ds_ord"],
                             "source_columns": ["order_id"],
                             "target_columns": ["tenant_id", "wrong_col"],
+                            "target_key": {"kind": "mapping_key"},
                         }
                     },
                 }
@@ -862,3 +929,237 @@ def test_review_link_join_candidates_draft_binding_pagination_and_disappear(mcp_
     )
     _assert_business_rejection(tampered, expected_code="column_not_found")
     assert str(uuid4()) not in by_target
+
+
+def test_review_import_candidate_uses_to_physical_columns_and_flags_conflict(mcp_client):  # noqa: F811
+    """Regression #2 (P1): Ossie import declaring orders.customer_id -> customers.legacy_id must
+    resolve target_key to legacy_id (not mapping_key customer_id), and report conflict with no
+    submittable candidate when legacy_id is not a declared key on customer."""
+    orders = ossie_dataset(
+        "f_orders",
+        source="f_imp.f_orders",
+        primary_key=["order_id"],
+        fields=[ossie_field("order_id"), ossie_field("customer_id")],
+    )
+    customers = ossie_dataset(
+        "f_customers",
+        source="f_imp.f_customers",
+        primary_key=["customer_id"],
+        fields=[ossie_field("customer_id"), ossie_field("legacy_id")],
+    )
+    mapping = ossie_ontology_map([orders, customers], concepts=[
+        ossie_mapped_concept("f_customer", "f_customers.customer_id", [
+            ossie_property_mapping("legacy_id", "f_customers.legacy_id"),
+        ]),
+        ossie_mapped_concept("f_order", "f_orders.order_id", [
+            {
+                "relationship": "customer",
+                "object_mapping": {"concept": "f_customer", "expression": "f_orders.customer_id"},
+            },
+        ]),
+    ])
+    mapping["semantic_model"]["relationships"] = [{
+        "name": "f_order_customer_legacy",
+        "from": "f_orders",
+        "to": "f_customers",
+        "from_columns": ["customer_id"],
+        "to_columns": ["legacy_id"],
+    }]
+    source = ossie_document(
+        ossie_entity("f_customer", identify_by=["customer_id"], relationships=[
+            ossie_rel("customer_id", "String"),
+            ossie_rel("legacy_id", "String"),
+        ]),
+        ossie_entity("f_order", identify_by=["order_id"], relationships=[
+            ossie_rel("order_id", "String"),
+            ossie_rel("customer", "f_customer", source="f_order", multiplicity="ManyToOne"),
+        ]),
+        ontology_mappings=[mapping],
+    )
+    _seed_tables(mcp_client, "虚构导入核对源", "mysql", "f_imp", [
+        {"name": "f_orders", "primary_key": ["order_id"], "columns": [{"name": "order_id", "type": "VARCHAR(32)"}, {"name": "customer_id", "type": "VARCHAR(32)"}]},
+        {"name": "f_customers", "primary_key": ["customer_id"], "columns": [{"name": "customer_id", "type": "VARCHAR(32)"}, {"name": "legacy_id", "type": "VARCHAR(32)"}]},
+    ])
+    preview = preview_import(mcp_client, WID, json.dumps(source).encode(), "ossie", prepare=False)
+    confirmed = confirm_import(mcp_client, WID, preview)
+    assert confirmed.status_code == 200, confirmed.text
+    sid = confirmed.json()["session_id"]
+    draft = mcp_client.get(f"/api/v1/workspaces/{WID}/sessions/{sid}").json()["draft"]
+    link = next(lk for lk in draft["link_types"] if lk["name"] == "customer")
+    legacy_prop = next(p for p in draft["properties"] if p["name"] == "legacy_id")
+
+    # 1. Before legacy_id is declared unique -> conflict with draft keys, NO false mapping_key candidate!
+    rev_conflict = _call(mcp_client, "list_changes", {"session_id": sid, "view": "review", "element_id": link["id"]})["structuredContent"]
+    cand_item = next(i for i in rev_conflict["review_items"] if i["kind"] == "link_join_candidate")
+    assert cand_item["candidates"] == [], cand_item
+    assert any("冲突" in m for m in cand_item["missing"]), cand_item
+
+    # 2. Mark legacy_id unique -> candidate resolves target_key to legacy_id property (NOT mapping_key).
+    patched = _call(mcp_client, "apply_changes", {
+        "session_id": sid,
+        "ops": [{"operation": "patch", "target_kind": "property", "target_id": legacy_prop["id"], "fields": {"unique": True}}],
+    })["structuredContent"]
+    assert patched["ok"] is True, patched
+    rev_ok = _call(mcp_client, "list_changes", {"session_id": sid, "view": "review", "element_id": link["id"]})["structuredContent"]
+    cand_item = next(i for i in rev_ok["review_items"] if i["kind"] == "link_join_candidate")
+    assert len(cand_item["candidates"]) == 1, cand_item
+    assert cand_item["candidates"][0]["target_columns"] == ["customer_id"]
+    assert cand_item["candidates"][0]["target_key"] == {"kind": "properties", "property_ids": [legacy_prop["id"]]}
+
+
+def test_review_draft_candidate_ignores_secondary_source_homonym_key(mcp_client):  # noqa: F811
+    """Regression #3 (P2): Secondary source table sharing column name 'id' with main source key_columns
+    must not be emitted as a draft-binding join candidate."""
+    session = create_session(mcp_client)
+    conn_id = _seed_tables(mcp_client, "星港附表库", "doris", "dw_sec", [
+        {"name": "orders_main", "primary_key": ["id"], "columns": [{"name": "id", "type": "VARCHAR(32)"}]},
+        {"name": "order_notes", "primary_key": ["id"], "columns": [
+            {"name": "id", "type": "VARCHAR(32)"},
+            {"name": "order_id", "type": "VARCHAR(32)"},
+            {"name": "customer_id", "type": "VARCHAR(32)"},
+        ]},
+        {"name": "customers_dim", "primary_key": ["customer_id"], "columns": [{"name": "customer_id", "type": "VARCHAR(32)"}]},
+    ])
+    setup = _call(mcp_client, "apply_changes", {
+        "session_id": session["id"],
+        "ops": [
+            {"operation": "create", "target_kind": "object_type", "client_ref": "ord", "fields": {"name": "sec_order"}},
+            {"operation": "create", "target_kind": "object_type", "client_ref": "cust", "fields": {"name": "sec_customer"}},
+            {"operation": "create", "target_kind": "dataset", "client_ref": "ds_ord", "fields": {"name": "ds_sec_orders", "source_kind": "table", "connection_id": conn_id, "schema_name": "dw_sec", "table_name": "orders_main"}},
+            {"operation": "create", "target_kind": "dataset", "client_ref": "ds_notes", "fields": {"name": "ds_sec_notes", "source_kind": "table", "connection_id": conn_id, "schema_name": "dw_sec", "table_name": "order_notes"}},
+            {"operation": "create", "target_kind": "dataset", "client_ref": "ds_cust", "fields": {"name": "ds_sec_cust", "source_kind": "table", "connection_id": conn_id, "schema_name": "dw_sec", "table_name": "customers_dim"}},
+            {"operation": "create", "target_kind": "mapping", "fields": {
+                "type_id": {"client_ref": "ord"},
+                "binding_mode": "independent",
+                "sources": [
+                    {"id": "main", "dataset_id": {"client_ref": "ds_ord"}, "key_columns": ["id"]},
+                    {"id": "notes", "dataset_id": {"client_ref": "ds_notes"}, "key_columns": ["order_id"]},
+                ],
+                "fields": {},
+            }},
+            {"operation": "create", "target_kind": "mapping", "fields": {
+                "type_id": {"client_ref": "cust"},
+                "binding_mode": "independent",
+                "sources": [{"id": "main", "dataset_id": {"client_ref": "ds_cust"}, "key_columns": ["customer_id"]}],
+                "fields": {},
+            }},
+            {"operation": "create", "target_kind": "link_type", "client_ref": "lnk", "fields": {
+                "name": "sec_order_customer",
+                "source_type_id": {"client_ref": "ord"},
+                "target_type_id": {"client_ref": "cust"},
+                "multiplicity": "many_to_one",
+            }},
+        ],
+    })["structuredContent"]
+    assert setup["ok"] is True, setup
+    ids = {w["client_ref"]: w["target_id"] for w in setup["written"] if w.get("client_ref")}
+    rev = _call(mcp_client, "list_changes", {"session_id": session["id"], "view": "review", "element_id": ids["lnk"]})["structuredContent"]
+    cand_item = next(i for i in rev["review_items"] if i["kind"] == "link_join_candidate")
+    assert cand_item["candidates"] == [], cand_item
+
+
+def test_ratio_metric_cross_dataset_attributes_to_component_ops(mcp_client):  # noqa: F811
+    """Regression #4 (P2): Patching two component metrics to different datasets must attribute the
+    untouched ratio metric's cross-dataset graph error to both component ops."""
+    session = create_session(mcp_client)
+    conn_id = _seed_tables(mcp_client, "星港比率库", "doris", "dw_rat", [
+        {"name": "t_a", "primary_key": ["id"], "columns": [{"name": "id", "type": "VARCHAR(32)"}]},
+        {"name": "t_b", "primary_key": ["id"], "columns": [{"name": "id", "type": "VARCHAR(32)"}]},
+        {"name": "t_c", "primary_key": ["id"], "columns": [{"name": "id", "type": "VARCHAR(32)"}]},
+    ])
+    setup = _call(mcp_client, "apply_changes", {
+        "session_id": session["id"],
+        "ops": [
+            {"operation": "create", "target_kind": "dataset", "client_ref": "ds1", "fields": {"name": "ds_rat_a", "source_kind": "table", "connection_id": conn_id, "schema_name": "dw_rat", "table_name": "t_a"}},
+            {"operation": "create", "target_kind": "dataset", "client_ref": "ds2", "fields": {"name": "ds_rat_b", "source_kind": "table", "connection_id": conn_id, "schema_name": "dw_rat", "table_name": "t_b"}},
+            {"operation": "create", "target_kind": "dataset", "client_ref": "ds3", "fields": {"name": "ds_rat_c", "source_kind": "table", "connection_id": conn_id, "schema_name": "dw_rat", "table_name": "t_c"}},
+            {"operation": "create", "target_kind": "metric", "client_ref": "m1", "fields": {"name": "rat_num", "kind": "simple", "dataset_id": {"client_ref": "ds1"}, "aggregation": "count"}},
+            {"operation": "create", "target_kind": "metric", "client_ref": "m2", "fields": {"name": "rat_den", "kind": "simple", "dataset_id": {"client_ref": "ds1"}, "aggregation": "count"}},
+            {"operation": "create", "target_kind": "metric", "client_ref": "r", "fields": {"name": "rat_ratio", "kind": "ratio", "numerator_id": {"client_ref": "m1"}, "denominator_id": {"client_ref": "m2"}}},
+        ],
+    })["structuredContent"]
+    assert setup["ok"] is True, setup
+    ids = {w["client_ref"]: w["target_id"] for w in setup["written"] if w.get("client_ref")}
+
+    res = _call(mcp_client, "apply_changes", {
+        "session_id": session["id"],
+        "ops": [
+            {"operation": "patch", "target_kind": "metric", "target_id": ids["m1"], "fields": {"dataset_id": ids["ds2"]}},
+            {"operation": "patch", "target_kind": "metric", "target_id": ids["m2"], "fields": {"dataset_id": ids["ds3"]}},
+        ],
+    })
+    sc = _assert_business_rejection(res, require_fix=False)
+    paths = {e["path"] for e in sc["errors"]}
+    assert "/ops/0/fields" in paths and "/ops/1/fields" in paths, sc
+
+
+def test_minimal_data_join_missing_dataset_id_and_inherited_list_error_path(mcp_client):  # noqa: F811
+    """Regression #5 & #6 (P3): Minimal data_join omitting dataset_id reports /data_join/dataset_id
+    with fix; list-shaped inherited_link_bindings preserves /inherited_link_bindings/0/data_join/..."""
+    session = create_session(mcp_client)
+    conn_id = _seed_tables(mcp_client, "星港继承库", "doris", "dw_inh", [
+        {"name": "child_tbl", "primary_key": ["cid"], "columns": [
+            {"name": "cid", "type": "VARCHAR(32)"},
+            {"name": "extra", "type": "VARCHAR(32)"},
+            {"name": "target_id", "type": "VARCHAR(32)"},
+        ]},
+        {"name": "tgt_tbl", "primary_key": ["target_id"], "columns": [{"name": "target_id", "type": "VARCHAR(32)"}]},
+    ])
+    setup = _call(mcp_client, "apply_changes", {
+        "session_id": session["id"],
+        "ops": [
+            {"operation": "create", "target_kind": "object_type", "client_ref": "vpar", "fields": {"name": "inh_vparent"}},
+            {"operation": "create", "target_kind": "object_type", "client_ref": "child", "fields": {"name": "inh_child", "extends": {"client_ref": "vpar"}}},
+            {"operation": "create", "target_kind": "object_type", "client_ref": "tgt", "fields": {"name": "inh_target"}},
+            {"operation": "create", "target_kind": "dataset", "client_ref": "ds_c", "fields": {"name": "ds_inh_child", "source_kind": "table", "connection_id": conn_id, "schema_name": "dw_inh", "table_name": "child_tbl"}},
+            {"operation": "create", "target_kind": "dataset", "client_ref": "ds_t", "fields": {"name": "ds_inh_tgt", "source_kind": "table", "connection_id": conn_id, "schema_name": "dw_inh", "table_name": "tgt_tbl"}},
+            {"operation": "create", "target_kind": "mapping", "fields": {"type_id": {"client_ref": "tgt"}, "binding_mode": "independent", "sources": [{"id": "main", "dataset_id": {"client_ref": "ds_t"}, "key_columns": ["target_id"]}], "fields": {}}},
+            {"operation": "create", "target_kind": "link_type", "client_ref": "vlnk", "fields": {"name": "vpar_to_tgt", "source_type_id": {"client_ref": "vpar"}, "target_type_id": {"client_ref": "tgt"}, "multiplicity": "many_to_one"}},
+        ],
+    })["structuredContent"]
+    assert setup["ok"] is True, setup
+    ids = {w["client_ref"]: w["target_id"] for w in setup["written"] if w.get("client_ref")}
+
+    # Regression #5: minimal data_join missing dataset_id -> /ops/0/fields/data_join/dataset_id + fix.
+    missing_ds = _call(mcp_client, "apply_changes", {
+        "session_id": session["id"],
+        "ops": [{
+            "operation": "create",
+            "target_kind": "link_type",
+            "fields": {
+                "name": "child_missing_ds",
+                "source_type_id": ids["child"],
+                "target_type_id": ids["tgt"],
+                "multiplicity": "many_to_one",
+                "data_join": {"source_columns": ["cid"], "target_columns": ["target_id"]},
+            },
+        }],
+    })
+    sc = _assert_business_rejection(missing_ds)
+    assert sc["errors"][0]["path"] == "/ops/0/fields/data_join/dataset_id"
+    assert "dataset_id" in sc["errors"][0]["fix"]
+
+    # Regression #6: list-shaped inherited_link_bindings preserves /inherited_link_bindings/0/data_join/source_key.
+    bad_inh = _call(mcp_client, "apply_changes", {
+        "session_id": session["id"],
+        "ops": [{
+            "operation": "create",
+            "target_kind": "mapping",
+            "fields": {
+                "type_id": ids["child"],
+                "binding_mode": "independent",
+                "sources": [{"id": "main", "dataset_id": ids["ds_c"], "key_columns": ["cid"]}],
+                "fields": {},
+                "inherited_link_bindings": [{
+                    "link_type_id": ids["vlnk"],
+                    "data_join": {
+                        "dataset_id": ids["ds_c"],
+                        "source_columns": ["cid", "extra"],
+                        "target_columns": ["target_id"],
+                    },
+                }],
+            },
+        }],
+    })
+    sc = _assert_business_rejection(bad_inh, expected_code="data_join_key_not_found")
+    assert sc["errors"][0]["path"] == "/ops/0/fields/inherited_link_bindings/0/data_join/source_key"

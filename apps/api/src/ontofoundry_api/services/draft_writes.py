@@ -681,6 +681,9 @@ def _validate_data_join_shape(node: Any, path: str, *, allow_none: bool = True) 
                 raise _field_type_error(f"{path}.{name}", "数组", fix=_JOIN_MIN_FIX)
         return False
     if join_kind == "mapping_table":
+        ds_val = node.get("dataset_id")
+        if not isinstance(ds_val, (str, dict)) or (isinstance(ds_val, str) and not ds_val.strip()):
+            raise _field_type_error(f"{path}.dataset_id", "UUID 字符串或 client_ref 对象", fix=_JOIN_MIN_FIX)
         for col_field in ("source_columns", "target_columns"):
             cols = node.get(col_field)
             if not isinstance(cols, list) or not cols or not all(isinstance(c, str) and c for c in cols):
@@ -938,7 +941,7 @@ def _parse_ops(
     all_ids = set(existing) | set(targets.values())
     items: list[ParsedItem] = []
     noops: list[dict[str, Any]] = []
-    pending_joins: set[int] = set()
+    pending_joins: dict[int, dict[str, str]] = {}
 
     for n, op in enumerate(parsed_ops):
         deps: set[str] = set()
@@ -975,16 +978,21 @@ def _parse_ops(
 
         after: dict[str, Any] | None = None
         needs_join = False
+        inherited_list: list[dict[str, Any]] | None = None
         try:
             if op.operation == "create":
                 raw_after = deepcopy(op.fields)
                 raw_after["id"] = targets[n]
                 needs_join = _validate_container_shapes(op.target_kind, raw_after)
+                if needs_join and op.target_kind == "mapping" and isinstance(raw_after.get("inherited_link_bindings"), list):
+                    inherited_list = raw_after["inherited_link_bindings"]
                 after = walk_references(op.target_kind, raw_after, resolve)
             elif op.operation == "patch":
                 merged = {**deepcopy(befores[n]), **deepcopy(op.fields)}
                 merged["id"] = targets[n]
                 needs_join = _validate_container_shapes(op.target_kind, merged)
+                if needs_join and op.target_kind == "mapping" and isinstance(merged.get("inherited_link_bindings"), list):
+                    inherited_list = merged["inherited_link_bindings"]
                 after = walk_references(op.target_kind, merged, resolve)
             if after is not None:
                 if op.target_kind == "metric":
@@ -1003,10 +1011,15 @@ def _parse_ops(
                     if op.target_kind == "link_type":
                         saved, san["data_join"] = san["data_join"], None
                         after = {**_validate_element(op.target_kind, san), "data_join": saved}
+                        pending_joins[n] = {}
                     else:
                         saved, san["inherited_link_bindings"] = san.get("inherited_link_bindings", {}), {}
                         after = {**_validate_element(op.target_kind, san), "inherited_link_bindings": saved}
-                    pending_joins.add(n)
+                        pending_joins[n] = (
+                            {resolve(e["link_type_id"]): f"inherited_link_bindings/{i}/data_join" for i, e in enumerate(inherited_list)}
+                            if inherited_list is not None
+                            else {}
+                        )
                 else:
                     after = _validate_element(op.target_kind, after)
         except EvidenceError as exc:
@@ -1079,7 +1092,7 @@ def _parse_ops(
 
 
 def _resolve_pending_data_joins(
-    before_combined: dict[str, Any], items: list[ParsedItem], pending_joins: set[int]
+    before_combined: dict[str, Any], items: list[ParsedItem], pending_joins: dict[int, dict[str, str]]
 ) -> list[ParsedItem]:
     """Infer omitted source_key/target_key on mapping_table joins against the batch-final candidate draft."""
     base = {k: list(v) if isinstance(v, list) else v for k, v in definitions(before_combined).items()}
@@ -1130,7 +1143,12 @@ def _resolve_pending_data_joins(
                         and ("source_key" not in join or "target_key" not in join)
                         and (link := index.links.get(UUID(lid))) is not None
                     ):
-                        targets_to_infer.append((join, src_tid, link.target_type_id, f"inherited_link_bindings/{lid}"))
+                        targets_to_infer.append((
+                            join,
+                            src_tid,
+                            link.target_type_id,
+                            pending_joins[item.ordinal].get(lid, f"inherited_link_bindings/{lid}"),
+                        ))
             for join, src_tid, tgt_tid, prefix in targets_to_infer:
                 if "source_key" not in join:
                     join["source_key"] = infer_endpoint_key(temp_draft, index, side="source", type_id=src_tid, columns=join["source_columns"], path_prefix=prefix)
