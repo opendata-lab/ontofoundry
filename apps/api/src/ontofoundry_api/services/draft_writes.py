@@ -1024,7 +1024,7 @@ def apply_changes(
                     item.after = normalized[item.target_id]
 
             group_items(
-                before_combined, items, references_resolved=True, validate_per_group=False
+                before_combined, items, references_resolved=True, validate_per_group="mutations"
             )
             candidate = apply_items(before_combined, items)
             model = read_only_index(OntologyDraft.model_validate(definitions(candidate)))

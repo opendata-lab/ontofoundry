@@ -434,7 +434,13 @@ def apply_items(draft, items):
     return candidate
 
 
-def group_items(draft, items, *, references_resolved=False, validate_per_group=True):
+def group_items(
+    draft,
+    items,
+    *,
+    references_resolved=False,
+    validate_per_group: bool | Literal["mutations"] = True,
+):
     """Group cyclic references and edits requiring simultaneous final-graph validation."""
     proposed = _validate_group(draft, items, references_resolved=references_resolved)
     references_resolved = True
@@ -643,10 +649,191 @@ def group_items(draft, items, *, references_resolved=False, validate_per_group=T
             item.atomic_group_id = group_id
             item.depends_on = sorted(d for d in deps[item.id] if root(d) != root(item.id))
 
-    if not validate_per_group:
+    if validate_per_group is False:
         if getattr(candidate, "_published_index", None) is not None:
             object.__delattr__(candidate, "_published_index")
         return candidate
+
+    if validate_per_group == "mutations":
+        has_mutations = any(item.operation != "create" for item in items)
+        if not has_mutations:
+            if getattr(candidate, "_published_index", None) is not None:
+                object.__delattr__(candidate, "_published_index")
+            return candidate
+
+        def _is_pure_create(group_root: str) -> bool:
+            return all(item.operation == "create" for item in groups[group_root])
+
+        def _deps_satisfied(group_root: str, finished: set[str]) -> bool:
+            return all(
+                root(dep_id) in finished
+                for item in groups[group_root]
+                for dep_id in item.depends_on
+            )
+
+        def _pending_closure(target_roots: list[str], finished: set[str]) -> list[str]:
+            order: list[str] = []
+            seen: set[str] = set()
+
+            def _visit_dep(gr: str) -> None:
+                if gr in finished or gr in seen:
+                    return
+                seen.add(gr)
+                for item in groups[gr]:
+                    for dep_id in item.depends_on:
+                        _visit_dep(root(dep_id))
+                order.append(gr)
+
+            for gr in target_roots:
+                _visit_dep(gr)
+            return order
+
+        applied = deepcopy(draft)
+        done: set[str] = set()
+        merged_any = False
+        ordered_roots = list(groups)
+
+        def _apply_ready_creates() -> None:
+            nonlocal applied
+            progressed = True
+            while progressed:
+                progressed = False
+                for gr in ordered_roots:
+                    if gr in done or not _is_pure_create(gr) or not _deps_satisfied(gr, done):
+                        continue
+                    applied = apply_items(applied, groups[gr])
+                    done.add(gr)
+                    progressed = True
+
+        _apply_ready_creates()
+        while len(done) < len(ordered_roots):
+            ready_mutations = [
+                gr
+                for gr in ordered_roots
+                if gr not in done and not _is_pure_create(gr) and _deps_satisfied(gr, done)
+            ]
+            if not ready_mutations:
+                # Fallback if any cyclic dependency remains after SCC compression.
+                remaining = [gr for gr in ordered_roots if gr not in done]
+                remaining_items = [item for gr in remaining for item in groups[gr]]
+                applied = _validate_group(applied, remaining_items, references_resolved=True)
+                for gr in remaining[1:]:
+                    union(groups[remaining[0]][0].id, groups[gr][0].id)
+                merged_any = merged_any or len(remaining) > 1
+                done.update(remaining)
+                break
+
+            g = ready_mutations[0]
+            try:
+                applied = _validate_group(applied, groups[g], references_resolved=True)
+                done.add(g)
+                _apply_ready_creates()
+                continue
+            except ValueError:
+                pass
+
+            # Mutation group `g` failed on its own (e.g., migrating numerator and
+            # denominator of a ratio metric together): find coupled peer group(s)
+            # that make the intermediate draft valid and merge them into one atomic group.
+            coupled_roots: list[str] | None = None
+            checked_state = None
+            for peer in ready_mutations[1:]:
+                trial_items = [*groups[g], *groups[peer]]
+                try:
+                    checked_state = _validate_group(
+                        applied, trial_items, references_resolved=True
+                    )
+                    coupled_roots = [g, peer]
+                    break
+                except ValueError:
+                    continue
+
+            if coupled_roots is None:
+                # Grow a bundle over remaining mutation groups (and any remaining creates
+                # if needed); guaranteed to succeed since the full batch already passed.
+                pending_mutations = [
+                    gr
+                    for gr in ordered_roots
+                    if gr not in done and gr != g and not _is_pure_create(gr)
+                ]
+                pending_creates = [
+                    gr for gr in ordered_roots if gr not in done and _is_pure_create(gr)
+                ]
+                bundle = [g]
+                for candidate_root in [*pending_mutations, *pending_creates]:
+                    if candidate_root in bundle:
+                        continue
+                    bundle = _pending_closure([*bundle, candidate_root], done)
+                    bundle_items = [item for gr in bundle for item in groups[gr]]
+                    try:
+                        checked_state = _validate_group(
+                            applied, bundle_items, references_resolved=True
+                        )
+                        coupled_roots = bundle
+                        break
+                    except ValueError:
+                        continue
+
+                # Prune unrelated groups from multi-group bundles so only genuinely
+                # coupled groups share an atomic_group_id.
+                if coupled_roots is not None and len(coupled_roots) > 2:
+                    pruned = list(coupled_roots)
+                    for candidate_root in list(pruned):
+                        if candidate_root == g:
+                            continue
+                        without = [gr for gr in pruned if gr != candidate_root]
+                        # Ensure remaining groups don't depend on candidate_root.
+                        without_set = set(without)
+                        if any(
+                            root(dep_id) == candidate_root
+                            for gr in without
+                            for item in groups[gr]
+                            for dep_id in item.depends_on
+                        ):
+                            continue
+                        if not all(
+                            root(dep_id) in done or root(dep_id) in without_set
+                            for gr in without
+                            for item in groups[gr]
+                            for dep_id in item.depends_on
+                        ):
+                            continue
+                        try:
+                            pruned_state = _validate_group(
+                                applied,
+                                [item for gr in without for item in groups[gr]],
+                                references_resolved=True,
+                            )
+                            pruned = without
+                            checked_state = pruned_state
+                        except ValueError:
+                            continue
+                    coupled_roots = pruned
+
+            assert coupled_roots is not None and checked_state is not None
+            applied = checked_state
+            for gr in coupled_roots[1:]:
+                union(groups[coupled_roots[0]][0].id, groups[gr][0].id)
+            merged_any = True
+            done.update(coupled_roots)
+            _apply_ready_creates()
+
+        if merged_any:
+            final_groups: dict[str, list[ParsedItem]] = {}
+            for item in items:
+                final_groups.setdefault(root(item.id), []).append(item)
+            for members in final_groups.values():
+                group_id = (
+                    str(uuid5(UUID(members[0].id), "atomic-group"))
+                    if len(members) > 1
+                    else None
+                )
+                for item in members:
+                    item.atomic_group_id = group_id
+                    item.depends_on = sorted(
+                        d for d in deps[item.id] if root(d) != root(item.id)
+                    )
+        return CoreDraft.model_validate(definitions(applied))
 
     by_id = {item.id: item for item in items}
     applied = deepcopy(draft)

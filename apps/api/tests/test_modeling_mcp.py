@@ -3017,3 +3017,201 @@ def test_add_objects_from_tables_164_tables_scale(mcp_client):
         assert obj["title_property_id"] == obj["properties"]["biz_name"]["property_id"]
     assert elapsed < 20.0, f"164x10 add_objects_from_tables took {elapsed:.2f}s (limit 20s)"
     print(f"\n[benchmark] add_objects_from_tables 164x10 tables (2132 ops): {elapsed:.2f}s")
+
+
+def test_apply_changes_coupled_ratio_metric_migration_groups_atomically_and_undoes(mcp_client):
+    session = create_session(mcp_client)
+    conn_id = _seed_tables(
+        mcp_client,
+        "星港指标仓",
+        "doris",
+        "dw_metrics",
+        [
+            {
+                "name": "fct_rev_v1",
+                "kind": "table",
+                "comment": "收入旧表",
+                "primary_key": ["rec_id"],
+                "columns": [
+                    {"name": "rec_id", "type": "BIGINT", "nullable": False, "comment": "主键"},
+                    {"name": "net_amt", "type": "DECIMAL(18,2)", "nullable": False, "comment": "净额"},
+                    {"name": "gross_amt", "type": "DECIMAL(18,2)", "nullable": False, "comment": "总额"},
+                ],
+            },
+            {
+                "name": "fct_rev_v2",
+                "kind": "table",
+                "comment": "收入新表",
+                "primary_key": ["rec_id"],
+                "columns": [
+                    {"name": "rec_id", "type": "BIGINT", "nullable": False, "comment": "主键"},
+                    {"name": "net_amt", "type": "DECIMAL(18,2)", "nullable": False, "comment": "净额"},
+                    {"name": "gross_amt", "type": "DECIMAL(18,2)", "nullable": False, "comment": "总额"},
+                ],
+            },
+        ],
+    )
+
+    # Create ds1, ds2, numerator/denominator simple metrics on ds1, and ratio metric, then publish.
+    setup = _call(
+        mcp_client,
+        "apply_changes",
+        {
+            "session_id": session["id"],
+            "ops": [
+                {
+                    "operation": "create",
+                    "target_kind": "dataset",
+                    "client_ref": "ds_v1",
+                    "fields": {
+                        "name": "fct_rev_v1",
+                        "display_name": "收入旧表",
+                        "source_kind": "table",
+                        "connection_id": conn_id,
+                        "schema_name": "dw_metrics",
+                        "table_name": "fct_rev_v1",
+                        "dialect": "doris",
+                    },
+                },
+                {
+                    "operation": "create",
+                    "target_kind": "dataset",
+                    "client_ref": "ds_v2",
+                    "fields": {
+                        "name": "fct_rev_v2",
+                        "display_name": "收入新表",
+                        "source_kind": "table",
+                        "connection_id": conn_id,
+                        "schema_name": "dw_metrics",
+                        "table_name": "fct_rev_v2",
+                        "dialect": "doris",
+                    },
+                },
+                {
+                    "operation": "create",
+                    "target_kind": "metric",
+                    "client_ref": "m_net",
+                    "fields": {
+                        "kind": "simple",
+                        "name": "net_revenue",
+                        "display_name": "净收入",
+                        "dataset_id": {"client_ref": "ds_v1"},
+                        "aggregation": "sum",
+                        "measure": {"dataset_id": {"client_ref": "ds_v1"}, "column": "net_amt"},
+                    },
+                },
+                {
+                    "operation": "create",
+                    "target_kind": "metric",
+                    "client_ref": "m_gross",
+                    "fields": {
+                        "kind": "simple",
+                        "name": "gross_revenue",
+                        "display_name": "总收入",
+                        "dataset_id": {"client_ref": "ds_v1"},
+                        "aggregation": "sum",
+                        "measure": {"dataset_id": {"client_ref": "ds_v1"}, "column": "gross_amt"},
+                    },
+                },
+                {
+                    "operation": "create",
+                    "target_kind": "metric",
+                    "client_ref": "m_ratio",
+                    "fields": {
+                        "kind": "ratio",
+                        "name": "net_margin_ratio",
+                        "display_name": "净利率",
+                        "numerator_id": {"client_ref": "m_net"},
+                        "denominator_id": {"client_ref": "m_gross"},
+                    },
+                },
+            ],
+        },
+    )
+    assert setup["isError"] is False
+    assert setup["structuredContent"]["ok"] is True
+    by_ref = {w["client_ref"]: w["target_id"] for w in setup["structuredContent"]["written"]}
+    ds1_id, ds2_id = by_ref["ds_v1"], by_ref["ds_v2"]
+    num_id, den_id = by_ref["m_net"], by_ref["m_gross"]
+
+    cur_session = mcp_client.get(ROOT + f"/sessions/{session['id']}").json()
+    pub_resp = publish(mcp_client, cur_session)
+    assert pub_resp.status_code == 200, pub_resp.text
+    cur_session = pub_resp.json()["session"]
+    unrelated_obj_id = cur_session["draft"]["object_types"][0]["id"]
+
+    # Migrate numerator and denominator together to ds2 alongside an unrelated object patch.
+    migrated = _call(
+        mcp_client,
+        "apply_changes",
+        {
+            "session_id": cur_session["id"],
+            "ops": [
+                {
+                    "operation": "patch",
+                    "target_kind": "metric",
+                    "target_id": num_id,
+                    "fields": {
+                        "dataset_id": ds2_id,
+                        "measure": {"dataset_id": ds2_id, "column": "net_amt"},
+                    },
+                },
+                {
+                    "operation": "patch",
+                    "target_kind": "object_type",
+                    "target_id": unrelated_obj_id,
+                    "fields": {"description": "独立无关修改"},
+                },
+                {
+                    "operation": "patch",
+                    "target_kind": "metric",
+                    "target_id": den_id,
+                    "fields": {
+                        "dataset_id": ds2_id,
+                        "measure": {"dataset_id": ds2_id, "column": "gross_amt"},
+                    },
+                },
+            ],
+        },
+    )
+    assert migrated["isError"] is False
+    msc = migrated["structuredContent"]
+    assert msc["ok"] is True
+    assert msc["issues"] == []
+
+    written_by_tid = {w["target_id"]: w for w in msc["written"]}
+    assert written_by_tid[num_id]["atomic_group_id"] is not None
+    assert written_by_tid[num_id]["atomic_group_id"] == written_by_tid[den_id]["atomic_group_id"]
+    assert written_by_tid[unrelated_obj_id]["atomic_group_id"] is None
+
+    # Verify list_changes reports the shared atomic_group_id and mutual dependency.
+    changes = _call(mcp_client, "list_changes", {"session_id": cur_session["id"]})[
+        "structuredContent"
+    ]
+    by_tid = {item["target_id"]: item for item in changes["items"]}
+    assert by_tid[num_id]["atomic_group_id"] == by_tid[den_id]["atomic_group_id"]
+    assert by_tid[den_id]["undo_event_id"] in by_tid[num_id]["dependent_event_ids"]
+    assert by_tid[num_id]["undo_event_id"] in by_tid[den_id]["dependent_event_ids"]
+
+    # Undoing numerator cascades to denominator and succeeds; unrelated edit remains intact.
+    undo_resp = mcp_client.post(
+        ROOT
+        + f"/sessions/{cur_session['id']}/unpublished-changes/{by_tid[num_id]['undo_event_id']}/undo"
+    )
+    assert undo_resp.status_code == 200, undo_resp.text
+    undo_body = undo_resp.json()
+    undone_ids = {t["target_id"] for t in undo_body["undone_targets"]}
+    assert undone_ids == {num_id, den_id}
+
+    num_after = _call(
+        mcp_client, "get_element", {"session_id": cur_session["id"], "id": num_id}
+    )["structuredContent"]["definition"]
+    den_after = _call(
+        mcp_client, "get_element", {"session_id": cur_session["id"], "id": den_id}
+    )["structuredContent"]["definition"]
+    obj_after = _call(
+        mcp_client, "get_element", {"session_id": cur_session["id"], "id": unrelated_obj_id}
+    )["structuredContent"]["definition"]
+    assert num_after["dataset_id"] == ds1_id
+    assert den_after["dataset_id"] == ds1_id
+    assert obj_after["description"] == "独立无关修改"
