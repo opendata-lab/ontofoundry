@@ -22,7 +22,6 @@ import type {
   SessionElementSaveImpact,
   SessionElementSavePreview,
   SessionElementSaveResult,
-  SessionSettingsPatch,
   ISODate,
   InstanceDetail,
   InstanceEnvelope,
@@ -400,12 +399,6 @@ export const modelingApi = {
   get: (id: string, sid: string) => workspaceRequest<ModelingSession>(id, "/sessions/" + sid).then(withSessionInstances),
   /** Gets or creates the current user's personal modeling session in this workspace. */
   personal: (id: string) => workspaceRequest<ModelingSession>(id, "/sessions/personal").then(withSessionInstances),
-  /** Updates session settings via PATCH; definitions are never written here. */
-  updateSettings: (
-    session: Pick<ModelingSession, "id" | "workspace_id" | "revision">,
-    settings: Omit<SessionSettingsPatch, "revision">,
-  ) =>
-    request<ModelingSession>(sessionPath(session), json("PATCH", { revision: session.revision, ...settings })).then(withSessionInstances),
   /** Abandons a session: drops its staged instances; published content is untouched. */
   abandon: (s: Pick<ModelingSession, "id" | "workspace_id">) =>
     request<{ session_id: string; abandoned_at: string; abandoned_by: string }>(sessionPath(s) + "/abandon", json("POST", {})),

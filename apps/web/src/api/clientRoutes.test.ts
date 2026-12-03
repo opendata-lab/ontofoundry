@@ -226,7 +226,7 @@ describe("api client endpoint routes (step 1)", () => {
     expect("tableMaterial" in catalogApi).toBe(false);
   });
 
-  it("routes personal session, PATCH settings, and session-scoped element saves", async () => {
+  it("routes personal session and session-scoped element saves", async () => {
     const fetcher = vi.fn().mockImplementation(async (url: string) => {
       if (url.endsWith("/element-saves/preview")) {
         return new Response(JSON.stringify({ session_revision: 1, affected_items: [] }));
@@ -243,12 +243,6 @@ describe("api client endpoint routes (step 1)", () => {
       "/api/v1/workspaces/ws-1/sessions/personal",
       expect.objectContaining({ method: "GET" }),
     );
-
-    await modelingApi.updateSettings(session, { title: "重命名会话" });
-    const patchCall = fetcher.mock.calls.find(([u]) => u === "/api/v1/workspaces/ws-1/sessions/session-1");
-    expect(patchCall).toBeDefined();
-    expect(patchCall![1]).toMatchObject({ method: "PATCH" });
-    expect(JSON.parse(patchCall![1].body as string)).toEqual({ revision: 1, title: "重命名会话" });
 
     await modelingApi.previewElementSave("ws-1", "session-1", {
       target_kind: "object_type",

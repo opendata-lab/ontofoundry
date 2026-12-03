@@ -513,10 +513,6 @@ export type AffectedItem = {
   expected_target_hash: SHA256;
 };
 export type ElementSaveKind = "object_type" | "link_type" | "metric" | "dataset" | "mapping" | "value_type";
-export type SessionSettingsPatch = {
-  revision: number;
-  title?: string | null;
-};
 
 export type SessionElementSavePreview = {
   target_kind: ElementSaveKind;
