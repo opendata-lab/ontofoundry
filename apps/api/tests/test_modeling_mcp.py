@@ -549,7 +549,7 @@ def test_list_changes_review_tracks_import_gaps_and_snapshot_candidates(mcp_clie
     assert first_cand["source_columns"] == ["code"]
     assert first_cand["target_columns"] == ["shop_code"]
     assert first_cand["basis"]["kind"] == "import_declaration"
-    assert first_cand["basis"]["is_clue"] is False
+    assert first_cand["basis"]["summary"]
     physical = review["physical_relationship"]
     assert physical["target_kind"] == "dataset" and physical["target_id"] == source_ds["id"]
     assert physical["basis"]["datasets"]["from"] == {

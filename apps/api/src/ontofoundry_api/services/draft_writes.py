@@ -51,18 +51,14 @@ from ontofoundry_api.domain.accept_checks import (
 )
 from ontofoundry_api.domain.canonical import canonical, element_sha256
 from ontofoundry_api.domain.core import (
-    Aggregation,
     CoreDraft,
     DatasetColumn,
     ExpressionMetric,
     MaterialLink,
     MaterialObject,
-    Multiplicity,
     Operator,
     RatioMetric,
-    RuleKind,
     SimpleMetric,
-    ValueKind,
 )
 from ontofoundry_api.domain.dependencies import reference_index
 from ontofoundry_api.domain.evidence import (
@@ -100,14 +96,7 @@ from ontofoundry_api.domain.validation import (
     validate_core_graph,
 )
 from ontofoundry_api.services import change_log, instance_store
-from ontofoundry_api.services.data_join_inference import (
-    MAX_ERROR_CANDIDATES,
-    build_temp_candidate_draft,
-    infer_mapping_table_side_key,
-    load_workspace_synced_tables,
-    match_dataset_tables,
-    rank_candidates,
-)
+from ontofoundry_api.services.data_join_inference import MAX_CANDIDATES, infer_endpoint_key
 from ontofoundry_api.services.dataset_sources import resolve_dataset
 from ontofoundry_api.services.dataset_sql import (
     TableReference,
@@ -153,249 +142,6 @@ _METRIC_MODELS = {
     "expression": ExpressionMetric,
 }
 
-_OPERATOR_VALUES = [op.value for op in Operator]
-_OPERATOR_ALIAS_MAP: dict[str, str] = {
-    "gte": "ge",
-    ">=": "ge",
-    "lte": "le",
-    "<=": "le",
-    ">": "gt",
-    "<": "lt",
-    "=": "eq",
-    "==": "eq",
-    "equals": "eq",
-    "!=": "ne",
-    "<>": "ne",
-    "neq": "ne",
-    "not_eq": "ne",
-    "is null": "is_null",
-    "isnull": "is_null",
-    "is not null": "not_null",
-    "is_not_null": "not_null",
-    "notnull": "not_null",
-    "not in": "not_in",
-    "notin": "not_in",
-}
-_OPERATOR_VALUE_RULE = "eq/ne/gt/ge/lt/le 需 1 个值；in/not_in 至少 1 个值；between 需 2 个值；is_null/not_null 需 0 个值"
-_EXTRA_FIELD_HINTS: dict[str, dict[str, str]] = {
-    "link_type": {
-        "cardinality": "multiplicity",
-        "source_object_id": "source_type_id",
-        "target_object_id": "target_type_id",
-        "source_id": "source_type_id",
-        "target_id": "target_type_id",
-    },
-    "metric": {
-        "measure_property_id": "measure",
-        "filter": "filters",
-        "time_column": "time_field",
-    },
-    "property": {
-        "object_type_id": "owner_type_id",
-        "type": "value_kind",
-    },
-}
-_FIELD_ENUM_CANDIDATES: dict[str, list[str]] = {
-    "multiplicity": [m.value for m in Multiplicity],
-    "aggregation": [a.value for a in Aggregation],
-    "value_kind": [k.value for k in ValueKind],
-    "rule_kind": [r.value for r in RuleKind],
-    "binding_mode": ["independent", "shared_parent"],
-    "source_kind": ["table", "query"],
-    "kind": ["simple", "ratio", "expression"],
-}
-
-
-def _operator_expected_count(op_value: str) -> str:
-    if op_value in ("is_null", "not_null"):
-        return "0 个值（传空数组 []）"
-    if op_value == "between":
-        return "2 个值"
-    if op_value in ("in", "not_in"):
-        return "至少 1 个值"
-    return "1 个值"
-
-
-def _operator_error(raw_op: Any, path: str) -> ServiceError:
-    key = str(raw_op).strip().casefold() if isinstance(raw_op, str) else ""
-    suggested = _OPERATOR_ALIAS_MAP.get(key)
-    if suggested:
-        ordered = [suggested, *(v for v in _OPERATOR_VALUES if v != suggested)]
-        fix = (
-            f"请将 operator 改为 '{suggested}'（需要 {_operator_expected_count(suggested)}）；"
-            f"合法运算符与值个数：{_OPERATOR_VALUE_RULE}"
-        )
-    else:
-        ordered = list(_OPERATOR_VALUES)
-        fix = f"请改用合法运算符（{_OPERATOR_VALUE_RULE}）"
-    msg = f"运算符 {raw_op!r} 无效"
-    return ServiceError(
-        msg,
-        code="VALIDATION_FAILED",
-        status_code=422,
-        details={
-            "errors": [
-                {
-                    "path": path,
-                    "code": "invalid_operator",
-                    "message": msg,
-                    "fix": fix,
-                    "candidates": ordered[:MAX_ERROR_CANDIDATES],
-                }
-            ]
-        },
-    )
-
-
-def _check_condition_operator_and_values(cond: dict[str, Any], path: str) -> None:
-    op_raw = cond.get("operator")
-    if op_raw is None:
-        return
-    if not isinstance(op_raw, str) or op_raw not in _OPERATOR_VALUES:
-        raise _operator_error(op_raw, f"{path}/operator")
-    values = cond.get("values", [])
-    if not isinstance(values, list):
-        raise _field_type_error(
-            f"{path}/values",
-            "数组",
-            fix=f"运算符 {op_raw} 需要数组类型的 values（{_operator_expected_count(op_raw)}）",
-        )
-    count = len(values)
-    if op_raw in ("is_null", "not_null"):
-        ok = count == 0
-    elif op_raw == "between":
-        ok = count == 2
-    elif op_raw in ("in", "not_in"):
-        ok = count >= 1
-    else:
-        ok = count == 1
-    if not ok:
-        msg = f"运算符 {op_raw} 的取值个数不对（当前 {count} 个）"
-        raise ServiceError(
-            msg,
-            code="VALIDATION_FAILED",
-            status_code=422,
-            details={
-                "errors": [
-                    {
-                        "path": f"{path}/values",
-                        "code": "invalid_operator_values",
-                        "message": msg,
-                        "fix": f"运算符 {op_raw} 要求 {_operator_expected_count(op_raw)}",
-                    }
-                ]
-            },
-        )
-    if op_raw == "not_in" and any(v is None for v in values):
-        msg = "not_in 的取值不能包含 null"
-        raise ServiceError(
-            msg,
-            code="VALIDATION_FAILED",
-            status_code=422,
-            details={
-                "errors": [
-                    {
-                        "path": f"{path}/values",
-                        "code": "invalid_operator_values",
-                        "message": msg,
-                        "fix": "请从 values 中移除 null，或单独添加 not_null 条件",
-                    }
-                ]
-            },
-        )
-
-
-def _format_pydantic_error(
-    err: dict[str, Any],
-    data: Any,
-    *,
-    target_kind: str | None = None,
-    op_index: int | None = None,
-    scope: str = "fields",
-) -> dict[str, Any]:
-    err_type = str(err.get("type") or "validation_failed")
-    parts = _clean_pydantic_loc(err["loc"], data, err_type)
-    path = "/".join(parts)
-    leaf = parts[-1] if parts else ""
-    raw_msg = str(err.get("msg") or "参数无效")
-    code = "validation_failed"
-    fix = "请按字段要求修正参数后重试"
-    candidates: list[Any] | None = None
-
-    if err_type == "extra_forbidden":
-        code = "extra_forbidden"
-        hint = (_EXTRA_FIELD_HINTS.get(target_kind or "", {})).get(leaf)
-        if leaf == "quote_text" or (len(parts) >= 2 and parts[-2] == "locator" and leaf == "quote"):
-            fix = "quote 应放在证据顶层（与 locator 同级），不要写在 locator 内"
-        elif hint:
-            fix = f"字段 {leaf} 不受支持，请改用 {hint}"
-        else:
-            fix = f"请删除多余字段 {leaf}"
-    elif err_type == "missing":
-        code = "missing_field"
-        cands = _FIELD_ENUM_CANDIDATES.get(leaf)
-        if cands and not (leaf == "kind" and target_kind != "metric"):
-            candidates = cands[:MAX_ERROR_CANDIDATES]
-            fix = f"请补充必填字段 {leaf}，可选值：{', '.join(cands)}"
-        else:
-            fix = f"请补充必填字段 {leaf}"
-    elif err_type == "enum":
-        code = "invalid_enum"
-        expected = (err.get("ctx") or {}).get("expected")
-        if leaf == "operator":
-            inp = err.get("input")
-            op_err = _operator_error(inp, path).details["errors"][0]
-            return {
-                **op_err,
-                **({"op_index": op_index, "scope": scope} if op_index is not None else {}),
-            }
-        if isinstance(expected, str):
-            parsed_cands = [tok.strip(" '\"") for tok in expected.replace(" or ", ", ").split(",") if tok.strip(" '\"")]
-            if parsed_cands:
-                candidates = parsed_cands[:MAX_ERROR_CANDIDATES]
-                fix = f"请将 {leaf} 改为合法枚举值之一"
-        elif leaf in _FIELD_ENUM_CANDIDATES:
-            candidates = _FIELD_ENUM_CANDIDATES[leaf][:MAX_ERROR_CANDIDATES]
-            fix = f"请将 {leaf} 改为合法枚举值之一"
-    elif err_type == "list_type":
-        code = "invalid_type"
-        if leaf == "verbalizes":
-            fix = '请改为字符串数组，每条同时含 {source} 和 {target}，例如 ["{source}属于{target}"]'
-        else:
-            fix = f"请将 {leaf or path} 改为数组"
-    elif err_type == "uuid_parsing":
-        code = "invalid_uuid"
-        fix = "请传入已有元素的有效 UUID，或本批新建元素的 {\"client_ref\": \"...\"}"
-    elif err_type == "value_error":
-        if "关系读法" in raw_msg:
-            fix = '每条读法须同时包含 {source} 和 {target}，例如 ["{source}属于{target}", "{target}拥有{source}"]'
-        elif "计数统计行数" in raw_msg:
-            path = "measure"
-            code = "count_with_measure"
-            fix = "请明确计数口径：数行请删除 measure；去重计数请改 aggregation='count_distinct'；排空计数请改用 kind='expression'（如 COUNT(列名)）"
-            candidates = ["count_distinct", "expression"]
-        elif "必须指定度量列" in raw_msg:
-            path = "measure"
-            code = "measure_required"
-            fix = '请传入 measure（如 {"column": "列名"}，与指标同数据集时可省略 dataset_id）'
-        elif "指标只能引用自己数据集的列" in raw_msg:
-            fix = "请省略列引用中的 dataset_id，或填写与指标一致的 dataset_id"
-        elif "英文标识" in raw_msg:
-            fix = "英文标识须以 ASCII 字母或下划线开头，仅含字母、数字和下划线"
-
-    entry: dict[str, Any] = {
-        "path": path,
-        "code": code,
-        "message": raw_msg,
-        "fix": fix,
-    }
-    if candidates:
-        entry["candidates"] = candidates[:MAX_ERROR_CANDIDATES]
-    if op_index is not None:
-        entry["op_index"] = op_index
-        entry["scope"] = scope
-    return entry
-
 
 def _clean_pydantic_loc(loc: tuple[Any, ...], data: Any, err_type: str = "") -> list[str]:
     """Keep only segments that index into ``data`` plus a final missing/extra key."""
@@ -426,21 +172,7 @@ def _with_op_index(
             if isinstance(e, dict)
         ]
         if isinstance(raw, list) and raw
-        else [
-            {
-                "path": path,
-                "op_index": op_index,
-                "scope": scope,
-                "code": exc.code.lower(),
-                "message": str(exc),
-                **({"fix": exc.details["fix"]} if exc.details.get("fix") else {}),
-                **(
-                    {"candidates": exc.details["candidates"][:MAX_ERROR_CANDIDATES]}
-                    if isinstance(exc.details.get("candidates"), list) and exc.details["candidates"]
-                    else {}
-                ),
-            }
-        ]
+        else [{"path": path, "op_index": op_index, "scope": scope, "code": exc.code.lower(), "message": str(exc)}]
     )
     return ServiceError(
         str(exc), code=exc.code, status_code=exc.status_code,
@@ -455,20 +187,8 @@ def _validate_element(target_kind: str, after: dict[str, Any]) -> dict[str, Any]
         if model_cls is None:
             msg = f"指标 kind 无效或缺失，合法 kind 为：{'、'.join(_METRIC_MODELS)}"
             raise ServiceError(
-                msg,
-                code="VALIDATION_FAILED",
-                status_code=422,
-                details={
-                    "errors": [
-                        {
-                            "path": "kind",
-                            "code": "invalid_metric_kind",
-                            "message": msg,
-                            "fix": "请将 kind 设为 simple、ratio 或 expression 之一",
-                            "candidates": list(_METRIC_MODELS),
-                        }
-                    ]
-                },
+                msg, code="VALIDATION_FAILED", status_code=422,
+                details={"errors": [{"path": "kind", "message": msg}]},
             )
         return model_cls.model_validate(after).model_dump(mode="json")
     return TypeAdapter(ELEMENT_MODELS[ElementKind(target_kind)]).validate_python(after).model_dump(mode="json")
@@ -490,49 +210,31 @@ def _extract_target_ids(exc: Exception) -> list[str]:
     return gerr.target_ids if gerr is not None else []
 
 
-def _expand_graph_errors(
-    exc: Exception,
-    op_index_by_target_id: dict[str, int],
-) -> tuple[list[dict[str, Any]], int | None]:
-    """Attribute graph validation errors to ALL matching ops in the batch, preserving fix/candidates."""
+def _expand_graph_errors(exc: Exception, op_index_by_target_id: dict[str, int]) -> tuple[list[dict[str, Any]], int | None]:
+    """Attribute graph validation errors to ALL matching ops, preserving fix and candidates."""
     gerr = _extract_graph_error(exc)
-    entries: list[dict[str, Any]] = []
-    if gerr is not None and gerr.errors:
-        raw_list = gerr.errors
-    elif gerr is not None:
-        raw_list = [
-            {
-                "path": gerr.path,
-                "code": gerr.code if gerr.code != "invalid_core_graph" else "validation_failed",
-                "message": str(gerr),
-                "target_ids": gerr.target_ids,
-                **({"fix": gerr.fix} if gerr.fix else {}),
-                **({"candidates": gerr.candidates} if gerr.candidates else {}),
-            }
-        ]
-    else:
+    if gerr is None:
         return [], None
-
-    seen_keys: set[tuple[int | None, str, str]] = set()
-    for raw in raw_list:
-        tids = [t for t in (raw.get("target_ids") or ()) if t in op_index_by_target_id]
-        op_indices = sorted({op_index_by_target_id[t] for t in tids})
-        base_entry = {
-            k: v
-            for k, v in raw.items()
-            if k not in {"target_ids"} and v is not None
+    raw_list = gerr.errors or [
+        {
+            "path": gerr.path,
+            "code": gerr.code if gerr.code != "invalid_core_graph" else "validation_failed",
+            "message": str(gerr),
+            "target_ids": gerr.target_ids,
+            **({"fix": gerr.fix} if gerr.fix else {}),
+            **({"candidates": gerr.candidates} if gerr.candidates else {}),
         }
-        if not op_indices:
-            sig = (None, str(base_entry.get("path") or ""), str(base_entry.get("message") or ""))
-            if sig not in seen_keys:
-                seen_keys.add(sig)
-                entries.append(base_entry)
-        else:
-            for oi in op_indices:
-                sig = (oi, str(base_entry.get("path") or ""), str(base_entry.get("message") or ""))
-                if sig not in seen_keys:
-                    seen_keys.add(sig)
-                    entries.append({**base_entry, "op_index": oi, "scope": "fields"})
+    ]
+    entries: list[dict[str, Any]] = []
+    seen: set[tuple[int | None, str, str]] = set()
+    for raw in raw_list:
+        matched = sorted({op_index_by_target_id[t] for t in raw.get("target_ids") or () if t in op_index_by_target_id})
+        base = {k: v for k, v in raw.items() if k != "target_ids" and v is not None}
+        for oi in matched or [None]:
+            sig = (oi, str(base.get("path") or ""), str(base.get("message") or ""))
+            if sig not in seen:
+                seen.add(sig)
+                entries.append({**base, "op_index": oi, "scope": "fields"} if oi is not None else base)
     first_op = next((e["op_index"] for e in entries if "op_index" in e), None)
     return entries, first_op
 
@@ -591,13 +293,7 @@ def _no_required_rules(model: OntologyDraft, items: list[ParsedItem]) -> None:
             "候选图校验未通过：" + "；".join(issues),
             code="VALIDATION_FAILED",
             status_code=422,
-            details={
-                "issues": issues,
-                "culprits": culprits,
-                "target_id": next(iter(culprits)),
-                "target_ids": list(culprits),
-                "fix": "请改在对应属性上设置 required=true，并删除仅检查非空的规则",
-            },
+            details={"issues": issues, "culprits": culprits, "target_id": next(iter(culprits))},
         )
 
 DRAFT_UNDO_CUTOFF_NAME = "draft_undo"
@@ -882,13 +578,12 @@ def _check_datasets_for_write(
                     "integer",
                 }:
                     msg = "快照日期列不存在，或不是日期类、可按日期排序的文本/整数列"
-                    allowed_cols = [
+                    cands = [
                         c["name"]
                         for c in synced_cols
                         if physical_value_kind(c["physical_type"])
                         in {None, "date", "datetime", "string", "integer"}
-                    ]
-                    cands = rank_candidates(dataset.snapshot_date_column, allowed_cols)
+                    ][:MAX_CANDIDATES]
                     raise DatasetSourceError(
                         msg,
                         code="COLUMN_NOT_FOUND",
@@ -899,7 +594,7 @@ def _check_datasets_for_write(
                                     "path": "snapshot_date_column",
                                     "code": "column_not_found",
                                     "message": msg,
-                                    "fix": "请改用表中的日期类，或可按日期排序的文本/整数列",
+                                    "fix": "请改用表中的日期类或可按日期排序的文本/整数列",
                                     **({"candidates": cands} if cands else {}),
                                 }
                             ],
@@ -915,10 +610,9 @@ def _check_datasets_for_write(
         validate_core_graph(CoreDraft.model_validate(after_defs))
     except ValueError as exc:
         gerr = _extract_graph_error(exc)
-        target_ids = gerr.target_ids if gerr is not None else []
         details: dict[str, Any] = {}
-        if target_ids:
-            details["target_ids"] = target_ids
+        if gerr is not None and gerr.target_ids:
+            details["target_ids"] = gerr.target_ids
         if gerr is not None:
             details["_graph_error"] = gerr
         raise ServiceError(
@@ -930,15 +624,10 @@ def _check_datasets_for_write(
     return issues
 
 
-def _field_type_error(
-    path: str, expected: str, *, code: str = "validation_failed", fix: str | None = None
-) -> ServiceError:
-    entry: dict[str, Any] = {
-        "path": path,
-        "code": code,
-        "message": f"期望{expected}",
-        "fix": fix or f"请将 {path} 改为{expected}",
-    }
+def _field_type_error(path: str, expected: str, *, fix: str | None = None) -> ServiceError:
+    entry: dict[str, Any] = {"path": path, "message": f"期望{expected}"}
+    if fix:
+        entry["fix"] = fix
     return ServiceError(
         f"字段 {path} 类型无效：期望{expected}",
         code="VALIDATION_FAILED",
@@ -957,168 +646,45 @@ def _require_list_of_dicts(value: Any, path: str) -> list[dict[str, Any]]:
 
 
 _DIRECT_JOIN_KEYS = frozenset({"source_property_ids", "target_property_ids"})
-_MAPPING_JOIN_KEYS = frozenset(
-    {"dataset_id", "source_columns", "target_columns", "source_key", "target_key"}
-)
-_MINIMAL_JOIN_FIX = (
-    'mapping_table 最小写法：{"dataset_id": "...", "source_columns": ["..."], "target_columns": ["..."]}（可省略 kind/source_key/target_key）；'
-    'direct 最小写法：{"source_property_ids": ["..."], "target_property_ids": ["..."]}（可省略 kind）'
-)
+_MAPPING_JOIN_KEYS = frozenset({"dataset_id", "source_columns", "target_columns", "source_key", "target_key"})
+_OPERATOR_VALUES = [op.value for op in Operator]
+_JOIN_MIN_FIX = 'mapping_table 最小写法：{"dataset_id":"...","source_columns":["..."],"target_columns":["..."]}；direct 最小写法：{"source_property_ids":["..."],"target_property_ids":["..."]}'
 
 
 def _validate_data_join_shape(node: Any, path: str, *, allow_none: bool = True) -> bool:
-    """Validate/normalize ``data_join`` shape before reference resolution.
-
-    Infers omitted ``kind`` in place when unambiguous, and returns True if
-    ``source_key`` or ``target_key`` is omitted and needs batch-final key inference.
-    """
+    """Validate/infer omitted data_join.kind; return True when source_key/target_key is omitted."""
     if node is None:
         if allow_none:
             return False
-        raise _field_type_error(path, "对象", fix=_MINIMAL_JOIN_FIX)
+        raise _field_type_error(path, "对象", fix=_JOIN_MIN_FIX)
     if not isinstance(node, dict):
-        raise _field_type_error(
-            path,
-            "对象或 null" if allow_none else "对象",
-            fix=_MINIMAL_JOIN_FIX,
-        )
-
-    join_kind = node.get("kind")
+        raise _field_type_error(path, "对象或 null" if allow_none else "对象", fix=_JOIN_MIN_FIX)
     present_direct = _DIRECT_JOIN_KEYS & node.keys()
     present_mapping = _MAPPING_JOIN_KEYS & node.keys()
-    unknown_keys = sorted(set(node) - _DIRECT_JOIN_KEYS - _MAPPING_JOIN_KEYS - {"kind"})
-    if unknown_keys:
-        raise ServiceError(
-            f"字段 {path} 包含不支持的键：{', '.join(unknown_keys)}",
-            code="VALIDATION_FAILED",
-            status_code=422,
-            details={
-                "errors": [
-                    {
-                        "path": f"{path}/{unknown_keys[0]}",
-                        "code": "extra_forbidden",
-                        "message": f"data_join 不支持字段 {', '.join(unknown_keys)}",
-                        "fix": _MINIMAL_JOIN_FIX,
-                    }
-                ]
-            },
-        )
-
     if "kind" not in node:
         if present_direct and present_mapping:
             raise ServiceError(
-                f"字段 {path} 同时包含 direct 与 mapping_table 字段，无法推断 kind",
-                code="VALIDATION_FAILED",
-                status_code=422,
-                details={
-                    "errors": [
-                        {
-                            "path": path,
-                            "code": "data_join_kind_conflict",
-                            "message": "data_join 不能同时填写属性连接字段（source_property_ids/target_property_ids）与映射数据集字段（dataset_id/source_columns/target_columns）",
-                            "fix": _MINIMAL_JOIN_FIX,
-                        }
-                    ]
-                },
+                f"字段 {path} 同时包含 direct 与 mapping_table 字段",
+                code="VALIDATION_FAILED", status_code=422,
+                details={"errors": [{"path": path, "code": "data_join_kind_conflict", "message": "不能同时填写属性连接与映射数据集字段", "fix": _JOIN_MIN_FIX}]},
             )
         if present_direct:
-            join_kind = "direct"
             node["kind"] = "direct"
         elif present_mapping:
-            join_kind = "mapping_table"
             node["kind"] = "mapping_table"
         else:
-            raise ServiceError(
-                f"字段 {path} 缺少连接字段，无法推断 kind",
-                code="VALIDATION_FAILED",
-                status_code=422,
-                details={
-                    "errors": [
-                        {
-                            "path": path,
-                            "code": "missing_field",
-                            "message": "data_join 缺少连接字段",
-                            "fix": _MINIMAL_JOIN_FIX,
-                        }
-                    ]
-                },
-            )
-    elif join_kind not in ("direct", "mapping_table"):
-        raise _field_type_error(
-            f"{path}.kind",
-            "'direct' 或 'mapping_table'",
-            fix=_MINIMAL_JOIN_FIX,
-        )
-
+            raise _field_type_error(f"{path}.kind", "'direct' 或 'mapping_table'", fix=_JOIN_MIN_FIX)
+    join_kind = node.get("kind")
     if join_kind == "direct":
-        if present_mapping:
-            bad = sorted(present_mapping)
-            raise ServiceError(
-                f"direct 连接不支持字段 {', '.join(bad)}",
-                code="VALIDATION_FAILED",
-                status_code=422,
-                details={
-                    "errors": [
-                        {
-                            "path": f"{path}/{bad[0]}",
-                            "code": "extra_forbidden",
-                            "message": f"direct 连接不能填写 {', '.join(bad)}",
-                            "fix": "使用物理列连接请改用 mapping_table（省略 kind 或填 kind='mapping_table'）；使用两端属性请仅填 source_property_ids 和 target_property_ids",
-                        }
-                    ]
-                },
-            )
         for name in ("source_property_ids", "target_property_ids"):
             if not isinstance(node.get(name), list):
-                raise _field_type_error(
-                    f"{path}.{name}",
-                    "数组",
-                    fix=f"direct 连接必须提供属性 UUID 数组 {name}（或改用 mapping_table 传入 dataset_id/source_columns/target_columns）",
-                )
+                raise _field_type_error(f"{path}.{name}", "数组", fix=_JOIN_MIN_FIX)
         return False
-
     if join_kind == "mapping_table":
-        if present_direct:
-            bad = sorted(present_direct)
-            raise ServiceError(
-                f"mapping_table 连接不支持字段 {', '.join(bad)}",
-                code="VALIDATION_FAILED",
-                status_code=422,
-                details={
-                    "errors": [
-                        {
-                            "path": f"{path}/{bad[0]}",
-                            "code": "extra_forbidden",
-                            "message": f"mapping_table 连接不能填写 {', '.join(bad)}",
-                            "fix": "mapping_table 请仅填 dataset_id、source_columns、target_columns（及可选 source_key/target_key）",
-                        }
-                    ]
-                },
-            )
-        if node.get("dataset_id") is None:
-            raise ServiceError(
-                f"字段 {path}.dataset_id 缺失",
-                code="VALIDATION_FAILED",
-                status_code=422,
-                details={
-                    "errors": [
-                        {
-                            "path": f"{path}/dataset_id",
-                            "code": "missing_field",
-                            "message": "mapping_table 连接缺少必填字段 dataset_id",
-                            "fix": "请传入映射数据集（或复用的源表数据集）的 UUID 或 client_ref",
-                        }
-                    ]
-                },
-            )
         for col_field in ("source_columns", "target_columns"):
             cols = node.get(col_field)
             if not isinstance(cols, list) or not cols or not all(isinstance(c, str) and c for c in cols):
-                raise _field_type_error(
-                    f"{path}.{col_field}",
-                    "非空列名字符串数组",
-                    fix=f"请在 {col_field} 中提供按顺序排列的非空列名数组",
-                )
+                raise _field_type_error(f"{path}.{col_field}", "非空列名数组", fix=_JOIN_MIN_FIX)
         needs_inference = False
         for side in ("source_key", "target_key"):
             if side not in node:
@@ -1126,147 +692,59 @@ def _validate_data_join_shape(node: Any, path: str, *, allow_none: bool = True) 
                 continue
             key_node = node[side]
             if not isinstance(key_node, dict):
-                raise _field_type_error(
-                    f"{path}.{side}",
-                    "对象",
-                    fix=f"{side} 可省略由平台推断，或填写 {{\"kind\": \"mapping_key\"}} / {{\"kind\": \"properties\", \"property_ids\": [...]}}",
-                )
+                raise _field_type_error(f"{path}.{side}", "对象")
             key_kind = key_node.get("kind")
             if key_kind not in ("mapping_key", "properties"):
-                raise _field_type_error(
-                    f"{path}.{side}.kind",
-                    "'mapping_key' 或 'properties'",
-                    fix=f"{side} 可省略由平台推断，或将 kind 设为 'mapping_key' 或 'properties'",
-                )
+                raise _field_type_error(f"{path}.{side}.kind", "'mapping_key' 或 'properties'")
             if key_kind == "properties" and not isinstance(key_node.get("property_ids"), list):
-                raise _field_type_error(
-                    f"{path}.{side}.property_ids",
-                    "数组",
-                    fix=f"{side}.kind='properties' 时必须提供属性 UUID 数组 property_ids",
-                )
+                raise _field_type_error(f"{path}.{side}.property_ids", "数组")
         return needs_inference
-
-    raise _field_type_error(
-        f"{path}.kind",
-        "'direct' 或 'mapping_table'",
-        fix=_MINIMAL_JOIN_FIX,
-    )
+    raise _field_type_error(f"{path}.kind", "'direct' 或 'mapping_table'", fix=_JOIN_MIN_FIX)
 
 
-def _normalize_column_ref(
-    value: Any,
-    *,
-    path: str,
-    metric_dataset_id: Any,
-    allow_none: bool,
-) -> None:
+def _normalize_column_ref(value: Any, path: str, metric_ds: Any, *, allow_none: bool) -> None:
     if value is None:
         if allow_none:
             return
-        raise _field_type_error(
-            path,
-            "对象",
-            fix='请改为最小列引用对象 {"column": "列名"}（与指标同数据集时可省略 dataset_id）',
-        )
+        raise _field_type_error(path, "对象", fix='请改为 {"column": "列名"}（同数据集可省略 dataset_id）')
     if isinstance(value, str):
         raise ServiceError(
             f"字段 {path} 必须是列引用对象，不能传裸字符串 {value!r}",
-            code="VALIDATION_FAILED",
-            status_code=422,
-            details={
-                "errors": [
-                    {
-                        "path": path,
-                        "code": "invalid_column_reference",
-                        "message": f"字段 {path} 必须是列引用对象，不能传裸字符串 {value!r}",
-                        "fix": f'请改为最小列引用对象 {{"column": "{value}"}}（与指标同数据集时可省略 dataset_id）',
-                    }
-                ]
-            },
+            code="VALIDATION_FAILED", status_code=422,
+            details={"errors": [{"path": path, "code": "invalid_column_reference", "message": f"不能传裸字符串 {value!r}", "fix": f'请改为最小列引用对象 {{"column": "{value}"}}（同数据集可省略 dataset_id）'}]},
         )
     if not isinstance(value, dict):
-        raise _field_type_error(
-            path,
-            "对象或 null" if allow_none else "对象",
-            fix='请改为最小列引用对象 {"column": "列名"}（与指标同数据集时可省略 dataset_id）',
-        )
-    if value.get("dataset_id") is None and metric_dataset_id is not None:
-        value["dataset_id"] = deepcopy(metric_dataset_id)
+        raise _field_type_error(path, "对象或 null" if allow_none else "对象")
+    if value.get("dataset_id") is None and metric_ds is not None:
+        value["dataset_id"] = deepcopy(metric_ds)
 
 
 def _check_metric_after_refs(value: dict[str, Any]) -> None:
     kind = value.get("kind")
     if kind not in ("simple", "expression"):
         return
-    metric_ds = value.get("dataset_id")
     if kind == "simple" and value.get("aggregation") == "count" and value.get("measure") is not None:
-        msg = "aggregation='count' 统计行数，不能指定 measure"
         raise ServiceError(
-            msg,
-            code="VALIDATION_FAILED",
-            status_code=422,
-            details={
-                "errors": [
-                    {
-                        "path": "measure",
-                        "code": "count_with_measure",
-                        "message": msg,
-                        "fix": "请明确计数口径：数行请删除 measure；去重计数请改 aggregation='count_distinct' 并保留 measure；排空计数请改用 kind='expression'（如 COUNT(列名)）",
-                        "candidates": ["count_distinct", "expression"],
-                    }
-                ]
-            },
+            "aggregation='count' 统计行数，不能指定 measure",
+            code="VALIDATION_FAILED", status_code=422,
+            details={"errors": [{"path": "measure", "code": "count_with_measure", "message": "aggregation='count' 统计行数，不能指定 measure", "fix": "数行请删除 measure；去重计数请改 aggregation='count_distinct'；排空计数请改用 kind='expression'（如 COUNT(列名)）", "candidates": ["count_distinct", "expression"]}]},
         )
+    metric_ds = value.get("dataset_id")
     if not isinstance(metric_ds, str):
         return
-    for name in ("measure", "time_field"):
-        ref = value.get(name)
+    refs = [("measure", value.get("measure")), ("time_field", value.get("time_field"))]
+    refs.extend((f"filters/{i}/column", c.get("column")) for i, c in enumerate(value.get("filters") or ()) if isinstance(c, dict))
+    for rpath, ref in refs:
         if isinstance(ref, dict) and ref.get("dataset_id") is not None and ref["dataset_id"] != metric_ds:
-            msg = f"字段 {name}.dataset_id 必须与指标所属 dataset_id 一致"
             raise ServiceError(
-                msg,
-                code="VALIDATION_FAILED",
-                status_code=422,
-                details={
-                    "errors": [
-                        {
-                            "path": f"{name}/dataset_id",
-                            "code": "dataset_mismatch",
-                            "message": msg,
-                            "fix": f"请省略 {name}.dataset_id，或填写与指标一致的 {metric_ds}",
-                        }
-                    ]
-                },
-            )
-    for idx, cond in enumerate(value.get("filters") or ()):
-        if not isinstance(cond, dict):
-            continue
-        col = cond.get("column")
-        if isinstance(col, dict) and col.get("dataset_id") is not None and col["dataset_id"] != metric_ds:
-            msg = f"字段 filters[{idx}].column.dataset_id 必须与指标所属 dataset_id 一致"
-            raise ServiceError(
-                msg,
-                code="VALIDATION_FAILED",
-                status_code=422,
-                details={
-                    "errors": [
-                        {
-                            "path": f"filters/{idx}/column/dataset_id",
-                            "code": "dataset_mismatch",
-                            "message": msg,
-                            "fix": f"请省略 filters[{idx}].column.dataset_id，或填写与指标一致的 {metric_ds}",
-                        }
-                    ]
-                },
+                f"字段 {rpath}.dataset_id 必须与指标所属 dataset_id 一致",
+                code="VALIDATION_FAILED", status_code=422,
+                details={"errors": [{"path": f"{rpath}/dataset_id", "code": "dataset_mismatch", "message": "指标只能引用自己数据集的列", "fix": f"请省略 {rpath}.dataset_id 或填写 {metric_ds}"}]},
             )
 
 
 def _validate_container_shapes(kind: str, value: dict[str, Any]) -> bool:
-    """Validate nested container shapes before ``walk_references`` traverses them.
-
-    Returns True when a ``link_type`` or ``mapping`` has omitted ``data_join`` keys
-    that require batch-final inference.
-    """
+    """Validate nested container shapes before ``walk_references`` traverses them (fix #8, fix2 #7)."""
     needs_join_inference = False
     if "evidence" in value:
         _require_list_of_dicts(value["evidence"], "evidence")
@@ -1288,30 +766,24 @@ def _validate_container_shapes(kind: str, value: dict[str, Any]) -> bool:
                                 path_node["links"],
                                 f"derived_by[{i}].conditions[{j}].path.links",
                             )
-                        _check_condition_operator_and_values(
-                            cond, f"derived_by/{i}/conditions/{j}"
-                        )
     elif kind == "link_type":
         if "data_join" in value:
-            needs_join_inference = _validate_data_join_shape(
-                value["data_join"], "data_join", allow_none=True
-            )
+            needs_join_inference = _validate_data_join_shape(value["data_join"], "data_join", allow_none=True)
     elif kind == "metric":
         metric_ds = value.get("dataset_id") if value.get("kind") in ("simple", "expression") else None
         for name in ("measure", "time_field"):
             if name in value:
-                _normalize_column_ref(
-                    value[name], path=name, metric_dataset_id=metric_ds, allow_none=True
-                )
+                _normalize_column_ref(value[name], name, metric_ds, allow_none=True)
         if "filters" in value:
             for i, cond in enumerate(_require_list_of_dicts(value["filters"], "filters")):
-                _normalize_column_ref(
-                    cond.get("column"),
-                    path=f"filters[{i}].column",
-                    metric_dataset_id=metric_ds,
-                    allow_none=False,
-                )
-                _check_condition_operator_and_values(cond, f"filters/{i}")
+                _normalize_column_ref(cond.get("column"), f"filters[{i}].column", metric_ds, allow_none=False)
+                op_raw = cond.get("operator")
+                if op_raw is not None and (not isinstance(op_raw, str) or op_raw not in _OPERATOR_VALUES):
+                    raise ServiceError(
+                        f"过滤条件运算符 {op_raw!r} 无效",
+                        code="VALIDATION_FAILED", status_code=422,
+                        details={"errors": [{"path": f"filters/{i}/operator", "code": "invalid_operator", "message": f"运算符 {op_raw!r} 无效", "fix": "请改用合法运算符（eq/ne/gt/ge/lt/le 需 1 个值；in/not_in 至少 1 个值；between 需 2 个值；is_null/not_null 需 0 个值）", "candidates": _OPERATOR_VALUES[:MAX_CANDIDATES]}]},
+                    )
     elif kind == "mapping":
         if "sources" in value:
             _require_list_of_dicts(value["sources"], "sources")
@@ -1331,17 +803,11 @@ def _validate_container_shapes(kind: str, value: dict[str, Any]) -> bool:
                             f"inherited_link_bindings[{i}].link_type_id",
                             "UUID 字符串或 client_ref 对象",
                         )
-                    if _validate_data_join_shape(
-                        entry["data_join"],
-                        f"inherited_link_bindings[{i}].data_join",
-                        allow_none=False,
-                    ):
+                    if _validate_data_join_shape(entry["data_join"], f"inherited_link_bindings[{i}].data_join", allow_none=False):
                         needs_join_inference = True
             elif isinstance(inherited, dict):
                 for key, binding in inherited.items():
-                    if _validate_data_join_shape(
-                        binding, f"inherited_link_bindings.{key}", allow_none=False
-                    ):
+                    if _validate_data_join_shape(binding, f"inherited_link_bindings.{key}", allow_none=False):
                         needs_join_inference = True
             else:
                 raise _field_type_error("inherited_link_bindings", "数组或对象")
@@ -1362,15 +828,20 @@ def _parse_ops(
     actor: str,
     now,
     preserve_manual_evidence: bool = False,
-) -> tuple[list[ParsedItem], list[dict[str, Any]], set[int]]:
-    """Validate and resolve typed ops into ``ParsedItem`` list, noop records, and pending join ordinals."""
+) -> tuple[list[ParsedItem], list[dict[str, Any]]]:
+    """Validate and resolve typed ops into ``ParsedItem`` list plus noop records."""
     parsed_ops: list[DraftChangeOp] = []
     for index, raw in enumerate(ops):
         try:
             op = raw if isinstance(raw, DraftChangeOp) else DraftChangeOp.model_validate(raw)
         except ValidationError as exc:
             details = [
-                _format_pydantic_error(err, raw, op_index=index, scope="op")
+                {
+                    "path": "/".join(_clean_pydantic_loc(err["loc"], raw, str(err.get("type") or ""))),
+                    "op_index": index,
+                    "scope": "op",
+                    "message": err["msg"],
+                }
                 for err in exc.errors()[:10]
             ]
             raise ServiceError(
@@ -1389,57 +860,27 @@ def _parse_ops(
     for n, op in enumerate(parsed_ops):
         if op.client_ref:
             if op.client_ref in refs:
-                raise _with_op_index(
-                    ServiceError(
-                        f"client_ref {op.client_ref} 重复",
-                        code="CLIENT_REF_DUPLICATE",
-                        status_code=422,
-                        details={"fix": "同一批次内每个新增元素的 client_ref 必须唯一"},
-                    ),
-                    n,
-                    scope="op",
-                    path="client_ref",
+                raise ServiceError(
+                    f"client_ref {op.client_ref} 重复",
+                    code="CLIENT_REF_DUPLICATE",
+                    status_code=422,
                 )
             refs[op.client_ref] = n
         if op.operation == "create":
             if op.fields is None:
-                raise _with_op_index(
-                    ServiceError(
-                        "新增操作必须提供 fields",
-                        code="OPERATION_SHAPE",
-                        status_code=422,
-                        details={"fix": "请在 fields 中填写新增元素的定义字段"},
-                    ),
-                    n,
-                    scope="op",
-                    path="fields",
+                raise ServiceError(
+                    "新增操作必须提供 fields", code="OPERATION_SHAPE", status_code=422
                 )
             if op.target_id is not None:
                 try:
                     tid = str(UUID(op.target_id))
                 except ValueError as exc:
-                    raise _with_op_index(
-                        ServiceError(
-                            "新增目标 UUID 格式无效",
-                            code="VALIDATION_FAILED",
-                            status_code=422,
-                            details={"fix": "请传入合法 UUID 或省略 target_id 由平台自动生成"},
-                        ),
-                        n,
-                        scope="op",
-                        path="target_id",
+                    raise ServiceError(
+                        "新增目标 UUID 格式无效", code="VALIDATION_FAILED", status_code=422
                     ) from exc
                 if tid in existing:
-                    raise _with_op_index(
-                        ServiceError(
-                            "新增目标已存在",
-                            code="TARGET_ALREADY_EXISTS",
-                            status_code=422,
-                            details={"fix": "如需修改已有元素请改用 operation='patch'，或省略 target_id 新建"},
-                        ),
-                        n,
-                        scope="op",
-                        path="target_id",
+                    raise ServiceError(
+                        "新增目标已存在", code="TARGET_ALREADY_EXISTS", status_code=422
                     )
                 targets[n] = tid
             else:
@@ -1448,81 +889,36 @@ def _parse_ops(
             hashes[n] = None
         else:
             if not op.target_id:
-                raise _with_op_index(
-                    ServiceError(
-                        "更新或删除操作必须提供 target_id",
-                        code="OPERATION_SHAPE",
-                        status_code=422,
-                        details={"fix": "请先用 search_elements 获取目标 UUID 并填入 target_id"},
-                    ),
-                    n,
-                    scope="op",
-                    path="target_id",
+                raise ServiceError(
+                    "更新或删除操作必须提供 target_id",
+                    code="OPERATION_SHAPE",
+                    status_code=422,
                 )
             if op.target_id not in existing:
-                raise _with_op_index(
-                    ServiceError(
-                        f"目标不存在：{op.target_id}",
-                        code="TARGET_NOT_FOUND",
-                        status_code=422,
-                        details={"fix": "请用 search_elements 确认当前草稿中存在的目标 UUID"},
-                    ),
-                    n,
-                    scope="op",
-                    path="target_id",
+                raise ServiceError(
+                    f"目标不存在：{op.target_id}",
+                    code="TARGET_NOT_FOUND",
+                    status_code=422,
                 )
             kind_str, current = existing[op.target_id]
             if kind_str != op.target_kind:
-                raise _with_op_index(
-                    ServiceError(
-                        f"目标类型不符：期望 {kind_str}，实际 {op.target_kind}",
-                        code="TARGET_KIND_MISMATCH",
-                        status_code=422,
-                        details={
-                            "fix": f"请将 target_kind 改为 '{kind_str}'",
-                            "candidates": [kind_str],
-                        },
-                    ),
-                    n,
-                    scope="op",
-                    path="target_kind",
+                raise ServiceError(
+                    f"目标类型不符：期望 {kind_str}，实际 {op.target_kind}",
+                    code="TARGET_KIND_MISMATCH",
+                    status_code=422,
                 )
             if op.operation == "patch":
                 if op.fields is None:
-                    raise _with_op_index(
-                        ServiceError(
-                            "更新操作必须提供 fields",
-                            code="OPERATION_SHAPE",
-                            status_code=422,
-                            details={"fix": "请在 fields 中填写要更新的字段"},
-                        ),
-                        n,
-                        scope="op",
-                        path="fields",
+                    raise ServiceError(
+                        "更新操作必须提供 fields", code="OPERATION_SHAPE", status_code=422
                     )
                 if "id" in op.fields and str(op.fields["id"]) != op.target_id:
-                    raise _with_op_index(
-                        ServiceError(
-                            "不能修改元素 id",
-                            code="VALIDATION_FAILED",
-                            status_code=422,
-                            details={"fix": "请从 fields 中移除 id 字段"},
-                        ),
-                        n,
-                        scope="fields",
-                        path="id",
+                    raise ServiceError(
+                        "不能修改元素 id", code="VALIDATION_FAILED", status_code=422
                     )
             elif op.fields is not None:
-                raise _with_op_index(
-                    ServiceError(
-                        "删除操作不能提供 fields",
-                        code="OPERATION_SHAPE",
-                        status_code=422,
-                        details={"fix": "删除操作只需提供 operation、target_kind 和 target_id，请移除 fields"},
-                    ),
-                    n,
-                    scope="op",
-                    path="fields",
+                raise ServiceError(
+                    "删除操作不能提供 fields", code="OPERATION_SHAPE", status_code=422
                 )
             targets[n] = op.target_id
             befores[n] = deepcopy(current)
@@ -1535,17 +931,14 @@ def _parse_ops(
 
     if len(set(targets.values())) != len(targets):
         raise ServiceError(
-            "同一次写入不能重复作用于同一目标",
-            code="TARGET_DUPLICATE",
-            status_code=422,
-            details={"fix": "请将针对同一 target_id 的修改合并为一条操作"},
+            "同一次写入不能重复作用于同一目标", code="TARGET_DUPLICATE", status_code=422
         )
 
     item_ids = [str(uuid4()) for _ in parsed_ops]
     all_ids = set(existing) | set(targets.values())
     items: list[ParsedItem] = []
     noops: list[dict[str, Any]] = []
-    pending_join_ordinals: set[int] = set()
+    pending_joins: set[int] = set()
 
     for n, op in enumerate(parsed_ops):
         deps: set[str] = set()
@@ -1557,23 +950,11 @@ def _parse_ops(
                         f"无效的 client_ref 引用：{value}",
                         code="VALIDATION_FAILED",
                         status_code=422,
-                        details={"fix": '请使用 {"client_ref": "本批新增元素的client_ref"} 或已有 UUID'},
                     )
                 ref = value["client_ref"]
                 if ref not in refs or parsed_ops[refs[ref]].operation != "create":
-                    known_refs = [r for r, idx in refs.items() if parsed_ops[idx].operation == "create"]
                     raise ServiceError(
-                        f"未知新增引用 {ref}",
-                        code="CLIENT_REF_UNKNOWN",
-                        status_code=422,
-                        details={
-                            "fix": "请引用同一批次中 operation='create' 操作声明的 client_ref",
-                            **(
-                                {"candidates": rank_candidates(ref, known_refs)}
-                                if known_refs
-                                else {}
-                            ),
-                        },
+                        f"未知新增引用 {ref}", code="CLIENT_REF_UNKNOWN", status_code=422
                     )
                 target_index = refs[ref]
                 if target_index != n:
@@ -1584,38 +965,26 @@ def _parse_ops(
                     f"引用字段类型无效：{value!r}",
                     code="VALIDATION_FAILED",
                     status_code=422,
-                    details={
-                        "errors": [
-                            {
-                                "path": "reference",
-                                "code": "invalid_reference",
-                                "message": "期望 UUID 字符串或 client_ref 对象",
-                                "fix": '请传入已有元素的 UUID 字符串，或本批新建元素的 {"client_ref": "..."}',
-                            }
-                        ]
-                    },
+                    details={"errors": [{"path": "reference", "message": "期望 UUID 字符串或 client_ref 对象"}]},
                 )
             if value not in all_ids:
                 raise ServiceError(
-                    f"未知引用 {value}",
-                    code="REFERENCE_UNKNOWN",
-                    status_code=422,
-                    details={"fix": "请用 search_elements 核对草稿中存在的 UUID，或改用本批新建元素的 client_ref"},
+                    f"未知引用 {value}", code="REFERENCE_UNKNOWN", status_code=422
                 )
             return value
 
         after: dict[str, Any] | None = None
-        needs_join_inference = False
+        needs_join = False
         try:
             if op.operation == "create":
                 raw_after = deepcopy(op.fields)
                 raw_after["id"] = targets[n]
-                needs_join_inference = _validate_container_shapes(op.target_kind, raw_after)
+                needs_join = _validate_container_shapes(op.target_kind, raw_after)
                 after = walk_references(op.target_kind, raw_after, resolve)
             elif op.operation == "patch":
                 merged = {**deepcopy(befores[n]), **deepcopy(op.fields)}
                 merged["id"] = targets[n]
-                needs_join_inference = _validate_container_shapes(op.target_kind, merged)
+                needs_join = _validate_container_shapes(op.target_kind, merged)
                 after = walk_references(op.target_kind, merged, resolve)
             if after is not None:
                 if op.target_kind == "metric":
@@ -1629,38 +998,29 @@ def _parse_ops(
                     now=now,
                     preserve_manual_evidence=preserve_manual_evidence,
                 )
-                if needs_join_inference:
-                    # Validate all non-data_join fields immediately so syntax/field errors report now;
-                    # data_join keys will be inferred against the batch-final candidate draft.
-                    sanitized = deepcopy(after)
+                if needs_join:
+                    san = deepcopy(after)
                     if op.target_kind == "link_type":
-                        saved_join = sanitized["data_join"]
-                        sanitized["data_join"] = None
-                        validated = _validate_element(op.target_kind, sanitized)
-                        validated["data_join"] = saved_join
+                        saved, san["data_join"] = san["data_join"], None
+                        after = {**_validate_element(op.target_kind, san), "data_join": saved}
                     else:
-                        saved_inherited = sanitized.get("inherited_link_bindings", {})
-                        sanitized["inherited_link_bindings"] = {}
-                        validated = _validate_element(op.target_kind, sanitized)
-                        validated["inherited_link_bindings"] = saved_inherited
-                    after = validated
-                    pending_join_ordinals.add(n)
+                        saved, san["inherited_link_bindings"] = san.get("inherited_link_bindings", {}), {}
+                        after = {**_validate_element(op.target_kind, san), "inherited_link_bindings": saved}
+                    pending_joins.add(n)
                 else:
                     after = _validate_element(op.target_kind, after)
         except EvidenceError as exc:
             raise _with_op_index(
-                ServiceError(
-                    str(exc),
-                    code=exc.code,
-                    status_code=422,
-                    details={"fix": "请核对材料证据的 material_id、起止行号及引文，或保留已有人工证据不变"},
-                ),
-                n,
-                path="evidence",
+                ServiceError(str(exc), code=exc.code, status_code=422), n, path="evidence"
             ) from exc
         except ValidationError as exc:
             details = [
-                _format_pydantic_error(err, after, target_kind=op.target_kind, op_index=n, scope="fields")
+                {
+                    "path": "/".join(_clean_pydantic_loc(err["loc"], after, str(err.get("type") or ""))),
+                    "op_index": n,
+                    "scope": "fields",
+                    "message": err["msg"],
+                }
                 for err in exc.errors()[:10]
             ]
             raise ServiceError(
@@ -1676,7 +1036,7 @@ def _parse_ops(
                 ServiceError(f"元素校验失败：{exc}", code="VALIDATION_FAILED", status_code=422), n
             ) from exc
 
-        if not needs_join_inference and op.operation == "patch" and canonical(befores[n]) == canonical(after):
+        if not needs_join and op.operation == "patch" and canonical(befores[n]) == canonical(after):
             noops.append(
                 {
                     "operation": "patch",
@@ -1705,9 +1065,7 @@ def _parse_ops(
                 before=befores[n],
                 after=after,
                 field_changes=(
-                    field_changes(befores[n], after)
-                    if not needs_join_inference and befores[n] and after
-                    else []
+                    field_changes(befores[n], after) if not needs_join and befores[n] and after else []
                 ),
                 evidence=[],
                 reason=op.reason,
@@ -1717,145 +1075,78 @@ def _parse_ops(
             )
         )
 
-    return items, noops, pending_join_ordinals
+    return items, noops, pending_joins
 
 
 def _resolve_pending_data_joins(
-    db: Session,
-    workspace_id: str,
-    before_combined: dict[str, Any],
-    items: list[ParsedItem],
-    pending_join_ordinals: set[int],
+    before_combined: dict[str, Any], items: list[ParsedItem], pending_joins: set[int]
 ) -> list[ParsedItem]:
-    """Infer omitted ``source_key``/``target_key`` on mapping_table joins against the batch-final candidate draft."""
-    temp_draft = build_temp_candidate_draft(
-        before_combined,
-        [
-            {
-                "target_kind": item.target_kind,
-                "target_id": item.target_id,
-                "after": item.after,
-                "pending_join": item.ordinal in pending_join_ordinals,
-            }
-            for item in items
-        ],
-    )
-    synced_tables = load_workspace_synced_tables(db, workspace_id)
-    table_meta = match_dataset_tables(temp_draft, synced_tables)
-    index = draft_index(temp_draft)
-
-    final_items: list[ParsedItem] = []
+    """Infer omitted source_key/target_key on mapping_table joins against the batch-final candidate draft."""
+    base = {k: list(v) if isinstance(v, list) else v for k, v in definitions(before_combined).items()}
+    pos = {col: {str(e["id"]): i for i, e in enumerate(base.get(col, []))} for col in COLLECTIONS.values()}
+    for col in COLLECTIONS.values():
+        base[col] = [dict(e) for e in base.get(col, [])]
+    valid_kinds = {k.value for k in COLLECTIONS}
     for item in items:
-        if item.ordinal not in pending_join_ordinals or item.after is None:
-            final_items.append(item)
+        if item.target_kind not in valid_kinds:
+            continue
+        col = COLLECTIONS[ElementKind(item.target_kind)]
+        elems, pmap = base[col], pos[col]
+        if item.after is None:
+            if item.target_id in pmap:
+                elems[pmap.pop(item.target_id)] = None
+        else:
+            san = dict(item.after)
+            if item.ordinal in pending_joins:
+                san["data_join" if item.target_kind == "link_type" else "inherited_link_bindings"] = (
+                    None if item.target_kind == "link_type" else {}
+                )
+            if item.target_id in pmap:
+                elems[pmap[item.target_id]] = san
+            else:
+                pmap[item.target_id] = len(elems)
+                elems.append(san)
+    for col in COLLECTIONS.values():
+        base[col] = [e for e in base[col] if e is not None]
+    temp_draft = CoreDraft.model_validate(base)
+    index = draft_index(temp_draft)
+    out: list[ParsedItem] = []
+    for item in items:
+        if item.ordinal not in pending_joins or item.after is None:
+            out.append(item)
             continue
         try:
-            if item.target_kind == "link_type":
-                join = item.after.get("data_join")
-                if isinstance(join, dict) and join.get("kind") == "mapping_table":
-                    src_type = UUID(item.after["source_type_id"])
-                    tgt_type = UUID(item.after["target_type_id"])
-                    ds_id = UUID(join["dataset_id"])
-                    if join.get("source_key") is None:
-                        join["source_key"] = infer_mapping_table_side_key(
-                            temp_draft,
-                            index,
-                            side="source",
-                            endpoint_type_id=src_type,
-                            join_dataset_id=ds_id,
-                            join_columns=join["source_columns"],
-                            table_meta=table_meta,
-                            path_prefix="data_join",
-                        )
-                    if join.get("target_key") is None:
-                        join["target_key"] = infer_mapping_table_side_key(
-                            temp_draft,
-                            index,
-                            side="target",
-                            endpoint_type_id=tgt_type,
-                            join_dataset_id=ds_id,
-                            join_columns=join["target_columns"],
-                            table_meta=table_meta,
-                            path_prefix="data_join",
-                        )
+            targets_to_infer: list[tuple[dict[str, Any], UUID, UUID, str]] = []
+            if item.target_kind == "link_type" and isinstance(item.after.get("data_join"), dict):
+                targets_to_infer.append((item.after["data_join"], UUID(item.after["source_type_id"]), UUID(item.after["target_type_id"]), "data_join"))
             elif item.target_kind == "mapping":
-                src_type = UUID(item.after["type_id"])
-                for link_id_str, join in (item.after.get("inherited_link_bindings") or {}).items():
-                    if not isinstance(join, dict) or join.get("kind") != "mapping_table":
-                        continue
-                    if join.get("source_key") is not None and join.get("target_key") is not None:
-                        continue
-                    prefix = f"inherited_link_bindings/{link_id_str}"
-                    link = index.links.get(UUID(link_id_str))
-                    if link is None:
-                        raise ServiceError(
-                            f"继承关系 {link_id_str} 不存在",
-                            code="VALIDATION_FAILED",
-                            status_code=422,
-                            details={
-                                "errors": [
-                                    {
-                                        "path": prefix,
-                                        "code": "reference_unknown",
-                                        "message": f"继承关系 {link_id_str} 不存在",
-                                        "fix": "请传入虚拟祖先上存在的关系 UUID",
-                                    }
-                                ]
-                            },
-                        )
-                    ds_id = UUID(join["dataset_id"])
-                    if join.get("source_key") is None:
-                        join["source_key"] = infer_mapping_table_side_key(
-                            temp_draft,
-                            index,
-                            side="source",
-                            endpoint_type_id=src_type,
-                            join_dataset_id=ds_id,
-                            join_columns=join["source_columns"],
-                            table_meta=table_meta,
-                            path_prefix=prefix,
-                        )
-                    if join.get("target_key") is None:
-                        join["target_key"] = infer_mapping_table_side_key(
-                            temp_draft,
-                            index,
-                            side="target",
-                            endpoint_type_id=link.target_type_id,
-                            join_dataset_id=ds_id,
-                            join_columns=join["target_columns"],
-                            table_meta=table_meta,
-                            path_prefix=prefix,
-                        )
+                src_tid = UUID(item.after["type_id"])
+                inherited = item.after.get("inherited_link_bindings") or {}
+                pairs = [(e["link_type_id"], e["data_join"]) for e in inherited] if isinstance(inherited, list) else list(inherited.items())
+                for lid, join in pairs:
+                    if (
+                        isinstance(join, dict)
+                        and join.get("kind") == "mapping_table"
+                        and ("source_key" not in join or "target_key" not in join)
+                        and (link := index.links.get(UUID(lid))) is not None
+                    ):
+                        targets_to_infer.append((join, src_tid, link.target_type_id, f"inherited_link_bindings/{lid}"))
+            for join, src_tid, tgt_tid, prefix in targets_to_infer:
+                if "source_key" not in join:
+                    join["source_key"] = infer_endpoint_key(temp_draft, index, side="source", type_id=src_tid, columns=join["source_columns"], path_prefix=prefix)
+                if "target_key" not in join:
+                    join["target_key"] = infer_endpoint_key(temp_draft, index, side="target", type_id=tgt_tid, columns=join["target_columns"], path_prefix=prefix)
             item.after = _validate_element(item.target_kind, item.after)
-        except ValidationError as exc:
-            details = [
-                _format_pydantic_error(
-                    err, item.after, target_kind=item.target_kind, op_index=item.ordinal, scope="fields"
-                )
-                for err in exc.errors()[:10]
-            ]
-            raise ServiceError(
-                f"元素校验失败：{exc}",
-                code="VALIDATION_FAILED",
-                status_code=422,
-                details={"op_index": item.ordinal, "errors": details},
-            ) from exc
         except ServiceError as exc:
             raise _with_op_index(exc, item.ordinal) from exc
         except ValueError as exc:
-            raise _with_op_index(
-                ServiceError(f"元素校验失败：{exc}", code="VALIDATION_FAILED", status_code=422),
-                item.ordinal,
-            ) from exc
-
+            raise _with_op_index(ServiceError(f"元素校验失败：{exc}", code="VALIDATION_FAILED", status_code=422), item.ordinal) from exc
         if item.operation == "update" and item.before is not None and canonical(item.before) == canonical(item.after):
             continue
-        item.field_changes = (
-            field_changes(item.before, item.after) if item.before and item.after else []
-        )
+        item.field_changes = field_changes(item.before, item.after) if item.before and item.after else []
         item.fingerprint = item_fingerprint(item.operation, item.target_kind, item.target_id, item.after)
-        final_items.append(item)
-    return final_items
+        out.append(item)
+    return out
 
 
 def _propagate_descendants(
@@ -2095,7 +1386,7 @@ def apply_changes(
 
         op_index_by_target_id: dict[str, int] = {}
         try:
-            items, _noops, pending_join_ordinals = _parse_ops(
+            items, _noops, pending_joins = _parse_ops(
                 ops,
                 existing,
                 instance_entries,
@@ -2111,11 +1402,8 @@ def apply_changes(
                     "notices": [],
                     "session_revision": locked.revision,
                 }
-            op_index_by_target_id = {item.target_id: item.ordinal for item in items}
-            if pending_join_ordinals:
-                items = _resolve_pending_data_joins(
-                    db, workspace_id, before_combined, items, pending_join_ordinals
-                )
+            if pending_joins:
+                items = _resolve_pending_data_joins(before_combined, items, pending_joins)
                 if not items:
                     return {
                         "written": [],
@@ -2123,7 +1411,7 @@ def apply_changes(
                         "notices": [],
                         "session_revision": locked.revision,
                     }
-                op_index_by_target_id = {item.target_id: item.ordinal for item in items}
+            op_index_by_target_id = {item.target_id: item.ordinal for item in items}
             if atomic_group_all and len(items) > 1:
                 group = str(uuid4())
                 for item in items:
@@ -2316,68 +1604,40 @@ def apply_changes(
                 db.rollback()
             op_idx = op_index_by_target_id.get(exc.element_id) if exc.element_id else None
             raise _with_op_index(
-                ServiceError(
-                    str(exc),
-                    code=exc.code,
-                    status_code=422,
-                    details={"fix": "请核对证据 ID、材料行号与归属，不要复用其他元素的证据 ID"},
-                ),
-                op_idx,
-                path="evidence",
+                ServiceError(str(exc), code=exc.code, status_code=422), op_idx, path="evidence"
             ) from exc
         except ServiceError as exc:
             if commit:
                 db.rollback()
-            graph_error = exc.details.get("_graph_error")
-            if isinstance(graph_error, GraphValidationError):
-                expanded, first_op = _expand_graph_errors(graph_error, op_index_by_target_id)
-                clean_details = {k: v for k, v in exc.details.items() if k != "_graph_error"}
+            gerr = exc.details.get("_graph_error")
+            if isinstance(gerr, GraphValidationError):
+                expanded, first_op = _expand_graph_errors(gerr, op_index_by_target_id)
+                clean = {k: v for k, v in exc.details.items() if k != "_graph_error"}
                 if expanded:
-                    clean_details["errors"] = expanded
+                    clean["errors"] = expanded
                 if first_op is not None:
-                    clean_details["op_index"] = first_op
-                raise ServiceError(
-                    str(exc), code=exc.code, status_code=exc.status_code, details=clean_details
-                ) from exc
+                    clean["op_index"] = first_op
+                raise ServiceError(str(exc), code=exc.code, status_code=exc.status_code, details=clean) from exc
             if exc.details.get("op_index") is None:
                 cands = [*(exc.details.get("target_ids") or ()), exc.details.get("target_id")]
-                matched_ops = sorted(
-                    {op_index_by_target_id[t] for t in cands if t in op_index_by_target_id}
-                )
-                if len(matched_ops) == 1:
-                    raise _with_op_index(exc, matched_ops[0]) from exc
-                if len(matched_ops) > 1:
-                    raw_errors = exc.details.get("errors")
-                    base_entries = (
-                        [e for e in raw_errors if isinstance(e, dict)]
-                        if isinstance(raw_errors, list) and raw_errors
-                        else [{"path": "", "code": exc.code.lower(), "message": str(exc)}]
-                    )
-                    tagged = [
-                        {**entry, "op_index": oi, "scope": entry.get("scope", "fields")}
-                        for oi in matched_ops
-                        for entry in base_entries
-                    ]
-                    raise ServiceError(
-                        str(exc),
-                        code=exc.code,
-                        status_code=exc.status_code,
-                        details={**exc.details, "op_index": matched_ops[0], "errors": tagged},
-                    ) from exc
+                matched = sorted({op_index_by_target_id[t] for t in cands if t in op_index_by_target_id})
+                if len(matched) == 1:
+                    raise _with_op_index(exc, matched[0]) from exc
+                if len(matched) > 1:
+                    raw_errs = exc.details.get("errors") or [{"path": "", "code": exc.code.lower(), "message": str(exc)}]
+                    tagged = [{**e, "op_index": oi, "scope": e.get("scope", "fields")} for oi in matched for e in raw_errs if isinstance(e, dict)]
+                    raise ServiceError(str(exc), code=exc.code, status_code=exc.status_code, details={**exc.details, "op_index": matched[0], "errors": tagged}) from exc
             raise
         except (ValidationError, ValueError) as exc:
             if commit:
                 db.rollback()
             expanded, first_op = _expand_graph_errors(exc, op_index_by_target_id)
             if expanded:
-                details: dict[str, Any] = {"errors": expanded}
-                if first_op is not None:
-                    details["op_index"] = first_op
                 raise ServiceError(
                     "候选图校验未通过：" + str(exc),
                     code="VALIDATION_FAILED",
                     status_code=422,
-                    details=details,
+                    details={"errors": expanded, **({"op_index": first_op} if first_op is not None else {})},
                 ) from exc
             op_idx = next(
                 (op_index_by_target_id[t] for t in _extract_target_ids(exc) if t in op_index_by_target_id),

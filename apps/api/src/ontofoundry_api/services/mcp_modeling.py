@@ -38,10 +38,7 @@ from ontofoundry_api.services.access import (
     require_edit,
 )
 from ontofoundry_api.services.cursors import decode_cursor, encode_cursor
-from ontofoundry_api.services.data_join_inference import (
-    MAX_ERROR_CANDIDATES,
-    rank_candidates,
-)
+from ontofoundry_api.services.data_join_inference import MAX_CANDIDATES
 from ontofoundry_api.services.draft_writes import DraftChangeOp, DraftChangeTarget
 from ontofoundry_api.services.errors import ForbiddenError, NotFoundError, ServiceError
 from ontofoundry_api.services.instance_store import baseline as instance_baseline
@@ -304,13 +301,13 @@ class TableValueTypeSpec(Strict):
     columns: list[str | TableColumnRef] = Field(
         min_length=1,
         max_length=100,
-        description="绑定该值域的列，支持裸列名（本批展开属性唯一命中时自动补限定）、'对象名.列名'、'表名.列名'、'schema.表名.列名' 或 {object/table, column}",
+        description="绑定该值域的列，支持 '对象名.列名'、'表名.列名'、'schema.表名.列名'、{object/table, column}；列名在本次展开对象中唯一时也可直接写裸列名",
     )
     values: list[bool | int | float | str] | None = Field(
         default=None,
         min_length=1,
         max_length=200,
-        description='允许取值标量数组（字符串/数字/布尔，如 ["active", "paused", "closed"]，不要传对象数组）；省略时从首列注释中的枚举自动提取（如 "状态：营业/装修/闭店"）',
+        description="允许取值标量数组（字符串/数字/布尔，不能传对象数组）；省略时从首列注释中的枚举自动提取（如 '状态：营业/装修/闭店'）",
     )
     evidence: list[dict[str, Any]] = Field(
         default_factory=list,
@@ -361,26 +358,20 @@ def _field_error(
     path: str,
     status_code: int = 422,
     fix: str | None = None,
-    candidates: list[Any] | None = None,
+    candidates: Sequence[Any] | None = None,
     **extra: Any,
 ) -> ServiceError:
     error_code = "cursor_invalid" if code == "INVALID_CURSOR" else code.lower()
-    entry: dict[str, Any] = {
-        "path": path,
-        "code": error_code,
-        "message": message,
-        "fix": fix or _default_fix_for_code(error_code),
-    }
+    entry: dict[str, Any] = {"path": path, "code": error_code, "message": message}
+    if fix:
+        entry["fix"] = fix
     if candidates:
-        entry["candidates"] = list(candidates[:MAX_ERROR_CANDIDATES])
+        entry["candidates"] = list(candidates)[:MAX_CANDIDATES]
     return ServiceError(
         message,
         code=code,
         status_code=status_code,
-        details={
-            **extra,
-            "errors": [entry],
-        },
+        details={**extra, "errors": [entry]},
     )
 
 
@@ -665,10 +656,8 @@ def _list_review_items(db, ctx, args, settings, cursor_context):
         tables = _workspace_synced_tables(db, ctx.workspace_id)
         items = review_items(db, ctx.workspace_id, ctx.session.id, draft, tables)
     if args.element_id is not None:
-        elem_id_str = str(args.element_id)
         items = [
-            item
-            for item in items
+            item for item in items
             if item["target_id"] == args.element_id
             or args.element_id in item["basis"].get("link_type_ids", ())
             or any(
@@ -676,9 +665,8 @@ def _list_review_items(db, ctx, args, settings, cursor_context):
                 for dataset in item["basis"].get("datasets", {}).values()
             )
             or any(
-                str(cand.get("dataset_id")) == elem_id_str
+                cand.get("dataset_id") == args.element_id
                 for cand in item.get("candidates", ())
-                if isinstance(cand, dict)
             )
         ]
     return _paginate_items(
@@ -1881,22 +1869,7 @@ def _infer_op_error_path(
 
 
 _BRACKET_INDEX_RE = re.compile(r"\[(\d+)\]")
-_INTERNAL_ERROR_KEYS = frozenset({"op_index", "target_id", "target_ids", "scope", "_graph_error", "fix", "candidates"})
-_INTERNAL_ENTRY_KEYS = frozenset({"op_index", "scope", "target_id", "target_ids"})
-
-
-def _default_fix_for_code(code: str) -> str:
-    return {
-        "client_ref_duplicate": "同一批次内每个新增元素的 client_ref 必须唯一",
-        "client_ref_unknown": "请引用同一批次中 operation='create' 操作声明的 client_ref",
-        "reference_unknown": "请用 search_elements 核对当前草稿中存在的 UUID，或改用本批新建元素的 client_ref",
-        "target_not_found": "请用 search_elements 确认目标元素 UUID 是否存在于当前草稿",
-        "target_already_exists": "如需修改已有元素请改用 operation='patch'，或省略 target_id 新建",
-        "target_duplicate": "请将针对同一 target_id 的修改合并为一条操作",
-        "target_kind_mismatch": "请更正 target_kind 使之与目标元素的实际类型一致",
-        "sql_not_read_only": "查询数据集只允许单条只读 SELECT/WITH 语句，禁止写操作",
-        "source_not_registered": "请先在数据管理配置并同步允许范围内的业务表，不要引用系统库",
-    }.get(code, "请根据报错路径与原因修正对应字段后重试")
+_INTERNAL_ERROR_KEYS = frozenset({"op_index", "target_id", "target_ids", "_graph_error"})
 
 
 def _normalize_write_error(
@@ -1906,7 +1879,7 @@ def _normalize_write_error(
     ops: Sequence[DraftChangeOp] | None = None,
     op_prefixes: Sequence[str] | None = None,
 ) -> ServiceError:
-    """Ensure non-fatal business write errors carry JSON-Pointer paths, fix hints, and candidates."""
+    """Ensure non-fatal business write errors carry JSON-Pointer field paths."""
     if exc.status_code in (401, 403) or exc.status_code >= 500:
         return exc
     err_code = exc.code.lower()
@@ -1914,12 +1887,6 @@ def _normalize_write_error(
     default_op = exc.details.get("op_index")
     if not isinstance(default_op, int) or isinstance(default_op, bool):
         default_op = None
-    top_fix = exc.details.get("fix") if isinstance(exc.details.get("fix"), str) else None
-    top_cands = (
-        exc.details.get("candidates")
-        if isinstance(exc.details.get("candidates"), list)
-        else None
-    )
 
     def _build_path(raw_path: str, op_index: int | None, scope: str) -> str:
         if raw_path.startswith("/"):
@@ -1948,32 +1915,22 @@ def _normalize_write_error(
                 continue
             entry_op = entry.get("op_index")
             op_idx = entry_op if isinstance(entry_op, int) and not isinstance(entry_op, bool) else default_op
-            code = str(entry.get("code") or err_code)
-            normalized: dict[str, Any] = {
+            norm: dict[str, Any] = {
                 "path": _build_path(
                     str(entry.get("path") or ""), op_idx, str(entry.get("scope") or "fields")
                 ),
-                "code": code,
+                "code": str(entry.get("code") or err_code),
                 "message": str(entry.get("message") or str(exc)),
-                "fix": str(entry.get("fix") or top_fix or _default_fix_for_code(code)),
             }
-            cands = entry.get("candidates") if isinstance(entry.get("candidates"), list) else top_cands
-            if cands:
-                normalized["candidates"] = list(cands[:MAX_ERROR_CANDIDATES])
-            for extra_key, extra_val in entry.items():
-                if extra_key not in {"path", "code", "message", "fix", "candidates"} and extra_key not in _INTERNAL_ENTRY_KEYS:
-                    normalized[extra_key] = extra_val
-            normalized_errors.append(normalized)
+            if entry.get("fix"):
+                norm["fix"] = str(entry["fix"])
+            if isinstance(entry.get("candidates"), list) and entry["candidates"]:
+                norm["candidates"] = entry["candidates"][:MAX_CANDIDATES]
+            normalized_errors.append(norm)
     if not normalized_errors:
-        fallback: dict[str, Any] = {
-            "path": _build_path("", default_op, "fields"),
-            "code": err_code,
-            "message": str(exc),
-            "fix": top_fix or _default_fix_for_code(err_code),
-        }
-        if top_cands:
-            fallback["candidates"] = list(top_cands[:MAX_ERROR_CANDIDATES])
-        normalized_errors = [fallback]
+        normalized_errors = [
+            {"path": _build_path("", default_op, "fields"), "code": err_code, "message": str(exc)}
+        ]
     public_details = {k: v for k, v in exc.details.items() if k not in _INTERNAL_ERROR_KEYS}
     return ServiceError(
         str(exc),
@@ -1995,7 +1952,6 @@ def _validate_apply_ops_shape(ops: Sequence[DraftChangeOp]) -> None:
                     code="CLIENT_REF_DUPLICATE",
                     path=f"/ops/{idx}/client_ref",
                     status_code=422,
-                    fix="同一批次内每个新增元素的 client_ref 必须唯一",
                 )
             seen_refs.add(op.client_ref)
         target_id = op.target_id
@@ -2007,7 +1963,6 @@ def _validate_apply_ops_shape(ops: Sequence[DraftChangeOp]) -> None:
                     "新增目标 UUID 格式无效",
                     code="VALIDATION_FAILED",
                     path=f"/ops/{idx}/target_id",
-                    fix="请传入合法 UUID 或省略 target_id 由平台自动生成",
                 ) from exc
         if target_id is not None:
             if target_id in seen_targets:
@@ -2015,7 +1970,6 @@ def _validate_apply_ops_shape(ops: Sequence[DraftChangeOp]) -> None:
                     "同一次写入不能重复作用于同一目标",
                     code="TARGET_DUPLICATE",
                     path=f"/ops/{idx}/target_id",
-                    fix="请将针对同一 target_id 的修改合并为一条操作",
                 )
             seen_targets.add(target_id)
         if op.operation == "patch" and "id" in op.fields and str(op.fields["id"]) != target_id:
@@ -2023,31 +1977,20 @@ def _validate_apply_ops_shape(ops: Sequence[DraftChangeOp]) -> None:
                 "不能修改元素 id",
                 code="VALIDATION_FAILED",
                 path=f"/ops/{idx}/fields/id",
-                fix="请从 fields 中移除 id 字段",
             )
 
 
 def _apply_arguments_error(exc: ValidationError) -> ServiceError:
-    errors: list[dict[str, Any]] = []
+    errors = []
     for entry in exc.errors():
         loc = entry["loc"]
         path = "".join("/" + str(part).replace("~", "~0").replace("/", "~1") for part in loc)
         key = loc[-1] if loc else ""
         code, message = entry["type"], entry["msg"]
-        fix = f"请按字段 {key or path} 的要求修正参数"
-        candidates: list[str] | None = None
         if code == "missing":
             message = f"缺少必填字段 {key}"
             if key == "fields":
                 message += "，请在 fields 中填写元素定义或要更新的字段"
-                fix = "请在 fields 中填写元素定义（create）或要更新的字段（patch）"
-            elif key == "target_id":
-                fix = "请填入目标元素的 UUID（可用 search_elements 查询）"
-            elif key == "operation":
-                fix = "请填写 operation（create / patch / delete）"
-                candidates = ["create", "patch", "delete"]
-            elif key == "target_kind":
-                fix = "请填写目标元素类型 target_kind"
         elif code == "extra_forbidden":
             message = f"不支持字段 {key}"
             if len(loc) == 3 and loc[0] == "ops":
@@ -2061,28 +2004,11 @@ def _apply_arguments_error(exc: ValidationError) -> ServiceError:
                 }.get(key)
                 if replacement:
                     message += f"，请使用 {replacement}"
-                    fix = f"请将 {key} 改为 {replacement}"
                 elif key == "fields":
                     message = "删除操作只需指定目标，不能提供 fields"
-                    fix = "请从 delete 操作中移除 fields"
-                else:
-                    fix = f"请删除不支持的字段 {key}"
             elif key == "changes":
                 message += "，请将操作列表放在 ops 中"
-                fix = "请将顶层 changes 改名为 ops"
-            else:
-                fix = f"请删除不支持的字段 {key}"
-        elif code == "literal_error":
-            expected = (entry.get("ctx") or {}).get("expected")
-            if isinstance(expected, str):
-                cands = [tok.strip(" '\"") for tok in expected.replace(" or ", ", ").split(",") if tok.strip(" '\"")]
-                if cands:
-                    candidates = cands[:MAX_ERROR_CANDIDATES]
-                    fix = f"请将 {key} 改为合法取值之一"
-        err_item: dict[str, Any] = {"path": path, "code": code, "message": message, "fix": fix}
-        if candidates:
-            err_item["candidates"] = candidates[:MAX_ERROR_CANDIDATES]
-        errors.append(err_item)
+        errors.append({"path": path, "code": code, "message": message})
     return ServiceError(
         "请按字段提示修正草稿写入参数",
         code="OPERATION_SHAPE",
@@ -2095,33 +2021,22 @@ def _add_objects_arguments_error(exc: ValidationError) -> ServiceError:
     errors: list[dict[str, Any]] = []
     seen_paths: set[str] = set()
     for entry in exc.errors():
-        loc = tuple(
-            part
-            for part in entry["loc"]
-            if part not in ("str", "int", "float", "bool", "TableColumnRef", "TableSelector")
-        )
-        path = "".join("/" + str(part).replace("~", "~0").replace("/", "~1") for part in loc)
+        loc = entry["loc"]
+        parts = [p for p in loc if p not in ("bool", "int", "float", "str", "TableColumnRef")]
+        path = "".join("/" + str(p).replace("~", "~0").replace("/", "~1") for p in parts)
         if path in seen_paths:
             continue
         seen_paths.add(path)
-        key = loc[-1] if loc else ""
-        code, message = entry["type"], entry["msg"]
-        fix = f"请按字段 {key or path} 的要求修正参数"
-        if len(loc) >= 3 and loc[0] == "value_types" and loc[2] == "values":
-            message = "value_types[].values 必须是标量数组（字符串/数字/布尔），不能传对象数组"
-            fix = '请传入标量数组，例如 ["active", "paused", "closed"]；或省略 values 从列注释自动提取'
-        elif code == "missing":
-            message = f"缺少必填字段 {key}"
-            fix = f"请补充必填字段 {key}"
-        elif code == "extra_forbidden":
-            message = f"不支持字段 {key}"
-            fix = f"请删除不支持的字段 {key}"
-        errors.append({"path": path, "code": code, "message": message, "fix": fix})
+        item: dict[str, Any] = {"path": path, "code": entry["type"], "message": entry["msg"]}
+        if len(parts) >= 3 and parts[0] == "value_types" and parts[2] == "values":
+            item["message"] = "values 必须是标量数组（字符串/数字/布尔），不能传入对象数组"
+            item["fix"] = '请改为标量数组，例如 ["营业", "闭店"] 或 [1, 2]'
+        errors.append(item)
     return ServiceError(
         "请按字段提示修正批量展开参数",
-        code="INVALID_ARGUMENTS",
+        code="OPERATION_SHAPE",
         status_code=422,
-        details={"errors": errors},
+        details={"errors": errors[:MAX_CANDIDATES]},
     )
 
 
@@ -2163,25 +2078,20 @@ def _resolve_vt_column_targets(
     obj_by_name_lower: dict[str, tuple[int, TableObjectSpec, dict[str, Any]]],
     unique_tables: list[dict[str, Any]],
     objs_by_table_key: dict[tuple[str, str, str], list[int]],
-    expanded_cols_by_obj: dict[int, tuple[TableObjectSpec, dict[str, Any], set[str]]],
+    expanded_cols_by_obj: dict[int, tuple[str, dict[str, dict[str, Any]]]],
 ) -> tuple[list[tuple[int, str]], dict[str, Any]]:
     """Resolve one value-type column reference to [(obj_idx, col_name), ...] and column meta."""
     err_path = f"/value_types/{vt_idx}/columns/{col_idx}"
 
-    def _find_col(table: dict[str, Any], col_name: str, *, obj_name: str | None = None) -> dict[str, Any]:
+    def _find_col(table: dict[str, Any], col_name: str) -> dict[str, Any]:
         col_meta = next((c for c in table["columns"] if c["name"] == col_name), None)
         if col_meta is None:
-            col_names = [c["name"] for c in table["columns"]]
-            cands = rank_candidates(col_name, col_names)
-            if obj_name:
-                cands = [f"{obj_name}.{c}" for c in cands]
             raise _field_error(
                 f"表 {table['table_name']} 中不存在列 {col_name}",
                 code="COLUMN_NOT_FOUND",
                 path=err_path,
-                status_code=422,
-                fix=f"请改用表 {table['table_name']} 中的实际列名",
-                candidates=cands,
+                fix="请改用表中实际存在的列名",
+                candidates=[c["name"] for c in table["columns"]],
             )
         return col_meta
 
@@ -2189,41 +2099,28 @@ def _resolve_vt_column_targets(
         if col_ref.object is not None:
             hit = obj_by_name_lower.get(col_ref.object.casefold())
             if hit is None:
-                obj_names = [spec.name for _, spec, _ in obj_by_name_lower.values()]
                 raise _field_error(
                     f"值类型引用的对象 {col_ref.object} 不在本次 objects 列表中",
                     code="OBJECT_NOT_FOUND",
                     path=err_path,
                     status_code=422,
-                    fix="请改用本次 objects 中声明的对象英文标识",
-                    candidates=rank_candidates(col_ref.object, obj_names),
                 )
-            obj_idx, spec, table = hit
-            return [(obj_idx, col_ref.column)], _find_col(table, col_ref.column, obj_name=spec.name)
+            obj_idx, _spec, table = hit
+            return [(obj_idx, col_ref.column)], _find_col(table, col_ref.column)
         matches = _match_table_selector(col_ref.table, unique_tables)
         if not matches:
-            tbl_names = [t["table_name"] for t in unique_tables]
             raise _field_error(
                 f"值类型引用的表 {col_ref.table} 不在本次展开的表中",
                 code="TABLE_NOT_FOUND",
                 path=err_path,
                 status_code=422,
-                fix="请改用本次 objects 对应的表名或对象名",
-                candidates=rank_candidates(str(col_ref.table), tbl_names),
             )
         if len(matches) > 1:
-            cands = [
-                f"{expanded_cols_by_obj[oi][0].name}.{col_ref.column}"
-                for t in matches
-                for oi in objs_by_table_key[(t["connection_id"], t["schema_name"], t["table_name"])]
-            ][:MAX_ERROR_CANDIDATES]
             raise _field_error(
                 f"值类型引用的表 {col_ref.table} 命中多张表，请指定 object 或完整 schema_name/connection_id",
                 code="VALUE_TYPE_COLUMN_AMBIGUOUS",
                 path=err_path,
                 status_code=422,
-                fix="请改用 '对象名.列名' 或 {object, column}",
-                candidates=cands,
             )
         table = matches[0]
         col_meta = _find_col(table, col_ref.column)
@@ -2232,89 +2129,60 @@ def _resolve_vt_column_targets(
 
     raw = col_ref.strip()
     if "." not in raw:
-        # Bare column name: auto-qualify iff uniquely matched among this batch's expanded properties.
         if not raw:
+            raise _field_error("列引用不能为空", code="INVALID_COLUMN_REF", path=err_path)
+        hits = [
+            (oi, obj_name, cols[raw])
+            for oi, (obj_name, cols) in expanded_cols_by_obj.items()
+            if raw in cols
+        ]
+        if len(hits) == 1:
+            return [(hits[0][0], raw)], hits[0][2]
+        if len(hits) > 1:
             raise _field_error(
-                "列引用不能为空字符串",
-                code="INVALID_COLUMN_REF",
-                path=err_path,
-                status_code=422,
-                fix="请填写本批展开的列名或 '对象名.列名'",
-            )
-        bare_hits: list[tuple[int, str, dict[str, Any], str]] = []
-        for obj_idx, (spec, table, expanded_cols) in expanded_cols_by_obj.items():
-            if raw in expanded_cols:
-                col_meta = next(c for c in table["columns"] if c["name"] == raw)
-                bare_hits.append((obj_idx, raw, col_meta, f"{spec.name}.{raw}"))
-        if len(bare_hits) == 1:
-            obj_idx, col_name, col_meta, _ = bare_hits[0]
-            return [(obj_idx, col_name)], col_meta
-        if len(bare_hits) > 1:
-            qualified = [q for _, _, _, q in bare_hits[:MAX_ERROR_CANDIDATES]]
-            raise _field_error(
-                f"裸列名 {col_ref!r} 在本次展开中命中多个对象，存在歧义",
+                f"裸列名 {raw!r} 同时存在于多个展开对象中，请补充对象限定",
                 code="VALUE_TYPE_COLUMN_AMBIGUOUS",
                 path=err_path,
-                status_code=422,
-                fix="请改用带对象限定的列引用（可直接从 candidates 选用）",
-                candidates=qualified,
+                fix="请改用 '对象名.列名' 指定目标列",
+                candidates=[f"{obj_name}.{raw}" for _, obj_name, _ in hits],
             )
-        all_qualified = [
-            f"{spec.name}.{c}"
-            for spec, _table, expanded_cols in expanded_cols_by_obj.values()
-            for c in sorted(expanded_cols)
-        ]
         raise _field_error(
-            f"列引用 {col_ref!r} 未匹配本次 objects 展开的任何属性列",
+            f"列 {raw!r} 不在本次展开的任何对象属性中",
             code="COLUMN_NOT_FOUND",
             path=err_path,
-            status_code=422,
-            fix="请改用本次展开的实际列名或 '对象名.列名'（排除列与快照日期列不展开为属性）",
-            candidates=rank_candidates(raw, all_qualified),
+            fix="请改用本次展开对象的 '对象名.列名'",
+            candidates=[
+                f"{obj_name}.{c}"
+                for _, (obj_name, cols) in expanded_cols_by_obj.items()
+                for c in cols
+            ],
         )
-
-    prefix, _sep, col_name = raw.rpartition(".")
-    if not prefix or not col_name:
+    prefix, sep, col_name = raw.rpartition(".")
+    if not sep or not prefix or not col_name:
         raise _field_error(
-            f"列引用 {col_ref!r} 格式无效，应为 '对象名.列名'、'表名.列名' 或本批唯一裸列名",
+            f"列引用 {col_ref!r} 格式无效，应为 '对象名.列名' 或 '表名.列名'",
             code="INVALID_COLUMN_REF",
             path=err_path,
-            status_code=422,
-            fix="请改为 '对象名.列名' 或本批唯一裸列名",
         )
     hit = obj_by_name_lower.get(prefix.casefold())
     if hit is not None:
-        obj_idx, spec, table = hit
-        return [(obj_idx, col_name)], _find_col(table, col_name, obj_name=spec.name)
+        obj_idx, _spec, table = hit
+        return [(obj_idx, col_name)], _find_col(table, col_name)
 
     matches = _match_table_selector(prefix, unique_tables)
     if not matches:
-        all_qualified = [
-            f"{spec.name}.{c}"
-            for spec, _table, expanded_cols in expanded_cols_by_obj.values()
-            for c in sorted(expanded_cols)
-        ]
         raise _field_error(
             f"列引用 {col_ref!r} 未匹配本次 objects 中的任何对象或表",
             code="COLUMN_NOT_FOUND",
             path=err_path,
             status_code=422,
-            fix="请改用本次 objects 中的 '对象名.列名' 或 '表名.列名'",
-            candidates=rank_candidates(raw, all_qualified),
         )
     if len(matches) > 1:
-        cands = [
-            f"{expanded_cols_by_obj[oi][0].name}.{col_name}"
-            for t in matches
-            for oi in objs_by_table_key[(t["connection_id"], t["schema_name"], t["table_name"])]
-        ][:MAX_ERROR_CANDIDATES]
         raise _field_error(
             f"列引用 {col_ref!r} 命中多张表，请改用 '对象名.列名' 或带 schema 的表名",
             code="VALUE_TYPE_COLUMN_AMBIGUOUS",
             path=err_path,
             status_code=422,
-            fix="请改用带对象名限定的引用（可直接从 candidates 选用）",
-            candidates=cands,
         )
     table = matches[0]
     col_meta = _find_col(table, col_name)
@@ -2371,7 +2239,6 @@ def _add_objects_from_tables(
     unique_tables_map: dict[tuple[str, str, str], dict[str, Any]] = {}
     objs_by_table_key: dict[tuple[str, str, str], list[int]] = {}
     obj_by_name_lower: dict[str, tuple[int, TableObjectSpec, dict[str, Any]]] = {}
-    expanded_cols_by_obj: dict[int, tuple[TableObjectSpec, dict[str, Any], set[str]]] = {}
     table_snapshots: dict[tuple[str, str, str], str | None] = {}
 
     for obj_idx, spec in enumerate(args.objects):
@@ -2382,35 +2249,24 @@ def _add_objects_from_tables(
         )
         matches = _match_table_selector(spec.table, all_tables)
         if not matches:
-            table_cands = rank_candidates(
-                str(spec.table.table_name if isinstance(spec.table, TableSelector) else spec.table),
-                [
-                    f"{t['schema_name']}.{t['table_name']}" if t["schema_name"] else t["table_name"]
-                    for t in all_tables
-                ],
-            )
             raise _field_error(
                 f"对象 {spec.name} 指定的表未同步或不存在",
                 code="TABLE_NOT_FOUND",
                 path=f"/objects/{obj_idx}/table",
                 status_code=422,
-                fix="请先用 list_tables 查看本空间已同步的表名，并传入准确的表选择器",
-                candidates=table_cands or None,
             )
         if len(matches) > 1:
-            cand_list = [
+            candidates = "、".join(
                 f"{m['connection_name']}.{m['schema_name']}.{m['table_name']}"
                 if m["schema_name"]
                 else f"{m['connection_name']}.{m['table_name']}"
-                for m in matches[:MAX_ERROR_CANDIDATES]
-            ]
+                for m in matches[:5]
+            )
             raise _field_error(
-                f"对象 {spec.name} 指定的表命中多张表（{'、'.join(cand_list[:5])}），请补充 schema_name 或 connection_id",
+                f"对象 {spec.name} 指定的表命中多张表（{candidates}），请补充 schema_name 或 connection_id",
                 code="TABLE_AMBIGUOUS",
                 path=f"/objects/{obj_idx}/table",
                 status_code=422,
-                fix="请改用带 schema 或连接名限定的表选择器（可直接从 candidates 选用）",
-                candidates=cand_list,
             )
         table = matches[0]
         tkey = (table["connection_id"], table["schema_name"], table["table_name"])
@@ -2420,7 +2276,6 @@ def _add_objects_from_tables(
                 code="SNAPSHOT_COLUMN_CONFLICT",
                 path=f"/objects/{obj_idx}/snapshot_date_column",
                 status_code=422,
-                fix="同一张物理表上的所有对象必须使用一致的 snapshot_date_column",
             )
         table_snapshots[tkey] = spec.snapshot_date_column
         resolved_tables_by_obj[obj_idx] = table
@@ -2428,7 +2283,6 @@ def _add_objects_from_tables(
         objs_by_table_key.setdefault(tkey, []).append(obj_idx)
         obj_by_name_lower[spec.name.casefold()] = (obj_idx, spec, table)
 
-        col_names = [c["name"] for c in table["columns"]]
         col_by_name = {c["name"]: c for c in table["columns"]}
         if spec.snapshot_date_column is not None:
             snap_col = col_by_name.get(spec.snapshot_date_column)
@@ -2438,22 +2292,13 @@ def _add_objects_from_tables(
                     code="COLUMN_NOT_FOUND",
                     path=f"/objects/{obj_idx}/snapshot_date_column",
                     status_code=422,
-                    fix=f"请改用表 {table['table_name']} 中的实际日期列",
-                    candidates=rank_candidates(spec.snapshot_date_column, col_names),
                 )
             if physical_value_kind(snap_col.get("type")) not in _SNAPSHOT_ALLOWED_KINDS:
-                allowed = [
-                    c["name"]
-                    for c in table["columns"]
-                    if physical_value_kind(c.get("type")) in _SNAPSHOT_ALLOWED_KINDS
-                ]
                 raise _field_error(
                     f"快照日期列 {spec.snapshot_date_column} 不是日期类、可按日期排序的文本或整数列",
                     code="INVALID_SNAPSHOT_COLUMN",
                     path=f"/objects/{obj_idx}/snapshot_date_column",
                     status_code=422,
-                    fix="请改用日期类或可按日期排序的文本/整数列",
-                    candidates=allowed[:MAX_ERROR_CANDIDATES] or None,
                 )
         for col_name in spec.exclude_columns:
             if col_name not in col_by_name:
@@ -2462,8 +2307,6 @@ def _add_objects_from_tables(
                     code="COLUMN_NOT_FOUND",
                     path=f"/objects/{obj_idx}/exclude_columns",
                     status_code=422,
-                    fix=f"请改用表 {table['table_name']} 中的实际列名",
-                    candidates=rank_candidates(col_name, col_names),
                 )
         for col_name in spec.boolean_columns:
             if col_name not in col_by_name:
@@ -2472,8 +2315,6 @@ def _add_objects_from_tables(
                     code="COLUMN_NOT_FOUND",
                     path=f"/objects/{obj_idx}/boolean_columns",
                     status_code=422,
-                    fix=f"请改用表 {table['table_name']} 中的实际列名",
-                    candidates=rank_candidates(col_name, col_names),
                 )
         for col_name in spec.properties:
             if col_name not in col_by_name:
@@ -2482,8 +2323,6 @@ def _add_objects_from_tables(
                     code="COLUMN_NOT_FOUND",
                     path=f"/objects/{obj_idx}/properties/{col_name}",
                     status_code=422,
-                    fix=f"请改用表 {table['table_name']} 中的实际列名",
-                    candidates=rank_candidates(col_name, col_names),
                 )
         if spec.key_columns is not None:
             if len(spec.key_columns) != len(set(spec.key_columns)):
@@ -2492,7 +2331,6 @@ def _add_objects_from_tables(
                     code="KEY_COLUMNS_DUPLICATE",
                     path=f"/objects/{obj_idx}/key_columns",
                     status_code=422,
-                    fix="请去除 key_columns 中的重复列名",
                 )
             for col_name in spec.key_columns:
                 if col_name not in col_by_name:
@@ -2501,8 +2339,6 @@ def _add_objects_from_tables(
                         code="COLUMN_NOT_FOUND",
                         path=f"/objects/{obj_idx}/key_columns",
                         status_code=422,
-                        fix=f"请改用表 {table['table_name']} 中的实际列名",
-                        candidates=rank_candidates(col_name, col_names),
                     )
                 if col_name == spec.snapshot_date_column:
                     raise _field_error(
@@ -2510,19 +2346,21 @@ def _add_objects_from_tables(
                         code="KEY_COLUMN_IS_SNAPSHOT",
                         path=f"/objects/{obj_idx}/key_columns",
                         status_code=422,
-                        fix="请从 key_columns 中移除快照日期列",
                     )
-        excluded_for_obj = set(spec.exclude_columns)
-        if spec.snapshot_date_column is not None:
-            excluded_for_obj.add(spec.snapshot_date_column)
-        expanded_cols_by_obj[obj_idx] = (
-            spec,
-            table,
-            {c["name"] for c in table["columns"] if c["name"] not in excluded_for_obj},
-        )
 
     # 2. Expand value_types and their IN (...) constraint rules.
     unique_tables = list(unique_tables_map.values())
+    expanded_cols_by_obj = {
+        oi: (
+            spec.name,
+            {
+                c["name"]: c
+                for c in resolved_tables_by_obj[oi]["columns"]
+                if c["name"] not in spec.exclude_columns and c["name"] != spec.snapshot_date_column
+            },
+        )
+        for oi, spec in enumerate(args.objects)
+    }
     ops: list[DraftChangeOp] = []
     op_prefixes: list[str] = []
     bound_vt_by_obj_col: dict[tuple[int, str], tuple[str, str]] = {}
@@ -2887,11 +2725,6 @@ def _add_objects_from_tables(
                     code="TITLE_PROPERTY_NOT_FOUND",
                     path=f"/objects/{obj_idx}/title_property",
                     status_code=422,
-                    fix="请改用本次展开出的列名或属性英文标识",
-                    candidates=rank_candidates(
-                        spec.title_property,
-                        list(dict.fromkeys([*col_to_prop_name, *prop_name_to_ref])),
-                    ),
                 )
             title_prop_ref = prop_name_to_ref[resolved_title]
             ops[obj_op_index].fields["title_property_id"] = {"client_ref": title_prop_ref}

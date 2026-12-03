@@ -6,7 +6,6 @@ import math
 import re
 import unicodedata
 from datetime import date, datetime
-from difflib import get_close_matches
 from typing import Any
 from uuid import UUID
 
@@ -70,56 +69,10 @@ class GraphValidationError(ValueError):
         super().__init__(f"{path}: {message}" if path else message)
 
 
-def _rank_names(needle: str | None, options: list[str], limit: int = 10) -> list[str]:
-    unique = list(dict.fromkeys(opt for opt in options if opt))
-    if not unique or not needle:
-        return unique[:limit]
-    folded = needle.casefold()
-    ranked: list[str] = []
-    seen: set[str] = set()
-
-    def add(item: str) -> None:
-        if item not in seen:
-            seen.add(item)
-            ranked.append(item)
-
-    for item in unique:
-        if item.casefold() == folded:
-            add(item)
-    for item in unique:
-        low = item.casefold()
-        if folded in low or low in folded:
-            add(item)
-    by_low: dict[str, list[str]] = {}
-    for item in unique:
-        by_low.setdefault(item.casefold(), []).append(item)
-    for close in get_close_matches(folded, list(by_low), n=limit, cutoff=0.4):
-        for item in by_low[close]:
-            add(item)
-    for item in unique:
-        if len(ranked) >= limit:
-            break
-        add(item)
-    return ranked[:limit]
-
-
-def _require(
-    ok: bool,
-    message: str,
-    *target_ids: object,
-    path: str = "",
-    code: str = "invalid_core_graph",
-    fix: str | None = None,
-    candidates: list[Any] | None = None,
-) -> None:
+def _require(ok: bool, message: str, *target_ids: object) -> None:
     if not ok:
         raise GraphValidationError(
-            message,
-            path=path,
-            code=code,
-            target_ids=[str(i) for i in target_ids if i is not None],
-            fix=fix,
-            candidates=candidates,
+            message, target_ids=[str(i) for i in target_ids if i is not None]
         )
 
 
@@ -172,24 +125,17 @@ def physical_value_kind(physical_type: str | None) -> ValueKind | None:
 
 def _column(index: DraftIndex, dataset_id: UUID, name: str, *, path: str = "") -> ValueKind | None:
     dataset = index.datasets.get(dataset_id)
-    _require(
-        dataset is not None,
-        "引用的数据集不存在",
-        path=path,
-        code="dataset_not_found",
-        fix="请确认 dataset_id 引用了当前草稿或本批新建的数据集",
-    )
+    _require(dataset is not None, "引用的数据集不存在")
     if not dataset.columns:
         return None
     column = next((column for column in dataset.columns if column.name == name), None)
     if column is None:
-        cands = _rank_names(name, [c.name for c in dataset.columns], limit=10)
         raise GraphValidationError(
             f"数据集 {dataset.name} 不存在列 {name}",
             path=path,
             code="column_not_found",
             fix=f"请改用数据集 {dataset.name} 中的实际列名",
-            candidates=cands,
+            candidates=[c.name for c in dataset.columns[:10]],
         )
     return physical_value_kind(column.physical_type)
 
@@ -218,32 +164,13 @@ def check_scalar(value, kind: ValueKind | None) -> bool:
         return False
 
 
-def _condition(operator, values, kind, *, path: str = ""):
-    val_path = f"{path}/values" if path else ""
-    op_path = f"{path}/operator" if path else ""
+def _condition(operator, values, kind):
     _require(
-        all(check_scalar(value, kind) for value in values),
-        "条件值与列或属性类型不匹配",
-        path=val_path,
-        code="condition_value_type_mismatch",
-        fix=f"请传入与列类型（{kind.value if kind else '未知'}）匹配的标量值",
+        all(check_scalar(value, kind) for value in values), "条件值与列或属性类型不匹配"
     )
     if operator in {Operator.GT, Operator.GE, Operator.LT, Operator.LE, Operator.BETWEEN}:
-        _require(
-            kind != ValueKind.BOOLEAN,
-            "布尔值不能使用大小比较",
-            path=op_path,
-            code="boolean_comparison_invalid",
-            fix="布尔列请改用 eq、ne、is_null 或 not_null",
-            candidates=["eq", "ne", "is_null", "not_null"],
-        )
-        _require(
-            all(value is not None for value in values),
-            "大小比较不能包含 null",
-            path=val_path,
-            code="null_comparison_invalid",
-            fix="判空请改用 is_null 或 not_null，并传空数组 values: []",
-        )
+        _require(kind != ValueKind.BOOLEAN, "布尔值不能使用大小比较")
+        _require(all(value is not None for value in values), "大小比较不能包含 null")
 
 
 def metric_value_kind(
@@ -289,56 +216,18 @@ def _unique_key(index: DraftIndex, type_id: UUID, ids: list[UUID]) -> bool:
     )
 
 
-def _unique_property_candidates(index: DraftIndex, type_id: UUID) -> list[dict[str, Any]]:
-    if type_id not in index.objects:
-        return []
-    out: list[dict[str, Any]] = []
-    seen: set[frozenset[UUID]] = set()
-    for p in index.effective_properties(type_id):
-        if p.unique:
-            pset = frozenset({p.id})
-            if pset not in seen:
-                seen.add(pset)
-                out.append({"property_ids": [str(p.id)], "properties": [p.name]})
-    ident = index.identifier(type_id)
-    if ident:
-        pset = frozenset(p.id for p in ident)
-        if pset not in seen:
-            out.append({"property_ids": [str(p.id) for p in ident], "properties": [p.name for p in ident]})
-    return out[:10]
-
-
-def _join(draft, index, link, join: DataJoin, *, source_type_id=None, path_prefix: str = "data_join"):
+def _join(draft, index, link, join: DataJoin, *, source_type_id=None):
     source_type_id = source_type_id or link.source_type_id
     if isinstance(join, DirectJoin):
-        _require(
-            link.multiplicity != Multiplicity.MANY_TO_MANY,
-            "多对多关系必须使用映射表",
-            path=path_prefix,
-            code="many_to_many_requires_mapping_table",
-            fix="多对多关系请改用 mapping_table，提供关系映射数据集 dataset_id 以及 source_columns 和 target_columns",
-        )
-        for side, type_id, ids in [
-            ("source_property_ids", source_type_id, join.source_property_ids),
-            ("target_property_ids", link.target_type_id, join.target_property_ids),
+        _require(link.multiplicity != Multiplicity.MANY_TO_MANY, "多对多关系必须使用映射表")
+        for type_id, ids in [
+            (source_type_id, join.source_property_ids),
+            (link.target_type_id, join.target_property_ids),
         ]:
-            side_path = f"{path_prefix}/{side}"
+            _require(len(set(ids)) == len(ids), "关联属性组不能重复")
             _require(
-                len(set(ids)) == len(ids),
-                "关联属性组不能重复",
-                path=side_path,
-                code="duplicate_property_ids",
-                fix=f"请去除 {side} 中的重复属性 UUID",
-            )
-            valid_props = index.effective_properties(type_id)
-            valid_ids = {p.id for p in valid_props}
-            _require(
-                set(ids) <= valid_ids,
+                set(ids) <= {p.id for p in index.effective_properties(type_id)},
                 "关联引用了无效属性",
-                path=side_path,
-                code="invalid_property_ref",
-                fix="请仅引用该端点对象的有效属性 UUID",
-                candidates=[{"id": str(p.id), "name": p.name} for p in valid_props[:10]],
             )
             fields = resolve_binding(draft, type_id).fields
             for pid in ids:
@@ -347,74 +236,36 @@ def _join(draft, index, link, join: DataJoin, *, source_type_id=None, path_prefi
                         fields.get(index.properties[pid].name), ExpressionBinding
                     ),
                     "计算表达式不能作为关联键",
-                    path=side_path,
-                    code="expression_binding_not_joinable",
-                    fix="请改用直接绑定物理列的属性，或改用 mapping_table 通过物理列连接",
                 )
         _require(
             _unique_key(index, link.target_type_id, join.target_property_ids),
             "直接关联目标必须是唯一属性或完整标识",
-            path=f"{path_prefix}/target_property_ids",
-            code="target_key_not_unique",
-            fix="请将 target_property_ids 改为目标对象的单个 unique 属性或完整标识属性组",
-            candidates=_unique_property_candidates(index, link.target_type_id),
         )
         if link.multiplicity == Multiplicity.ONE_TO_ONE:
             _require(
                 _unique_key(index, source_type_id, join.source_property_ids),
                 "一对一关系源端必须是唯一属性或完整标识",
-                path=f"{path_prefix}/source_property_ids",
-                code="source_key_not_unique",
-                fix="一对一关系的 source_property_ids 也必须是源对象的单个 unique 属性或完整标识属性组",
-                candidates=_unique_property_candidates(index, source_type_id),
             )
     else:
-        _require(
-            join.dataset_id in index.datasets,
-            "关联映射表数据集不存在",
-            path=f"{path_prefix}/dataset_id",
-            code="dataset_not_found",
-            fix="请传入当前草稿或本批新建的有效数据集 UUID",
-        )
-        for side, type_id, columns, key in [
-            ("source", source_type_id, join.source_columns, join.source_key),
-            ("target", link.target_type_id, join.target_columns, join.target_key),
+        _require(join.dataset_id in index.datasets, "关联映射表数据集不存在")
+        for type_id, columns, key in [
+            (source_type_id, join.source_columns, join.source_key),
+            (link.target_type_id, join.target_columns, join.target_key),
         ]:
-            cols_path = f"{path_prefix}/{side}_columns"
-            key_path = f"{path_prefix}/{side}_key"
-            _require(
-                len(set(columns)) == len(columns),
-                "映射表键列不能重复",
-                path=cols_path,
-                code="duplicate_columns",
-                fix=f"请去除 {side}_columns 中的重复列名",
-            )
-            for idx, column in enumerate(columns):
-                _column(
-                    index,
-                    join.dataset_id,
-                    column,
-                    path=f"{cols_path}/{idx}" if len(columns) > 1 else cols_path,
-                )
+            _require(len(set(columns)) == len(columns), "映射表键列不能重复")
+            for column in columns:
+                _column(index, join.dataset_id, column)
             if isinstance(key, MappingKey):
                 main = resolve_binding(draft, type_id).main
                 if main and main.key_columns:
                     _require(
                         len(columns) == len(main.key_columns),
                         "映射表列数与来源逻辑键宽不符",
-                        path=cols_path,
-                        code="key_width_mismatch",
-                        fix=f"该端主来源逻辑键为 {list(main.key_columns)}（共 {len(main.key_columns)} 列），请按相同列数与顺序提供 {side}_columns",
-                        candidates=[{"key": {"kind": "mapping_key"}, "columns": list(main.key_columns)}],
                     )
             else:
                 _require(
                     _unique_key(index, type_id, key.property_ids),
                     "映射表端点必须引用唯一属性或完整标识",
-                    path=key_path,
-                    code=f"{side}_key_not_unique",
-                    fix=f"请将 {side}_key.property_ids 改为该端对象的唯一属性或完整标识，或改用 mapping_key（可省略由平台推断）",
-                    candidates=_unique_property_candidates(index, type_id),
                 )
                 fields = resolve_binding(draft, type_id).fields
                 _require(
@@ -426,9 +277,6 @@ def _join(draft, index, link, join: DataJoin, *, source_type_id=None, path_prefi
                         for pid in key.property_ids
                     ),
                     "计算表达式不能作为关联键",
-                    path=key_path,
-                    code="expression_binding_not_joinable",
-                    fix="请改用直接绑定物理列的唯一属性或 mapping_key",
                 )
 
 
@@ -445,39 +293,26 @@ class _Problems:
     def check(self, label: str, check, *args, target_id=None, **kwargs) -> None:
         try:
             check(*args, **kwargs)
-        except GraphValidationError as exc:
-            msg = f"{label}：{exc}"
-            self.found.append(msg)
-            tids = list(exc.target_ids)
-            if target_id is not None and str(target_id) not in tids:
-                tids.insert(0, str(target_id))
-            if target_id is not None:
-                self.target_ids.append(str(target_id))
-            entry: dict[str, Any] = {
-                "path": exc.path,
-                "code": exc.code if exc.code != "invalid_core_graph" else "validation_failed",
-                "message": msg,
-                "target_ids": tids,
-            }
-            if exc.fix:
-                entry["fix"] = exc.fix
-            if exc.candidates:
-                entry["candidates"] = exc.candidates[:10]
-            self.entries.append(entry)
         except ValueError as exc:
             msg = f"{label}：{exc}"
             self.found.append(msg)
-            tids = [str(target_id)] if target_id is not None else []
+            tids = list(exc.target_ids) if isinstance(exc, GraphValidationError) else []
             if target_id is not None:
                 self.target_ids.append(str(target_id))
-            self.entries.append(
-                {
-                    "path": "",
-                    "code": "validation_failed",
-                    "message": msg,
-                    "target_ids": tids,
-                }
-            )
+                if str(target_id) not in tids:
+                    tids.insert(0, str(target_id))
+            is_g = isinstance(exc, GraphValidationError)
+            entry: dict[str, Any] = {
+                "path": exc.path if is_g else "",
+                "code": exc.code if is_g and exc.code != "invalid_core_graph" else "validation_failed",
+                "message": msg,
+                "target_ids": tids,
+            }
+            if is_g and exc.fix:
+                entry["fix"] = exc.fix
+            if is_g and exc.candidates:
+                entry["candidates"] = exc.candidates[:10]
+            self.entries.append(entry)
 
     def raise_any(self) -> None:
         if self.found:
@@ -524,65 +359,30 @@ def _mapping(draft, index, by_type, mapping, obj):
         )
     effective = resolve_binding(draft, obj.id)
     main = effective.main
-    for src_idx, source in enumerate(mapping.sources):
-        _require(
-            source.dataset_id in index.datasets,
-            "映射来源数据集不存在",
-            path=f"sources/{src_idx}/dataset_id",
-            code="dataset_not_found",
-            fix="请传入当前草稿或本批新建的有效数据集 UUID",
-        )
+    for source in mapping.sources:
+        _require(source.dataset_id in index.datasets, "映射来源数据集不存在")
         _require(
             len(source.key_columns) == len(set(source.key_columns)),
             "来源逻辑键不能有重复列",
-            path=f"sources/{src_idx}/key_columns",
-            code="duplicate_columns",
-            fix="请去除 key_columns 中的重复列名",
         )
-        for col_idx, column in enumerate(source.key_columns):
-            _column(
-                index,
-                source.dataset_id,
-                column,
-                path=f"sources/{src_idx}/key_columns/{col_idx}"
-                if len(source.key_columns) > 1
-                else f"sources/{src_idx}/key_columns",
-            )
+        for column in source.key_columns:
+            _column(index, source.dataset_id, column)
         if main and main.key_columns and source.key_columns:
             _require(
                 len(main.key_columns) == len(source.key_columns),
                 "附来源逻辑键宽必须与主来源一致",
-                path=f"sources/{src_idx}/key_columns",
-                code="key_width_mismatch",
-                fix=f"主来源逻辑键宽为 {len(main.key_columns)}（{list(main.key_columns)}），请提供相同列数",
             )
     props = {p.name: p for p in index.effective_properties(obj.id)}
     for name, binding in mapping.fields.items():
-        if name not in props:
-            raise GraphValidationError(
-                f"映射引用了无效属性 {name}",
-                path=f"fields/{name}",
-                code="property_not_found",
-                fix=f"请改用对象 {obj.name} 的实际属性英文标识",
-                candidates=_rank_names(name, list(props), limit=10),
-            )
+        _require(name in props, f"映射引用了无效属性 {name}")
         if bound_ancestors:
             _require(
-                props[name].owner_type_id == obj.id,
-                "不能覆盖有绑定祖先的继承属性",
-                path=f"fields/{name}",
+                props[name].owner_type_id == obj.id, "不能覆盖有绑定祖先的继承属性"
             )
         if isinstance(binding, ColumnBinding):
             source = effective.sources.get(binding.source_id)
-            _require(
-                source is not None,
-                "属性绑定来源不存在",
-                path=f"fields/{name}/source_id",
-                code="source_not_found",
-                fix="请改用本映射或祖先映射中声明的来源 id",
-                candidates=list(effective.sources)[:10],
-            )
-            _column(index, source.dataset_id, binding.column, path=f"fields/{name}/column")
+            _require(source is not None, "属性绑定来源不存在")
+            _column(index, source.dataset_id, binding.column)
         else:
             resolve_field_expression(draft, mapping, binding.expression)
     for link_id, join in mapping.inherited_link_bindings.items():
@@ -590,21 +390,12 @@ def _mapping(draft, index, by_type, mapping, obj):
         _require(
             not bound_ancestors and obj.extends is not None,
             "只有虚拟父的具体子对象能绑定继承关系",
-            path=f"inherited_link_bindings/{link_id}",
         )
         _require(
             link is not None and link.source_type_id in index.ancestors(obj.id),
             "只能绑定从虚拟祖先继承的关系",
-            path=f"inherited_link_bindings/{link_id}",
         )
-        _join(
-            draft,
-            index,
-            link,
-            join,
-            source_type_id=obj.id,
-            path_prefix=f"inherited_link_bindings/{link_id}",
-        )
+        _join(draft, index, link, join, source_type_id=obj.id)
 
 
 def _value_types(draft: CoreDraft, index: DraftIndex) -> None:
@@ -666,7 +457,7 @@ def _derived(draft, index, obj):
 
 def _dataset(index, dataset):
     if dataset.snapshot_date_column:
-        kind = _column(index, dataset.id, dataset.snapshot_date_column, path="snapshot_date_column")
+        kind = _column(index, dataset.id, dataset.snapshot_date_column)
         _require(
             kind is None
             or kind
@@ -677,9 +468,6 @@ def _dataset(index, dataset):
                 ValueKind.INTEGER,
             },
             "快照日期列必须是日期类，或可按日期排序的文本/整数列",
-            path="snapshot_date_column",
-            code="invalid_snapshot_column",
-            fix="请改用 DATE/DATETIME 或按日期排序的文本/整数列",
         )
 
 
@@ -692,14 +480,10 @@ def _metric(draft, index, metrics, metric):
         _require(
             all(isinstance(m, SimpleMetric) for m in components),
             "比率分量必须是 simple 指标",
-            code="invalid_ratio_component",
-            fix="请确保 numerator_id 和 denominator_id 均指向 kind='simple' 的数值型指标",
         )
         _require(
             components[0].dataset_id == components[1].dataset_id,
             "比率分量必须属于同一数据集",
-            code="ratio_dataset_mismatch",
-            fix="请确保分子与分母指向同一 dataset_id；跨表指标请先建表达式数据集",
         )
         _require(
             all(
@@ -707,32 +491,14 @@ def _metric(draft, index, metrics, metric):
                 for m in components
             ),
             "比率分量必须是数值型",
-            code="invalid_ratio_component",
-            fix="请改用返回数值类型（integer/decimal/float）的 simple 指标",
         )
         return
-    _require(
-        metric.dataset_id in index.datasets,
-        "指标数据集不存在",
-        path="dataset_id",
-        code="dataset_not_found",
-        fix="请传入当前草稿或本批新建的有效数据集 UUID",
-    )
+    _require(metric.dataset_id in index.datasets, "指标数据集不存在")
     if metric.time_field:
         kind = _column(index, metric.dataset_id, metric.time_field.column, path="time_field/column")
-        ds = index.datasets.get(metric.dataset_id)
-        date_cols = [
-            c.name
-            for c in ((ds.columns if ds else None) or [])
-            if physical_value_kind(c.physical_type) in {ValueKind.DATE, ValueKind.DATETIME}
-        ][:10]
         _require(
             kind is None or kind in {ValueKind.DATE, ValueKind.DATETIME},
             "指标时间字段必须是日期类",
-            path="time_field/column",
-            code="invalid_time_field",
-            fix="请改用数据集中的 DATE/DATETIME 列，或省略 time_field",
-            candidates=date_cols or None,
         )
     if isinstance(metric, ExpressionMetric):
         resolve_metric_expression(draft, metric)
@@ -744,36 +510,12 @@ def _metric(draft, index, metrics, metric):
                 Aggregation.AVG,
                 Aggregation.MEDIAN,
             }:
-                ds = index.datasets.get(metric.dataset_id)
-                num_cols = [
-                    c.name
-                    for c in ((ds.columns if ds else None) or [])
-                    if physical_value_kind(c.physical_type) in NUMERIC_KINDS
-                ][:10]
-                _require(
-                    kind is None or kind in NUMERIC_KINDS,
-                    "该聚合要求数值列",
-                    path="measure/column",
-                    code="invalid_measure_column",
-                    fix=f"{metric.aggregation.value} 要求数值列（integer/decimal/float），请改用数值列或更换聚合方式",
-                    candidates=num_cols or None,
-                )
+                _require(kind is None or kind in NUMERIC_KINDS, "该聚合要求数值列")
             if metric.aggregation in {Aggregation.MIN, Aggregation.MAX}:
-                _require(
-                    kind != ValueKind.BOOLEAN,
-                    "min/max 不接受布尔列",
-                    path="measure/column",
-                    code="invalid_measure_column",
-                    fix="min/max 请改用数值、文本或日期列",
-                )
+                _require(kind != ValueKind.BOOLEAN, "min/max 不接受布尔列")
         for idx, condition in enumerate(metric.filters):
-            kind = _column(
-                index,
-                metric.dataset_id,
-                condition.column.column,
-                path=f"filters/{idx}/column/column",
-            )
-            _condition(condition.operator, condition.values, kind, path=f"filters/{idx}")
+            kind = _column(index, metric.dataset_id, condition.column.column, path=f"filters/{idx}/column/column")
+            _condition(condition.operator, condition.values, kind)
 
 
 def _action(index: DraftIndex, action) -> None:
