@@ -399,7 +399,7 @@ async function answerQuestionCard(
     const question = (await card.locator(".dac-q-question").innerText()).trim();
     const labels = await buttons.locator(".dac-q-opt-label").evaluateAll((elements) =>
       elements.map((element) =>
-        [...element.childNodes]
+        Array.from(element.childNodes)
           .filter((node) => node.nodeType === Node.TEXT_NODE)
           .map((node) => node.textContent)
           .join("")
