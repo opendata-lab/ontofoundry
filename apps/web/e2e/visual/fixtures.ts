@@ -13,9 +13,9 @@ import type {
   Member,
   Metric,
   ModelingSession,
-  ProposalBatchDetail,
-  ProposalItem,
+  PublishIssues,
   PublishPreview,
+  UnpublishedChange,
   VersionSummary,
   Workspace,
 } from "../../src/api/types";
@@ -339,76 +339,98 @@ const REVIEW_EVIDENCE: EvidenceView[] = [
   },
 ];
 
-function reviewItem(overrides: Partial<ProposalItem>): ProposalItem {
-  return {
-    id: "proposal-visual-supplier",
-    batch_id: "batch-visual-review",
-    ordinal: 0,
-    client_ref: null,
-    operation: "update",
+const REVIEW_UNPUBLISHED_CHANGES: UnpublishedChange[] = [
+  {
     target_kind: "object_type",
     target_id: SUPPLIER.id,
+    action: "updated",
     display_name: "供应商",
     owner_label: null,
-    before: { ...SUPPLIER, description: "提供商品的组织" },
-    after: { ...SUPPLIER, description: "提供商品或服务的组织" },
+    before: { ...SUPPLIER, description: "提供商品的组织", evidence: [] },
+    after: { ...SUPPLIER, description: "提供商品或服务的组织", evidence: REVIEW_EVIDENCE },
     field_changes: [{ path: "description", before: "提供商品的组织", after: "提供商品或服务的组织" }],
-    evidence: REVIEW_EVIDENCE,
-    reason: "依据采购业务说明，补充供应商的服务范围。",
-    depends_on: [],
-    dependency_group: [],
+    undo_event_id: "ev-visual-supplier",
+    undoable_event_ids: ["ev-visual-supplier"],
     atomic_group_id: null,
-    duplicate_candidates: [],
-    status: "pending",
-    stored_status: "pending",
-    status_reason: "",
-    accepted_revision: null,
-    decided_at: null,
-    ...overrides,
-  };
-}
-
-const REVIEW_BATCH: ProposalBatchDetail = {
-  id: "batch-visual-review",
-  status: "available",
-  read_only: false,
-  created_at: "2026-10-17T02:00:00Z",
-  source_session_revision: 7,
-  base_version_id: "ver-visual-demo-2",
-  counts: { pending: 3, accepted: 1, rejected: 1 },
-  error: null,
-  items: [
-    reviewItem({}),
-    reviewItem({
-      id: "proposal-visual-property",
-      ordinal: 1,
-      operation: "create",
-      target_kind: "property",
-      target_id: "property-visual-service-scope",
+    dependent_event_ids: ["ev-visual-property"],
+    actor_id: "user-visual-demo",
+    actor_display_name: "林晓",
+    actor_kind: "agent",
+    at: "2026-10-17T02:00:00Z",
+  },
+  {
+    target_kind: "property",
+    target_id: "property-visual-service-scope",
+    action: "added",
+    display_name: "供应范围",
+    owner_label: "供应商",
+    before: null,
+    after: {
+      id: "property-visual-service-scope",
+      owner_type_id: SUPPLIER.id,
       display_name: "供应范围",
-      owner_label: "供应商",
-      before: null,
-      after: {
-        id: "property-visual-service-scope",
-        owner_type_id: SUPPLIER.id,
-        display_name: "供应范围",
-        name: "service_scope",
-        value_kind: "string",
-        description: "供应商提供的商品或服务范围",
-        identifier: false,
-        unique: false,
-        required: false,
-        synonyms: [],
-        evidence: [],
-      },
-      field_changes: [],
-      depends_on: ["proposal-visual-supplier"],
-      dependency_group: ["proposal-visual-property", "proposal-visual-supplier"],
-    }),
-    reviewItem({ id: "proposal-visual-name", ordinal: 2, display_name: "供应商名称", evidence: [] }),
-    reviewItem({ id: "proposal-visual-accepted", ordinal: 3, status: "accepted", stored_status: "accepted", accepted_revision: 7 }),
-    reviewItem({ id: "proposal-visual-rejected", ordinal: 4, status: "rejected", stored_status: "rejected" }),
+      name: "service_scope",
+      value_kind: "string",
+      description: "供应商提供的商品或服务范围",
+      identifier: false,
+      unique: false,
+      required: false,
+      synonyms: [],
+      evidence: [],
+    },
+    field_changes: [],
+    undo_event_id: "ev-visual-property",
+    undoable_event_ids: ["ev-visual-property"],
+    atomic_group_id: null,
+    dependent_event_ids: [],
+    actor_id: "user-visual-demo",
+    actor_display_name: "林晓",
+    actor_kind: "agent",
+    at: "2026-10-17T02:01:00Z",
+  },
+  {
+    target_kind: "object_type",
+    target_id: "object-visual-contract",
+    action: "added",
+    display_name: "采购框架协议",
+    owner_label: null,
+    before: null,
+    after: {
+      id: "object-visual-contract",
+      display_name: "采购框架协议",
+      name: "purchase_agreement",
+      description: "与供应商签订的年度采购协议",
+      synonyms: [],
+      tags: ["采购"],
+      extends: null,
+      derived_by: [],
+      title_property_id: null,
+      evidence: [],
+    },
+    field_changes: [],
+    undo_event_id: null,
+    undoable_event_ids: [],
+    atomic_group_id: null,
+    dependent_event_ids: [],
+    actor_id: "user-visual-editor",
+    actor_display_name: "陆明",
+    actor_kind: "human",
+    at: "2026-10-17T02:02:00Z",
+  },
+];
+
+const REVIEW_PUBLISH_ISSUES: PublishIssues = {
+  publishable: false,
+  issues: [
+    {
+      target_kind: "object_type",
+      target_id: SUPPLIER.id,
+      code: "MISSING_LOGICAL_KEY",
+      message: "对象 供应商 未指定逻辑键",
+      category: "completeness",
+    },
   ],
+  warnings: [{ code: "UNBOUND", message: "供应商名称尚未绑定数据来源" }],
 };
 
 const REVIEW_DRAFT = structuredClone(FIXTURE_DRAFT);
@@ -419,24 +441,23 @@ const REVIEW_SESSION: ModelingSession = {
   workspace_id: WORKSPACE_ID,
   created_by: "user-visual-demo",
   title: "供应商范围修订",
-  mode: "model",
   table_scope: "all",
   base_version_id: "ver-visual-demo-2",
   revision: 7,
   draft: REVIEW_DRAFT,
   draft_sha256: "d".repeat(64),
   base_version_sha256: "2".repeat(64),
-  pending_proposal_count: 3,
-  unpublished_change_count: 1,
-  latest_batch_id: REVIEW_BATCH.id,
+  pending_proposal_count: 0,
+  unpublished_change_count: REVIEW_UNPUBLISHED_CHANGES.length,
+  latest_batch_id: null,
   base_diff: [{
     element_kind: "object_type",
     element_id: SUPPLIER.id,
     label: "供应商",
     change: "updated",
-    before: REVIEW_BATCH.items[0].before,
-    after: REVIEW_BATCH.items[0].after,
-    field_changes: REVIEW_BATCH.items[0].field_changes,
+    before: REVIEW_UNPUBLISHED_CHANGES[0].before,
+    after: REVIEW_UNPUBLISHED_CHANGES[0].after,
+    field_changes: REVIEW_UNPUBLISHED_CHANGES[0].field_changes,
   }],
   graph: {
     workspace_id: WORKSPACE_ID,
@@ -522,19 +543,31 @@ export async function mockReviewApi(page: Page, options: { conflicts?: boolean }
     [`${base}/sessions`]: { items: [{ ...REVIEW_SESSION, has_unpublished_changes: true }] },
     [sessionPath]: REVIEW_SESSION,
     [`${sessionPath}/publish-preview`]: REVIEW_PREVIEW,
-    [`${sessionPath}/proposal-batches`]: { items: [REVIEW_BATCH], next_cursor: null },
-    [`${sessionPath}/proposal-batches/${REVIEW_BATCH.id}`]: REVIEW_BATCH,
+    [`${sessionPath}/publish-issues`]: REVIEW_PUBLISH_ISSUES,
     [`${sessionPath}/change-events`]: { items: [], next_cursor: null },
     [`${sessionPath}/agent-conversation`]: { messages: [], run: null },
     [`${base}/capabilities`]: { agent_configured: true, model: "demo-model", max_file_mb: 256, connections_configured: true, skills: [] },
-    [`${base}/materials`]: { items: [] },
+    [`${base}/materials`]: { items: [{ id: "material-visual-guide", name: "星河采购业务说明.md", byte_size: 1280, chunk_count: 6, sha256: "b".repeat(64) }] },
     [`${base}/version-comparison`]: comparison,
   };
   await page.route(
     (url) => url.pathname.startsWith("/api/"),
     async (route) => {
       const { pathname, searchParams } = new URL(route.request().url());
-      if (pathname === `${sessionPath}/publish-preview` && options.conflicts) {
+      if (pathname === `${sessionPath}/unpublished-changes`) {
+        const actorKind = searchParams.get("actor_kind");
+        const filtered = actorKind
+          ? REVIEW_UNPUBLISHED_CHANGES.filter((item) => item.actor_kind === actorKind)
+          : REVIEW_UNPUBLISHED_CHANGES;
+        await route.fulfill({
+          json: {
+            items: filtered,
+            next_cursor: null,
+            total: filtered.length,
+            session_revision: REVIEW_SESSION.revision,
+          },
+        });
+      } else if (pathname === `${sessionPath}/publish-preview` && options.conflicts) {
         await route.fulfill({
           status: 409,
           json: { error: { code: "MERGE_CONFLICTS", message: "合并存在冲突", conflicts: REVIEW_CONFLICTS, current_version_id: "ver-visual-demo-3" } },
@@ -724,8 +757,10 @@ export const INSTANCE_TYPE = ELEMENTS.object;
 export const INSTANCE_FACT = ELEMENT_DRAFT.material_objects.find((item) => item.type_id === INSTANCE_TYPE.id)!;
 export const INSTANCE_LABEL = documentDisplayText(ELEMENT_DRAFT, INSTANCE_FACT);
 
+export const REVIEW_SUPPLIER_ID = SUPPLIER.id;
+
 /** Fixed overview, conversation and document instances share the existing virtual workspace. */
-export async function mockCanvasApi(page: Page, options: { emptySession?: boolean; proposalIssue?: "failed" } = {}) {
+export async function mockCanvasApi(page: Page, options: { emptySession?: boolean } = {}) {
   await mockReviewApi(page);
   const base = `/api/v1/workspaces/${WORKSPACE_ID}`;
   const overview: import("../../src/api/types").WorkspaceOverview = {
@@ -766,14 +801,6 @@ export async function mockCanvasApi(page: Page, options: { emptySession?: boolea
     [`${base}/materials`]: { items: [{ id: "material-visual-guide", name: "星河采购业务说明.md", byte_size: 1280, chunk_count: 6, sha256: "b".repeat(64) }] },
   };
   if (options.emptySession) responses[`${base}/sessions`] = { items: [] };
-  if (options.proposalIssue) {
-    responses[`${base}/sessions/${REVIEW_SESSION_ID}`] = {
-      ...REVIEW_SESSION, task_status: "finished", result_state: "failed_permanent",
-      pending_proposal_count: 0, latest_batch_id: null,
-      task_detail: "提案结果被拒收：候选图校验未通过，请修正后重新建模",
-    };
-    responses[`${base}/sessions/${REVIEW_SESSION_ID}/proposal-batches`] = { items: [], next_cursor: null };
-  }
 
   await page.route(
     (url) => url.pathname.startsWith("/api/"),

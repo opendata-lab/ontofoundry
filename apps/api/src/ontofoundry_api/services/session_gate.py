@@ -7,7 +7,6 @@ from ontofoundry_api.db_models import (
 )
 from ontofoundry_api.services.errors import ConflictError, NotFoundError
 from ontofoundry_api.services.instance_store import lock_workspace, require_open_session
-from ontofoundry_api.services.run_status import ACTIVE_RUN_STATUSES
 
 
 def lock_session(db, workspace_id, session_id, *, allow_abandoned=False):
@@ -23,23 +22,21 @@ def lock_session(db, workspace_id, session_id, *, allow_abandoned=False):
     return session
 
 
-# Starting a run clears result_state, so a settled value always belongs to
-# the session's current run.
+# Legacy run-status columns (`task_status`, `result_state`, `dataagent_task_mode`,
+# `dataagent_task_id`) are no longer updated after the Phase 2 conversation
+# simplification (MM-04) and will be dropped in Phase 3. Ignore stale values so
+# pre-upgrade sessions stuck in `running` can still edit drafts and publish.
 SETTLED_RESULTS = frozenset({"done", "failed_permanent"})
 
 
 def result_pending(session):
-    """A finished modeling run whose result has not been turned into proposals yet."""
-    return (
-        session.task_status == "finished"
-        and session.dataagent_task_mode == "model"
-        and bool(session.dataagent_task_id)
-        and session.result_state not in SETTLED_RESULTS
-    )
+    """Deprecated in Phase 2; kept until Phase 3 removes legacy columns."""
+    return False
 
 
 def occupied(session):
-    return session.task_status in ACTIVE_RUN_STATUSES or result_pending(session)
+    """Deprecated in Phase 2; conversation concurrency checks DataAgent directly."""
+    return False
 
 
 def has_pending(db, session):
@@ -52,10 +49,6 @@ def has_pending(db, session):
 
 def require_idle(session):
     require_open_session(session)
-    if result_pending(session):
-        raise ConflictError("上一轮结果还在处理，请稍候", code="RESULT_PROCESSING")
-    if session.task_status in ACTIVE_RUN_STATUSES:
-        raise ConflictError("当前会话正在运行，请等待完成或取消后重试", code="SESSION_RUNNING")
 
 
 def require_draft_edit(db, session):

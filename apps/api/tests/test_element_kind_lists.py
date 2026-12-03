@@ -38,7 +38,6 @@ from ontofoundry_api.services import (
     import_matching,
     material_usage,
     mcp_ontology,
-    modeling_input,
     ontology_query,
     ontology_search,
     proposal_alignment,
@@ -412,14 +411,6 @@ def test_public_projection_modeling_input_and_legacy_lists():
         set(public_projection.EVIDENCE_CLEARED_COLLECTIONS),
         CORE_COLLECTIONS,
         frozenset({"datasets", "mappings", "value_types"}),
-    )
-
-    # `draft_empty` checks top-level collections only; properties, rules and
-    # mappings cannot exist without an owner in one of these collections.
-    _assert_coverage(
-        set(modeling_input.DRAFT_EMPTY_COLLECTIONS),
-        CORE_COLLECTIONS,
-        frozenset({"properties", "rules", "mappings"}),
     )
 
     # Pre-core-1 legacy files only ever carried `technical_name` on these five

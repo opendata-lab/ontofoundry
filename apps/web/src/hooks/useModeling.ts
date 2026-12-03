@@ -10,7 +10,7 @@ const ACTIVE_TASK_STATUSES = [
   "waiting_input",
   "waiting_permission",
 ];
-import type { ModelingSession, ModelingSessionSummary, SessionMode } from "../api/types";
+import type { ModelingSession, ModelingSessionSummary } from "../api/types";
 import { PageTabContext, usePageActive } from "./usePageTab";
 import { ONTOLOGY_SAVED, type OntologySaved } from "../lib/elementInspector";
 import { NEW_SESSION_PARAM } from "../lib/pageTabs";
@@ -184,8 +184,8 @@ export function useModeling(
       clearTimeout(timer);
     };
   }, [workspaceId, sessionId, taskStatus, pageActive]);
-  const create = async (title = "新的建模会话", mode: SessionMode = "model") => {
-    const created = await modelingApi.create(workspaceId, title, mode);
+  const create = async (title = "新的建模会话") => {
+    const created = await modelingApi.create(workspaceId, title);
     setCreatedSessionId(created.id);
     if (!sessionId) {
       loadedKey.current = `${workspaceId}:${created.id}:${enabled}`;
@@ -215,12 +215,12 @@ export function useModeling(
     }
     return created;
   };
-  /** The current session, created on demand in `mode`. */
-  const ensure = async (mode: SessionMode = "model") => {
+  /** The current session, created on demand. */
+  const ensure = async () => {
     if (session) return session;
     if (sessionId) return modelingApi.get(workspaceId, sessionId);
     if (!pending.current)
-      pending.current = create(undefined, mode).finally(() => {
+      pending.current = create(undefined).finally(() => {
         pending.current = null;
       });
     return pending.current;

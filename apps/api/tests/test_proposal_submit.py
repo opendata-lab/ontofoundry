@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 import pytest
-from run_helpers import install_download, reconcile, submit
+from run_helpers import submit
 from sqlalchemy import select
 from test_modeling import ROOT
 from test_t1_proposal_contract import context, create, parse
@@ -34,11 +34,9 @@ def test_invalid_group_rejects_the_entire_batch():
         parse(contract_result(ctx, mixed_items(ctx.draft)), ctx)
 
 
-def test_invalid_batch_creates_no_proposals(client, monkeypatch):
+def test_invalid_batch_creates_no_proposals(client):
     session, manifest = proposals_run(client)
-    install_download(monkeypatch)
-    submit(client, session["id"], result(manifest, mixed_items(session["draft"])))
-    assert reconcile(client, session["id"]) == "failed_permanent"
+    assert not submit(client, session["id"], result(manifest, mixed_items(session["draft"]))).passed
     batches, items, _ = stored(client, session["id"])
     assert batches == [] and items == []
 
@@ -69,7 +67,7 @@ def finish(client, session_id, status="finished"):
         db.commit()
 
 
-def test_failed_submit_stores_nothing_and_the_run_settles_without_a_batch(client, monkeypatch):
+def test_failed_submit_stores_nothing(client):
     session, manifest, url, headers = running_submit(client)
     payload = result(manifest, mixed_items(session["draft"]))
     response = client.post(url, json=payload, headers=headers)
@@ -79,13 +77,10 @@ def test_failed_submit_stores_nothing_and_the_run_settles_without_a_batch(client
     with client.app.state.session_factory() as db:
         assert not list(db.scalars(select(ProposalBatchRecord)))
         assert db.get(ModelingSessionRecord, session["id"]).draft_json == session["draft"]
-    finish(client, session["id"])
-    install_download(monkeypatch)
-    assert reconcile(client, session["id"]) == "failed_permanent"
     assert stored(client, session["id"])[0] == []
 
 
-def test_passed_submit_is_stored_and_the_run_settles_done(client, monkeypatch):
+def test_passed_submit_is_stored_and_idempotent(client):
     session, manifest, url, headers = running_submit(client)
     payload = result(manifest, some_items(session["draft"]))
     report = client.post(url, json=payload, headers=headers).json()
@@ -94,55 +89,12 @@ def test_passed_submit_is_stored_and_the_run_settles_done(client, monkeypatch):
     batches, items, _ = stored(client, session["id"])
     assert len(batches) == 1 and len(items) == count
     finish(client, session["id"])
-    install_download(monkeypatch)
-    assert reconcile(client, session["id"]) == "done"
     # A retry after a lost response gets the receipt, even once the run ended.
     again = client.post(url, json=payload, headers=headers).json()
     assert again["passed"] and again["batch_id"] == report["batch_id"]
     payload["items"] = payload["items"][:1]
     other = client.post(url, json=payload, headers=headers).json()
     assert not other["passed"] and other["errors"][0]["code"] == "RUN_ALREADY_SUBMITTED"
-
-
-def test_a_submitted_run_finishing_keeps_its_result_and_detail(client):
-    from ontofoundry_api.services.modeling_runs import _persist_task_projection
-
-    session, manifest, url, headers = running_submit(client)
-    with client.app.state.session_factory() as db:
-        db.get(ModelingSessionRecord, session["id"]).dataagent_task_id = "task-model-1"
-        db.commit()
-    payload = result(manifest, some_items(session["draft"]))
-    report = client.post(url, json=payload, headers=headers).json()
-    # The agent writes its answer after storing: running refreshes come first.
-    for upstream, detail in (("running", "DataAgent 正在处理"), ("finished", "任务已完成")):
-        _persist_task_projection(
-            client.app.state.session_factory, session["id"],
-            task_id="task-model-1", upstream_status=upstream, detail=detail,
-        )
-    with client.app.state.session_factory() as db:
-        row = db.get(ModelingSessionRecord, session["id"])
-        assert row.task_status == "finished" and row.result_state == "done"
-        assert row.task_detail == f"已生成 {report['reviewable_count']} 条提案，请在“提案”中审阅"
-        assert row.last_result_task_id == "task-model-1"
-    # Settled at submit: settling the finished run changes nothing.
-    assert reconcile(client, session["id"]) == "done"
-
-
-def test_stopping_after_submit_keeps_the_batch(client):
-    from ontofoundry_api.services.modeling_runs import _persist_task_projection
-
-    session, manifest, url, headers = running_submit(client)
-    payload = result(manifest, some_items(session["draft"]))
-    assert client.post(url, json=payload, headers=headers).json()["passed"]
-    _persist_task_projection(
-        client.app.state.session_factory, session["id"],
-        task_id="task-model-1", upstream_status="suspended", detail="已停止",
-    )
-    with client.app.state.session_factory() as db:
-        row = db.get(ModelingSessionRecord, session["id"])
-        assert row.task_status == "cancelled" and row.result_state == "done"
-        assert not (row.run_manifest_json or {}).get("invalidated")
-    assert len(stored(client, session["id"])[1]) == len(payload["items"])
 
 
 def test_platform_counts_repair_rounds_on_rejected_submissions(client):
@@ -232,9 +184,6 @@ def test_value_type_expression_submit_outcome(
     assert report["passed"] is uses_current_value
     if not uses_current_value:
         assert "值类型约束必须引用当前值 member_level" in report["errors"][0]["message"]
-    finish(client, session["id"])
-    install_download(monkeypatch)
-    assert reconcile(client, session["id"]) == ("done" if uses_current_value else "failed_permanent")
     batches, items, _ = stored(client, session["id"])
     assert len(batches) == int(uses_current_value)
     assert len(items) == (2 if uses_current_value else 0)

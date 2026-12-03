@@ -1,12 +1,12 @@
 """Import workflow wire models; core definitions keep their existing schema."""
 
-from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import Field, TypeAdapter
 
 from ontofoundry_api.adapters.base import TranslationReport
-from ontofoundry_api.domain.core import Dataset, Strict
+from ontofoundry_api.contracts.session_writes import DraftIssueRead
+from ontofoundry_api.domain.core import Strict
 
 
 class ImportConfirm(Strict):
@@ -17,8 +17,9 @@ class ImportConfirm(Strict):
 
 class ImportConfirmed(Strict):
     session_id: UUID
-    batch_id: UUID
     report_id: UUID
+    written_count: int = Field(default=0, ge=0)
+    issues: list[DraftIssueRead] = Field(default_factory=list)
 
 
 class ImportBlocked(Strict):
@@ -33,16 +34,18 @@ class ImportProposalSummary(Strict):
     blocked: list[ImportBlocked]
 
 
-class ImportCompletion(Strict):
-    issue_id: UUID
-    message: str
-    original: str | None
+class ImportSourceLocator(Strict):
+    line_start: int = Field(ge=1)
+    line_end: int = Field(ge=1)
+
+
+class ImportElementSource(Strict):
+    material_id: UUID
+    material_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    filename: str
     source_path: str
-    source_locator: dict[str, Any]
-    kind: Literal["count_dataset", "dataset_metadata", "source_definition"]
-    datasets: list[dict[str, str]]
-    dataset: Dataset | None = None
-    status: Literal["available", "proposed", "accepted"]
+    locator: ImportSourceLocator
+    quote: str
 
 
 class ImportPreview(Strict):
@@ -57,23 +60,10 @@ class ImportPreview(Strict):
     base_version_id: UUID | None
     proposal_summary: ImportProposalSummary
     id_map: dict[str, str]
-    current_blocked: list[ImportBlocked] = Field(default_factory=list)
+    element_sources: dict[str, ImportElementSource] = Field(default_factory=dict)
     document_error: bool
-    completion: list[ImportCompletion]
     confirmed: ImportConfirmed | None = None
 
 
-class ImportCompletionRequest(Strict):
-    issue_id: UUID
-    expected_session_revision: int = Field(ge=0)
-    expected_draft_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    idempotency_key: str = Field(min_length=8, max_length=64)
-    dataset_id: UUID | None = None
-    definition: dict[str, Any] | None = None
-    dataset: Dataset | None = None
-
-
 def imports_schema():
-    return TypeAdapter(
-        ImportPreview | ImportConfirm | ImportConfirmed | ImportCompletionRequest
-    ).json_schema()
+    return TypeAdapter(ImportPreview | ImportConfirm | ImportConfirmed).json_schema()

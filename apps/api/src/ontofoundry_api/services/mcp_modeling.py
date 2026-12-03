@@ -1245,7 +1245,7 @@ def _read_material(
     record = db.get(MaterialRecord, args.material_id)
     if record is None or record.workspace_id != ctx.workspace_id:
         raise _field_error(
-            "材料不存在",
+            "材料已删除或不存在",
             code="MATERIAL_NOT_FOUND",
             path="/material_id",
             status_code=404,

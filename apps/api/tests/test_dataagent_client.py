@@ -5,7 +5,13 @@ import httpx
 import pytest
 
 from ontofoundry_api.config import Settings
-from ontofoundry_api.services.dataagent import DataAgentClient, DataAgentError
+from ontofoundry_api.services.dataagent import (
+    DataAgentClient,
+    DataAgentError,
+    build_turn_prompt,
+    parse_header_attachments,
+    split_turn_prompt,
+)
 
 
 def _client(monkeypatch, handler) -> DataAgentClient:
@@ -52,6 +58,7 @@ async def test_runtime_paths_and_auth_headers(monkeypatch):
     client = _client(monkeypatch, handler)
 
     await client.create_topic("Topic", "agent-1")
+    await client.topic("topic-1")
     await client.delete_topic("topic-1")
     await client.upload("topic-1", "notes.md", b"hello", "text/markdown")
     await client.deliver(
@@ -69,6 +76,7 @@ async def test_runtime_paths_and_auth_headers(monkeypatch):
     assert chunks == [b'data: {"seq_id": 1}\n\n']
     assert [(request.method, request.url.path) for request in requests] == [
         ("POST", "/custom/runtime/topics"),
+        ("GET", "/custom/runtime/topics/topic-1"),
         ("DELETE", "/custom/runtime/topics/topic-1"),
         ("POST", "/custom/runtime/topics/topic-1/files"),
         ("POST", "/custom/runtime/tasks/deliver-message"),
@@ -178,3 +186,58 @@ async def test_agent_profile_404_has_actionable_hint(monkeypatch):
     assert str(caught.value) == "DataAgent 上找不到该 Agent"
     assert "missing-agent" in caught.value.hint
     assert "可见性" in caught.value.hint
+
+
+def test_turn_prompt_roundtrips_session_id_and_attachments():
+    attachments = [
+        {"id": "mat-1", "name": "采购说明.md"},
+        {"id": "mat-2", "name": "规格（v2）》副本.yaml"},
+    ]
+    prompt = build_turn_prompt(
+        "请根据材料建模\n- 《非附件》（fake-id）",
+        session_id="sess-42",
+        attachments=attachments,
+    )
+    assert prompt.startswith("[OntoFoundry 会话]\nsession_id: sess-42\n本条消息附带材料：\n")
+    assert "- 《采购说明.md》（mat-1）" in prompt
+    assert "- 《规格（v2）》副本.yaml》（mat-2）" in prompt
+
+    header, body = split_turn_prompt(prompt)
+    assert body == "请根据材料建模\n- 《非附件》（fake-id）"
+    assert parse_header_attachments(header) == [
+        {"name": "采购说明.md", "id": "mat-1"},
+        {"name": "规格（v2）》副本.yaml", "id": "mat-2"},
+    ]
+
+
+def test_turn_prompt_without_text_or_without_attachments():
+    attachments_only = build_turn_prompt(
+        "",
+        session_id="sess-9",
+        attachments=[{"id": "mat-9", "name": "需求.txt"}],
+    )
+    header, body = split_turn_prompt(attachments_only)
+    assert body == ""
+    assert parse_header_attachments(header) == [{"name": "需求.txt", "id": "mat-9"}]
+
+    text_only = build_turn_prompt("查看对象", session_id="sess-9")
+    header2, body2 = split_turn_prompt(text_only)
+    assert "session_id: sess-9" in header2
+    assert "本条消息附带材料" not in header2
+    assert body2 == "查看对象"
+    assert parse_header_attachments(header2) == []
+
+
+def test_turn_prompt_handles_marker_inside_filename_and_trimmed_trailing_newline():
+    prompt = build_turn_prompt(
+        "",
+        session_id="sess-10",
+        attachments=[{"id": "mat-10", "name": "需求[用户消息].md"}],
+    )
+    # DataAgent trims trailing whitespace/newlines when persisting user messages.
+    stored = prompt.strip()
+    header, body = split_turn_prompt(stored)
+    assert body == ""
+    assert parse_header_attachments(header) == [
+        {"name": "需求[用户消息].md", "id": "mat-10"}
+    ]

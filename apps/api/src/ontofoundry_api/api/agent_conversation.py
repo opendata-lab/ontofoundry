@@ -2,82 +2,46 @@ from __future__ import annotations
 
 import asyncio
 import codecs
-import hashlib
 import json
 import logging
 import re
-import secrets
+import threading
 from contextlib import suppress
+from pathlib import Path
 from typing import Any, Literal
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import Response, StreamingResponse
-from pydantic import BaseModel, Field
-from sqlalchemy import update
+from fastapi.responses import FileResponse, Response, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from ontofoundry_api.api.auth import Principal, current_principal
-from ontofoundry_api.contracts.proposals import result_schema
 from ontofoundry_api.database import get_db
-from ontofoundry_api.db_models import (
-    MaterialRecord,
-    ModelingSessionRecord,
-    ProposalBatchRecord,
-    utc_now,
-)
-from ontofoundry_api.domain.snapshot import draft_sha256
+from ontofoundry_api.db_models import MaterialRecord, ModelingSessionRecord, utc_now
 from ontofoundry_api.services.access import require_edit, require_read
 from ontofoundry_api.services.dataagent import (
     ACTIVE_TASK_STATUSES,
+    USER_MESSAGE_MARK,
     DataAgentClient,
     DataAgentError,
     build_turn_prompt,
-    proposal_instructions,
+    has_turn_prompt_marker,
+    parse_header_attachments,
     require_dataagent_configuration,
     session_client,
+    split_turn_prompt,
 )
+from ontofoundry_api.services.errors import ConflictError
+from ontofoundry_api.services.instance_store import require_open_session
 from ontofoundry_api.services.material_source import (
     MaterialSourceMissing,
     material_source_path,
 )
-from ontofoundry_api.services.material_store import discard_new_files, keep_new_files
 from ontofoundry_api.services.material_types import material_media_type
-from ontofoundry_api.services.modeling_input import (
-    build_work_pack,
-    encode,
-    linked_tables_payload,
-    material_index,
-    scenario_facts,
-    table_scope_summary,
-    upload_work_pack,
-)
-from ontofoundry_api.services.modeling_runs import _persist_task_projection
-from ontofoundry_api.services.proposals import (
-    proposal_context,
-    run_review_context,
-    submitted_batch,
-)
-from ontofoundry_api.services.request_material import store_request_material
-from ontofoundry_api.services.run_credentials import (
-    RunGrant,
-)
-from ontofoundry_api.services.run_credentials import (
-    access_file as mcp_access_file,
-)
-from ontofoundry_api.services.run_credentials import (
-    issue as issue_run_credential,
-)
-from ontofoundry_api.services.run_status import ACTIVE_RUN_STATUSES, to_run_status
-from ontofoundry_api.services.session_material_imports import (
-    import_report_note,
-    preimport_materials,
-)
-from ontofoundry_api.services.sessions import (
-    get_modeling_session,
-    session_draft,
-    version_snapshot_sha256,
-)
+from ontofoundry_api.services.run_status import to_run_status
+from ontofoundry_api.services.sessions import get_modeling_session
 
 logger = logging.getLogger(__name__)
 
@@ -86,16 +50,34 @@ router = APIRouter(
     tags=["agent-conversation"],
 )
 
+MATERIAL_PATH_PREFIX = "materials"
+_STATE_INIT_LOCK = threading.Lock()
+
 
 class ConversationSettings(BaseModel):
     # The composer's permission-mode picker, passed to DataAgent as is. Other
     # composer settings (model, provider) are DataAgent's to choose and are
     # ignored here.
-    permission_mode: Literal["plan", "default", "acceptEdits", "bypassPermissions"] | None = None
+    permission_mode: Literal["plan", "acceptEdits"] | None = None
+
+
+class ConversationAttachmentInput(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    material_id: str | None = None
+    id: str | None = None
+    relPath: str | None = None
+    rel_path: str | None = None
+    name: str | None = None
+    mediaType: str | None = None
+    size: int | None = None
 
 
 class ConversationMessageRequest(BaseModel):
-    content: str = Field(min_length=1, max_length=12000)
+    content: str = Field(default="", max_length=12000)
+    attachments: list[str | ConversationAttachmentInput] = Field(
+        default_factory=list, max_length=50
+    )
     metadata: dict[str, Any] = Field(default_factory=dict)
     settings: ConversationSettings = Field(default_factory=ConversationSettings)
 
@@ -111,48 +93,8 @@ class InteractionRequest(BaseModel):
     payload: dict[str, Any] = Field(default_factory=dict)
 
 
-def _submission_state_from(manifest: dict[str, Any] | None) -> dict[str, Any]:
-    raw = manifest or {}
-    return {
-        k: raw[k]
-        for k in (
-            "repair_used",
-            "last_failed_sha256",
-            "no_changes",
-            "no_changes_reason",
-            "preserved_batch_id",
-        )
-        if k in raw
-    }
-
-
-def run_mcp_access(
-    request, workspace_id, session_id, run_token, item, user_id
-) -> dict[str, Any]:
-    settings = request.app.state.settings
-    base = (settings.public_base_url or str(request.base_url)).rstrip("/")
-    return {
-        "url": f"{base}/api/v1/workspaces/{workspace_id}/mcp",
-        "submit_url": f"{base}/api/v1/workspaces/{workspace_id}/sessions/{session_id}/proposals",
-        "no_change_url": f"{base}/api/v1/workspaces/{workspace_id}/sessions/{session_id}/no-change",
-        "version_id": item.base_version_id,
-        "credential": issue_run_credential(
-            settings.session_secret,
-            RunGrant(
-                workspace_id=workspace_id,
-                session_id=session_id,
-                run_token=run_token,
-                version_id=item.base_version_id,
-                user_id=user_id,
-            ),
-        ),
-    }
-
-
-# What reaches DataAgent is the turn prompt: run context, contract and the
-# user's words. The chat shows only the words; a run credential never shows,
-# including in messages stored before it moved into an uploaded file.
-USER_MESSAGE_MARK = "[用户消息]\n"
+# Redact legacy run credentials that may still appear in pre-upgrade DataAgent
+# history transcripts.
 _RUN_CREDENTIAL = re.compile(r"ofrun\.[A-Za-z0-9_.\-]+")
 
 
@@ -160,17 +102,128 @@ def redact_credentials(text: str) -> str:
     return _RUN_CREDENTIAL.sub("ofrun.***", text)
 
 
-def _extract_user_content(content: str) -> str:
-    if USER_MESSAGE_MARK in content:
-        return content.split(USER_MESSAGE_MARK, 1)[1]
-    if "[用户消息]\r\n" in content:
-        return content.split("[用户消息]\r\n", 1)[1]
-    if "[用户消息]" in content:
-        return content.split("[用户消息]", 1)[1].lstrip("\r\n")
-    return content
+def material_attachment_rel_path(material_id: str, name: str) -> str:
+    """Stable relative path for a platform material, keeping its filename suffix
+    so the conversation SDK recognizes previewable text formats."""
+    safe_name = Path(name).name.replace("/", "_").replace("\\", "_") or material_id
+    return f"{MATERIAL_PATH_PREFIX}/{material_id}/{safe_name}"
 
 
-def present_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _parse_material_rel_path(rel_path: str) -> str | None:
+    """Extract material_id from `materials/{id}[/{name}]`, or None for DataAgent files."""
+    cleaned = rel_path.lstrip("/")
+    parts = [part for part in cleaned.split("/") if part]
+    if ".." in parts:
+        raise HTTPException(400, "非法文件路径")
+    if parts and parts[0] == MATERIAL_PATH_PREFIX:
+        if len(parts) < 2:
+            raise HTTPException(404, "材料已删除或不存在")
+        return parts[1]
+    return None
+
+
+def _extract_attachment_material_id(entry: str | ConversationAttachmentInput) -> str:
+    if isinstance(entry, str):
+        raw = entry.strip()
+    else:
+        raw = (
+            entry.material_id
+            or entry.id
+            or entry.relPath
+            or entry.rel_path
+            or ""
+        ).strip()
+    if not raw:
+        raise HTTPException(422, "无效的材料附件标识")
+    if raw.lstrip("/").startswith(f"{MATERIAL_PATH_PREFIX}/"):
+        try:
+            material_id = _parse_material_rel_path(raw)
+        except HTTPException as exc:
+            raise HTTPException(422, "无效的材料附件标识") from exc
+        if not material_id:
+            raise HTTPException(422, "无效的材料附件标识")
+        return material_id
+    if "/" in raw or "\\" in raw or ".." in raw:
+        raise HTTPException(422, "无效的材料附件标识")
+    return raw
+
+
+def _resolve_attachments(
+    db: Session,
+    workspace_id: str,
+    raw_attachments: list[str | ConversationAttachmentInput],
+) -> list[MaterialRecord]:
+    if not raw_attachments:
+        return []
+    ordered_ids: list[str] = []
+    seen: set[str] = set()
+    for entry in raw_attachments:
+        material_id = _extract_attachment_material_id(entry)
+        if material_id not in seen:
+            seen.add(material_id)
+            ordered_ids.append(material_id)
+    rows = db.scalars(
+        select(MaterialRecord).where(
+            MaterialRecord.workspace_id == workspace_id,
+            MaterialRecord.id.in_(ordered_ids),
+        )
+    ).all()
+    by_id = {row.id: row for row in rows}
+    resolved: list[MaterialRecord] = []
+    for material_id in ordered_ids:
+        material = by_id.get(material_id)
+        if material is None:
+            raise HTTPException(422, f"附带材料不存在: {material_id}")
+        resolved.append(material)
+    return resolved
+
+
+def _restored_attachment_item(
+    material_id: str,
+    name: str,
+    material_sizes: dict[str, int] | None,
+) -> dict[str, Any]:
+    item: dict[str, Any] = {
+        "name": name,
+        "relPath": material_attachment_rel_path(material_id, name),
+        "mediaType": material_media_type(name),
+    }
+    if material_sizes and material_id in material_sizes:
+        item["size"] = material_sizes[material_id]
+    return item
+
+
+def _collect_header_material_ids(messages: list[dict[str, Any]]) -> set[str]:
+    ids: set[str] = set()
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        sender = message.get("sender_type") or message.get("role")
+        if sender not in {"user", None}:
+            continue
+        content = message.get("content")
+        if isinstance(content, str) and has_turn_prompt_marker(content):
+            header, _ = split_turn_prompt(content)
+            for att in parse_header_attachments(header):
+                ids.add(att["id"])
+        if sender == "user" and isinstance(message.get("blocks"), list):
+            for block in message["blocks"]:
+                if (
+                    isinstance(block, dict)
+                    and isinstance(block.get("text"), str)
+                    and has_turn_prompt_marker(block["text"])
+                ):
+                    header, _ = split_turn_prompt(block["text"])
+                    for att in parse_header_attachments(header):
+                        ids.add(att["id"])
+    return ids
+
+
+def present_messages(
+    messages: list[dict[str, Any]],
+    *,
+    material_sizes: dict[str, int] | None = None,
+) -> list[dict[str, Any]]:
     shown = []
     for message in messages:
         if not isinstance(message, dict):
@@ -178,16 +231,46 @@ def present_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
             continue
         sender = message.get("sender_type") or message.get("role")
         content = message.get("content")
-        if (sender == "user" or sender is None) and isinstance(content, str) and "[用户消息]" in content:
-            message = {**message, "content": _extract_user_content(content)}
+        restored_raw: list[dict[str, str]] = []
+        if (
+            (sender == "user" or sender is None)
+            and isinstance(content, str)
+            and has_turn_prompt_marker(content)
+        ):
+            header, body = split_turn_prompt(content)
+            restored_raw = parse_header_attachments(header)
+            message = {**message, "content": body}
         if sender == "user" and isinstance(message.get("blocks"), list):
             new_blocks = []
             for block in message["blocks"]:
-                if isinstance(block, dict) and isinstance(block.get("text"), str) and "[用户消息]" in block["text"]:
-                    new_blocks.append({**block, "text": _extract_user_content(block["text"])})
+                if (
+                    isinstance(block, dict)
+                    and isinstance(block.get("text"), str)
+                    and has_turn_prompt_marker(block["text"])
+                ):
+                    header, body = split_turn_prompt(block["text"])
+                    if not restored_raw:
+                        restored_raw = parse_header_attachments(header)
+                    new_blocks.append({**block, "text": body})
                 else:
                     new_blocks.append(block)
             message = {**message, "blocks": new_blocks}
+        if restored_raw:
+            restored = [
+                _restored_attachment_item(att["id"], att["name"], material_sizes)
+                for att in restored_raw
+            ]
+            existing = message.get("attachments") if isinstance(message.get("attachments"), list) else []
+            seen_paths = {item["relPath"] for item in restored}
+            merged = [
+                *restored,
+                *[
+                    item
+                    for item in existing
+                    if not (isinstance(item, dict) and item.get("relPath") in seen_paths)
+                ],
+            ]
+            message = {**message, "attachments": merged}
         shown.append(json.loads(redact_credentials(json.dumps(message, ensure_ascii=False))))
     return shown
 
@@ -208,10 +291,6 @@ def _require_configured(request: Request) -> None:
     require_dataagent_configuration(settings.dataagent_base_url)
 
 
-def _mode(value: object) -> str:
-    return value if value in {"chat", "model"} else "chat"
-
-
 def _session_title(content: str, materials: list[MaterialRecord]) -> str:
     """Name a first turn without another model call or remote dependency."""
     lines = [line.strip() for line in content.splitlines() if line.strip()]
@@ -222,7 +301,7 @@ def _session_title(content: str, materials: list[MaterialRecord]) -> str:
         )
     candidates.extend(lines)
     title = next((value for value in candidates if value), "")
-    if title == "基于已选材料开始建模" and materials:
+    if (not title or title == "基于已选材料开始建模") and materials:
         material_name = materials[0].name.rsplit("/", 1)[-1]
         title = material_name.rsplit(".", 1)[0] + "建模"
     title = " ".join(title.split()).strip("#*- ")
@@ -256,15 +335,13 @@ def _run_ref(
     task_id: str | None,
     status: str,
     *,
-    mode: str,
     detail: str,
     finished_at: str | None = None,
 ) -> dict[str, Any]:
-    run = {
+    run: dict[str, Any] = {
         "task_id": task_id or "",
         "status": status,
         "detail": detail,
-        "metadata": {"mode": _mode(mode)},
     }
     # The SDK stamps the answer with DataAgent's finish time; without it the
     # live turn keeps the send time until the page is reloaded.
@@ -286,6 +363,39 @@ def _delivery_outcome_is_unknown(exc: DataAgentError) -> bool:
     return not isinstance(exc.__cause__, httpx.ConnectError)
 
 
+def _app_in_flight(app: Any) -> tuple[threading.Lock, set[str]]:
+    lock = getattr(app.state, "_agent_send_lock", None)
+    sends = getattr(app.state, "_agent_in_flight_sends", None)
+    if lock is not None and sends is not None:
+        return lock, sends
+    with _STATE_INIT_LOCK:
+        lock = getattr(app.state, "_agent_send_lock", None)
+        sends = getattr(app.state, "_agent_in_flight_sends", None)
+        if lock is None:
+            lock = threading.Lock()
+            app.state._agent_send_lock = lock
+        if sends is None:
+            sends = set()
+            app.state._agent_in_flight_sends = sends
+        return lock, sends
+
+
+def _acquire_send_slot(app: Any, session_id: str) -> None:
+    lock, sends = _app_in_flight(app)
+    with lock:
+        if session_id in sends:
+            raise ConflictError(
+                "当前会话正在运行，请等待完成或取消后重试", code="SESSION_RUNNING"
+            )
+        sends.add(session_id)
+
+
+def _release_send_slot(app: Any, session_id: str) -> None:
+    lock, sends = _app_in_flight(app)
+    with lock:
+        sends.discard(session_id)
+
+
 @router.get("")
 async def snapshot(
     workspace_id: str,
@@ -301,14 +411,34 @@ async def snapshot(
     _require_configured(request)
     dataagent = _client(request, workspace_id, session_id)
     messages = await dataagent.messages(item.dataagent_topic_id)
+    topic = await dataagent.topic(item.dataagent_topic_id)
     run = None
-    if item.dataagent_task_id:
-        task = await dataagent.task(item.dataagent_task_id)
-        upstream_status = str(task.get("task_status") or "")
-        run = _run_ref(item.dataagent_task_id, to_run_status(upstream_status),
-                       mode=item.dataagent_task_mode, detail=_detail(upstream_status, task.get("error")),
-                       finished_at=task.get("finished_at"))
-    return {"messages": present_messages(messages), "run": run}
+    task_id = str(topic.get("current_task_id") or "")
+    if task_id:
+        task = await dataagent.task(task_id)
+        upstream_status = str(
+            task.get("task_status") or topic.get("current_task_status") or ""
+        )
+        run = _run_ref(
+            task_id,
+            to_run_status(upstream_status),
+            detail=_detail(upstream_status, task.get("error")),
+            finished_at=task.get("finished_at"),
+        )
+    referenced_ids = _collect_header_material_ids(messages)
+    material_sizes: dict[str, int] = {}
+    if referenced_ids:
+        rows = db.execute(
+            select(MaterialRecord.id, MaterialRecord.byte_size).where(
+                MaterialRecord.workspace_id == workspace_id,
+                MaterialRecord.id.in_(referenced_ids),
+            )
+        ).all()
+        material_sizes = {row[0]: row[1] for row in rows}
+    return {
+        "messages": present_messages(messages, material_sizes=material_sizes),
+        "run": run,
+    }
 
 
 @router.post("/messages", status_code=202)
@@ -321,173 +451,46 @@ async def send_message(
     user: Principal = Depends(current_principal),
 ) -> dict[str, Any]:
     require_edit(db, str(workspace_id), user)
-    from ontofoundry_api.services.session_gate import lock_session, require_idle
-    item = lock_session(db, workspace_id, session_id)
+    if not body.content.strip() and not body.attachments:
+        raise HTTPException(422, "消息内容和附件不能同时为空")
+    item = get_modeling_session(db, workspace_id, session_id)
+    require_open_session(item)
     _require_creator(item, user)
-    # Pending proposals no longer block a run: the agent sees them and its
-    # result is merged with them on submit (AI-08).
-    require_idle(item)
     _require_configured(request)
 
-    # The session's mode is fixed; a message cannot switch it.
-    mode = _mode(item.mode)
-    request_material = store_request_material(
-        db, request.app.state.settings, workspace_id, body.content, mode
-    )
-    selected_material_ids = list(item.material_ids)
-    if request_material is not None and request_material.id not in selected_material_ids:
-        selected_material_ids.append(request_material.id)
-    materials = [
-        material
-        for material_id in selected_material_ids
-        if (material := db.get(MaterialRecord, material_id)) is not None
+    attached_materials = _resolve_attachments(db, workspace_id, body.attachments)
+    attachment_refs = [
+        {"id": material.id, "name": material.name}
+        for material in attached_materials
     ]
-    if sum(material.byte_size for material in materials) > 2 * 1024**3:
-        raise HTTPException(422, "所选材料总量超过 2 GB，请分批建模")
+    session_pk = item.id
+    fallback_topic_id = item.dataagent_topic_id
+    fallback_title = item.title
+    computed_title = _session_title(body.content, attached_materials)
+    # End the request-scoped read transaction before awaiting DataAgent HTTP
+    # calls so no DB connection or transaction is held across upstream I/O.
+    db.rollback()
 
-    expected_revision = item.revision
-    run_token = secrets.token_hex(16)
-    topic_id = item.dataagent_topic_id
-    title = (
-        _session_title(body.content, materials)
-        if item.title in {"新的建模会话", "未命名建模会话"}
-        else item.title
-    )
-    # Modeling sessions and new runs use core-1.
-    draft = session_draft(item)
-    uploaded_ids = set(item.uploaded_material_ids or [])
-    # Where earlier runs put material in this topic, read before the claim
-    # below replaces the manifest: a proposals prompt must name every
-    # material's file, not only this turn's uploads.
-    known_paths: dict[str, str] = {
-        str(entry["id"]): str(entry["path"])
-        for entry in (item.run_manifest_json or {}).get("materials") or []
-        if entry.get("path")
-    }
-    # The previous run, read before the claim replaces its manifest: its
-    # inputs are the baseline for this run's facts.
-    previous_manifest = dict(item.run_manifest_json or {})
-    # Everything this run is pinned to. The claim below bumps the revision,
-    # so the run's source revision is the one after it.
-    manifest = {
-        "run_token": run_token,
-        "started_by": user.id,
-        "draft_schema_version": "core-1",
-        "workspace_id": workspace_id,
-        "session_id": session_id,
-        "base_version_id": item.base_version_id,
-        "base_version_sha256": item.base_version_sha256
-        or version_snapshot_sha256(db, workspace_id, item.base_version_id),
-        "source_session_revision": expected_revision + 1,
-        "source_draft_sha256": draft_sha256(draft),
-        "materials": [{"id": m.id, "sha256": m.sha256} for m in materials],
-        # The user's own messages saved as materials: the agent already has
-        # the text, so they are neither "new material" nor part of the baseline.
-        "request_material_ids": [m.id for m in materials if getattr(m, "origin", None) == "conversation_request"],
-        "producer": {
-            "agent_id": request.app.state.settings.dataagent_agent_id,
-            # The agent picks among its mounted skills per task.
-            "skill": "ontology-discovery+entity-extraction",
-            "mode": mode,
-        },
-        "result_contract": request.app.state.settings.modeling_result_contract
-        if mode == "model"
-        else None,
-    }
-    proposals = manifest["result_contract"] == "proposals"
-    previous_mode = item.dataagent_task_mode
-    import_reports, import_batch_id = [], None
+    _acquire_send_slot(request.app, session_pk)
     try:
-        table_catalog, tables_body = [], None
-        if proposals:
-            from ontofoundry_api.services.dataset_sources import (
-                linked_table_details,
-                resolve_session_table_scope,
-            )
-
-            linked, skipped = resolve_session_table_scope(db, workspace_id, item)
-            manifest["skipped_tables"] = skipped
-            table_catalog, tables_body = linked_tables_payload(linked_table_details(db, workspace_id, linked))
-            # Keep the server-side snapshot in the same immutable run manifest as its
-            # uploaded path and digest; submissions never consult fresh metadata.
-            manifest["table_snapshot"] = json.loads(tables_body)
-            manifest["table_scope"] = table_scope_summary(table_catalog, item.table_scope, len(skipped))
-
-        # Reserve the run before any nested import transaction. This starts
-        # the outer write transaction on SQLite as well as on PostgreSQL.
-        changed = db.execute(
-            update(ModelingSessionRecord)
-            .where(
-                ModelingSessionRecord.id == item.id,
-                ModelingSessionRecord.revision == expected_revision,
-                ModelingSessionRecord.task_status.not_in(ACTIVE_RUN_STATUSES),
-            )
-            .values(
-                title=title,
-                material_ids=selected_material_ids,
-                task_status="submitting",
-                task_detail="正在提交到 DataAgent",
-                dataagent_task_id=None,
-                dataagent_task_mode=mode,
-                dataagent_run_token=run_token,
-                result_state="",
-                last_result_task_id=None,
-                result_claimed_at=None,
-                result_warnings=[],
-                revision=expected_revision + 1,
-                updated_at=utc_now(),
-            )
+        with request.app.state.session_factory() as fresh_db:
+            fresh = fresh_db.get(ModelingSessionRecord, session_pk)
+            topic_id = fresh.dataagent_topic_id if fresh is not None else fallback_topic_id
+            current_title = fresh.title if fresh is not None else fallback_title
+        title = (
+            computed_title
+            if current_title in {"新的建模会话", "未命名建模会话"}
+            else current_title
         )
-        if changed.rowcount != 1:
-            raise HTTPException(409, "会话正在处理或已更新，请刷新后重试")
-        if proposals:
-            import_reports, import_batch_id = preimport_materials(
-                db, request.app.state.settings, item, draft, manifest, materials,
-            )
-            if import_batch_id:
-                manifest["session_material_import_batch_id"] = import_batch_id
-            # Results are parsed against exactly the draft this run was given: the
-            # session draft with the pending proposals applied, so the agent can
-            # revise them; what is pending and unpublished is listed for review.
-            review = run_review_context(db, item)
-            manifest["pinned_draft"] = review.pop("candidate_draft", None) or draft
-            manifest.update(review)
-
-            manifest["baseline"] = modeling_baseline(manifest, materials)
-            previous_token = str(previous_manifest.get("run_token") or "")
-            # Keep the previous run's work only while it can still be valid: same
-            # baseline and nothing of it stored (design MR-01, MR-02, MR-05). How
-            # to continue is the agent's decision.
-            if (
-                previous_token
-                and previous_mode == "model"
-                and previous_manifest.get("baseline") == manifest["baseline"]
-                and submitted_batch(db, workspace_id, session_id, previous_token) is None
-            ):
-                # A run that failed before it initialised never claimed the
-                # workspace, so the files may still carry any earlier token of
-                # the same unbroken chain; the agent's script matches any of them.
-                chain = list((previous_manifest.get("resume") or {}).get("previous_run_tokens") or [])
-                manifest["resume"] = {
-                    "previous_run_token": previous_token,
-                    "previous_run_tokens": [*chain, previous_token],
-                }
-
-        item.run_manifest_json = manifest
-        db.commit()
-    except Exception:
-        db.rollback()
-        discard_new_files(db)
-        raise
-    keep_new_files(db)
-
-    dataagent = _client(request, workspace_id, session_id)
-    created_topic = False
-    task_id: str | None = None
-    newly_uploaded: list[str] = []
-    delivery_started = False
-    try:
-        if not topic_id:
+        dataagent = _client(request, workspace_id, session_id)
+        created_topic = False
+        if topic_id:
+            topic = await dataagent.topic(topic_id)
+            if str(topic.get("current_task_status") or "") in ACTIVE_TASK_STATUSES:
+                raise ConflictError(
+                    "当前会话正在运行，请等待完成或取消后重试", code="SESSION_RUNNING"
+                )
+        else:
             topic = await dataagent.create_topic(
                 title, request.app.state.settings.dataagent_agent_id
             )
@@ -496,286 +499,64 @@ async def send_message(
                 raise DataAgentError("DataAgent 未返回 topic_id")
             created_topic = True
             with request.app.state.session_factory() as topic_db:
-                persisted_topic = topic_db.execute(
+                topic_db.execute(
                     update(ModelingSessionRecord)
-                    .where(
-                        ModelingSessionRecord.id == item.id,
-                        ModelingSessionRecord.task_status == "submitting",
-                        ModelingSessionRecord.dataagent_run_token == run_token,
-                        ModelingSessionRecord.dataagent_task_id.is_(None),
-                    )
+                    .where(ModelingSessionRecord.id == session_pk)
                     .values(
                         dataagent_topic_id=topic_id,
+                        title=title,
                         updated_at=utc_now(),
                     )
                 )
                 topic_db.commit()
-            if persisted_topic.rowcount != 1:
-                with suppress(DataAgentError):
-                    await dataagent.delete_topic(topic_id)
-                raise HTTPException(
-                    409,
-                    "会话已在创建 Topic 期间被其他请求接管，请刷新后重试",
-                )
 
-        material_paths: list[dict[str, Any]] = []
-        material_path_by_id: dict[str, str] = dict(known_paths)
-        material_indices = []
-        for material in materials:
-            known_path = material_path_by_id.get(material.id)
-            if material.id in uploaded_ids and known_path and not proposals:
-                material_indices.append(
-                    {"id": material.id, "sha256": material.sha256, "path": known_path}
+        if not created_topic and title != current_title:
+            with request.app.state.session_factory() as title_db:
+                title_db.execute(
+                    update(ModelingSessionRecord)
+                    .where(ModelingSessionRecord.id == session_pk)
+                    .values(title=title, updated_at=utc_now())
                 )
-                continue
-            try:
-                path = material_source_path(db, request.app.state.settings, material)
-            except MaterialSourceMissing:
-                raise DataAgentError(
-                    f"建模材料源文件缺失: {material.name}", status_code=422
-                ) from None
-            source_bytes = path.read_bytes()
-            if material.id in uploaded_ids and known_path:
-                path_in_topic = known_path
-            else:
-                uploaded = await dataagent.upload(
-                    topic_id,
-                    f"{material.id}-{material.name}",
-                    source_bytes,
-                    material_media_type(material.name),
-                )
-                path_in_topic = str(uploaded.get("rel_path") or material.name)
-                material_paths.append({"path": path_in_topic, "bytes": material.byte_size})
-                material_path_by_id[material.id] = path_in_topic
-                newly_uploaded.append(material.id)
-            metadata = {"id": material.id, "sha256": material.sha256}
-            if material.id in manifest["request_material_ids"]:
-                metadata["from_request"] = True
-            material_indices.append(
-                material_index(metadata, source_bytes, path_in_topic)
-                if proposals
-                else {**metadata, "path": path_in_topic}
-            )
+                title_db.commit()
 
-        proposal_prompt = None
-        if proposals:
-            fixed_context = proposal_context(manifest, manifest["pinned_draft"])
-            context_body = encode(fixed_context)
-            context = await dataagent.upload(
-                topic_id,
-                f"ontofoundry-context-{run_token}.json",
-                context_body,
-                "application/json",
-            )
-            schema = await dataagent.upload(
-                topic_id,
-                "ontofoundry.proposals.v1.schema.json",
-                json.dumps(result_schema(), ensure_ascii=False).encode(),
-                "application/json",
-            )
-            # Every run gets its credential: the merge script's platform check
-            # needs it even before anything is published.
-            access = run_mcp_access(
-                request, workspace_id, session_id, run_token, item, user.id
-            )
-            uploaded_access = await dataagent.upload(
-                topic_id,
-                f"ontofoundry-mcp-{run_token}.json",
-                json.dumps(mcp_access_file(access), indent=2).encode(),
-                "application/json",
-            )
-            access_path = str(uploaded_access.get("rel_path") or "")
-            mcp = {"url": access["url"], "version_id": access["version_id"], "file": access_path}
-            uploaded_tables = await dataagent.upload(
-                topic_id, f"ontofoundry-tables-{run_token}.json", tables_body, "application/json"
-            )
-            tables_file = str(uploaded_tables["rel_path"])
-            import_note = None
-            if import_reports:
-                report = await dataagent.upload(
-                    topic_id, f"ontofoundry-import-report-{run_token}.json",
-                    encode({"materials": import_reports}), "application/json",
-                )
-                import_note = import_report_note(import_reports, import_batch_id, report["rel_path"])
-            facts = scenario_facts(manifest["pinned_draft"], manifest, previous_manifest, table_catalog)
-            pack, pages = build_work_pack(
-                fixed_context,
-                material_indices,
-                context_file=str(context.get("rel_path") or ""),
-                schema_file=str(schema.get("rel_path") or ""),
-                mcp_config_file=mcp["file"] if mcp else None,
-                platform_check_file=access_path,
-                tables=table_catalog,
-                tables_file=tables_file,
-                table_scope=manifest["table_scope"],
-                scenario_facts=facts,
-                import_report=import_note,
-            )
-            work_pack_file = await upload_work_pack(
-                dataagent, topic_id, run_token, pack, pages
-            )
-            manifest["input_files"] = {
-                "context": str(context.get("rel_path") or ""),
-                "schema": str(schema.get("rel_path") or ""),
-                "work_pack": work_pack_file,
-                "materials": material_indices,
-                "mcp": mcp["file"] if mcp else None,
-                "run_access": access_path,
-                "mcp_access": {"url": access["url"], "user_id": user.id},
-                # Fixed for the run: the repair round reuses the same table structure.
-                "tables": table_catalog,
-                "tables_file": tables_file,
-                "tables_sha256": hashlib.sha256(tables_body).hexdigest(),
-                "scenario_facts": facts,
-                **({"import_report": import_note} if import_note else {}),
-            }
-            proposal_prompt = proposal_instructions(
-                work_pack_file=manifest["input_files"]["work_pack"],
-                run_token=run_token,
-            )
-        else:
-            context_body = json.dumps(draft, ensure_ascii=False, indent=2).encode()
-            context = await dataagent.upload(
-                topic_id,
-                f"ontofoundry-context-r{expected_revision}.json",
-                context_body,
-                "application/json",
-            )
         prompt = build_turn_prompt(
             body.content,
-            mode=mode,
-            workspace_id=workspace_id,
             session_id=session_id,
-            context_file=str(context.get("rel_path") or ""),
-            material_files=material_paths,
-            run_token=run_token,
-            proposal_prompt=proposal_prompt,
-            context_bytes=len(context_body),
+            attachments=attachment_refs,
         )
-        delivery_started = True
-        submitted = await dataagent.deliver(
-            topic_id=topic_id,
-            content=prompt,
-            agent_id=request.app.state.settings.dataagent_agent_id,
-            # Plan mode is a modeling choice: the agent submits its plan and
-            # waits for approval inside the same run.
-            permission_mode=(body.settings.permission_mode or "plan") if mode == "model" else None,
-        )
-        task_id = str(submitted.get("task_id") or "")
-        if not task_id:
-            raise DataAgentError("DataAgent 未返回 task_id")
-        upstream_status = str(submitted.get("task_status") or "waiting")
-    except DataAgentError as exc:
-        outcome_unknown = delivery_started and _delivery_outcome_is_unknown(exc)
-        released = False
-        if not outcome_unknown:
-            with request.app.state.session_factory() as failed_db:
-                # Only release the slot we are still holding. A submission slow
-                # enough for the stale-submitting reconciler to have released it
-                # can find another turn already running; writing unconditionally
-                # would mark that one failed and orphan its remote task.
-                failed = failed_db.execute(
-                    update(ModelingSessionRecord)
-                    .where(
-                        ModelingSessionRecord.id == item.id,
-                        ModelingSessionRecord.dataagent_run_token == run_token,
-                    )
-                    .values(
-                        task_status="failed",
-                        task_detail=str(exc),
-                        dataagent_task_id=None,
-                        dataagent_topic_id=None if created_topic else topic_id,
-                        updated_at=utc_now(),
-                    )
-                )
-                failed_db.commit()
-                released = failed.rowcount == 1
-        if released and created_topic and topic_id:
-            with suppress(DataAgentError):
-                await dataagent.delete_topic(topic_id)
-        _raise_dataagent(exc)
-
-    status = to_run_status(upstream_status)
-    try:
-        from ontofoundry_api.services.session_gate import lock_session as lock_for_register
-
-        claimed_ok = False
-        for _ in range(3):
-            with request.app.state.session_factory() as success_db:
-                locked = lock_for_register(success_db, workspace_id, item.id, allow_abandoned=True)
-                if locked.dataagent_run_token != run_token or locked.task_status != "submitting":
-                    claimed_ok = False
-                    break
-                expected_updated_at = locked.updated_at
-                expected_result_state = locked.result_state
-                # Read callback state under the session lock, and guard the UPDATE
-                # with CAS on (updated_at, result_state) so even engines without row
-                # locks (SQLite in tests) retry instead of overwriting a fast callback.
-                sub_state = _submission_state_from(locked.run_manifest_json)
-                already_settled = (
-                    bool(sub_state.get("no_changes"))
-                    or submitted_batch(success_db, workspace_id, item.id, run_token) is not None
-                )
-                values: dict[str, Any] = {
-                    "task_status": status,
-                    "dataagent_topic_id": topic_id,
-                    "dataagent_task_id": task_id,
-                    "dataagent_task_mode": mode,
-                    "uploaded_material_ids": sorted(uploaded_ids | set(newly_uploaded)),
-                    "run_manifest_json": {
-                        **manifest,
-                        **sub_state,
-                        "materials": [m for m in material_indices],
-                    },
-                    "updated_at": utc_now(),
-                }
-                if not already_settled:
-                    values["task_detail"] = _detail(upstream_status)
-                else:
-                    values["last_result_task_id"] = task_id
-                claimed = success_db.execute(
-                    update(ModelingSessionRecord)
-                    .where(
-                        ModelingSessionRecord.id == item.id,
-                        ModelingSessionRecord.dataagent_run_token == run_token,
-                        ModelingSessionRecord.task_status == "submitting",
-                        ModelingSessionRecord.updated_at == expected_updated_at,
-                        ModelingSessionRecord.result_state == expected_result_state,
-                    )
-                    .values(**values)
-                )
-                if claimed.rowcount == 1:
-                    # A fast agent can submit before its task id is recorded.
-                    success_db.execute(
-                        update(ProposalBatchRecord)
+        permission_mode = body.settings.permission_mode or "plan"
+        try:
+            submitted = await dataagent.deliver(
+                topic_id=topic_id,
+                content=prompt,
+                agent_id=request.app.state.settings.dataagent_agent_id,
+                permission_mode=permission_mode,
+            )
+            task_id = str(submitted.get("task_id") or "")
+            if not task_id:
+                raise DataAgentError("DataAgent 未返回 task_id")
+            upstream_status = str(submitted.get("task_status") or "waiting")
+        except DataAgentError as exc:
+            if created_topic and not _delivery_outcome_is_unknown(exc):
+                with request.app.state.session_factory() as cleanup_db:
+                    cleanup_db.execute(
+                        update(ModelingSessionRecord)
                         .where(
-                            ProposalBatchRecord.session_id == item.id,
-                            ProposalBatchRecord.run_token == run_token,
-                            ProposalBatchRecord.dataagent_task_id.is_(None),
+                            ModelingSessionRecord.id == session_pk,
+                            ModelingSessionRecord.dataagent_topic_id == topic_id,
                         )
-                        .values(dataagent_task_id=task_id)
+                        .values(dataagent_topic_id=None, updated_at=utc_now())
                     )
-                    success_db.commit()
-                    claimed_ok = True
-                    break
-                success_db.rollback()
-        if not claimed_ok:
-            # Another turn owns the session now. The task we just created is
-            # real and running, and nothing local will ever reference it, so
-            # cancel it rather than leave it burning budget unobserved.
-            with suppress(DataAgentError):
-                await dataagent.cancel(task_id)
-            raise HTTPException(409, "会话已在提交期间被其他请求接管，请刷新后重试")
-    except Exception:
-        if task_id:
-            with suppress(DataAgentError):
-                await dataagent.cancel(task_id)
-        raise
+                    cleanup_db.commit()
+                with suppress(DataAgentError):
+                    await dataagent.delete_topic(topic_id)
+            _raise_dataagent(exc)
+    finally:
+        _release_send_slot(request.app, session_pk)
 
     return _run_ref(
         task_id,
-        status,
-        mode=mode,
+        to_run_status(upstream_status),
         detail=_detail(upstream_status),
     )
 
@@ -792,7 +573,11 @@ def _data_payload(frame: str) -> str | None:
 
 
 def _done_frame(run: dict[str, Any]) -> str:
-    return "event: done\ndata: " + json.dumps(run, ensure_ascii=False, separators=(",", ":")) + "\n\n"
+    return (
+        "event: done\ndata: "
+        + json.dumps(run, ensure_ascii=False, separators=(",", ":"))
+        + "\n\n"
+    )
 
 
 @router.get("/events")
@@ -801,27 +586,36 @@ async def events(
     session_id: str,
     request: Request,
     after_id: int = Query(default=0, ge=0),
+    task_id: str | None = Query(default=None, min_length=1),
     db: Session = Depends(get_db),
     user: Principal = Depends(current_principal),
 ) -> StreamingResponse:
     require_read(db, str(workspace_id), user)
     item = get_modeling_session(db, workspace_id, session_id)
     _require_configured(request)
-    if not item.dataagent_task_id:
+    if not item.dataagent_topic_id:
         raise HTTPException(404, "当前会话没有 DataAgent 任务")
 
-    task_id = item.dataagent_task_id
     dataagent = _client(request, workspace_id, session_id)
+    if task_id is not None:
+        task_info = await dataagent.task(task_id)
+        if str(task_info.get("topic_id") or "") != item.dataagent_topic_id:
+            raise HTTPException(409, "任务不属于当前会话")
+        resolved_task_id = task_id
+    else:
+        topic = await dataagent.topic(item.dataagent_topic_id)
+        resolved_task_id = str(topic.get("current_task_id") or "")
+        if not resolved_task_id:
+            raise HTTPException(404, "当前会话没有 DataAgent 任务")
 
     async def stream_events():
         cursor = after_id
-        mode = _mode(item.dataagent_task_mode)
         reconnect_delay = 0.25
         while True:
             buffer = ""
             decoder = codecs.getincrementaldecoder("utf-8")()
             saw_event = False
-            async for chunk in dataagent.stream(task_id, cursor):
+            async for chunk in dataagent.stream(resolved_task_id, cursor):
                 buffer += decoder.decode(chunk)
                 frames, buffer = _event_frames(buffer)
                 for frame in frames:
@@ -844,11 +638,7 @@ async def events(
                 yield f"event: agent-event\ndata: {redact_credentials(payload)}\n\n"
 
             yield ": ping\n\n"
-            # A pass-through of DataAgent's run: when its stream closes on a
-            # live task, reconnect; once the task ends, say so. Turning the
-            # result into proposals is the session's business, settled when
-            # the session is read, never part of the conversation stream.
-            task = await dataagent.task(task_id)
+            task = await dataagent.task(resolved_task_id)
             upstream_status = str(task.get("task_status") or "")
             if upstream_status in ACTIVE_TASK_STATUSES:
                 delay = 0.25 if saw_event else reconnect_delay
@@ -857,9 +647,8 @@ async def events(
                 continue
             yield _done_frame(
                 _run_ref(
-                    task_id,
+                    resolved_task_id,
                     to_run_status(upstream_status),
-                    mode=mode,
                     detail=_detail(upstream_status, task.get("error")),
                     finished_at=task.get("finished_at"),
                 )
@@ -890,26 +679,21 @@ async def cancel(
     item = get_modeling_session(db, workspace_id, session_id)
     _require_creator(item, user)
     _require_configured(request)
-    if item.dataagent_task_id and body.task_id != item.dataagent_task_id:
+    if not item.dataagent_topic_id:
+        raise HTTPException(404, "当前会话没有 DataAgent 任务")
+    dataagent = _client(request, workspace_id, session_id)
+    topic = await dataagent.topic(item.dataagent_topic_id)
+    current_task_id = str(topic.get("current_task_id") or "")
+    if not current_task_id or body.task_id != current_task_id:
         raise HTTPException(409, "任务不属于当前会话")
     try:
-        result = await _client(request, workspace_id, session_id).cancel(body.task_id)
+        result = await dataagent.cancel(body.task_id)
     except DataAgentError as exc:
         _raise_dataagent(exc)
     upstream_status = str(result.get("task_status") or "suspended")
-    status = _persist_task_projection(
-        request.app.state.session_factory,
-        item.id,
-        task_id=body.task_id,
-        upstream_status=upstream_status,
-        detail=_detail(upstream_status, result.get("error")),
-    )
-    if status is None:
-        raise HTTPException(409, "会话任务已变化，请刷新后重试")
     return _run_ref(
         body.task_id,
-        status,
-        mode=item.dataagent_task_mode,
+        to_run_status(upstream_status),
         detail=_detail(upstream_status, result.get("error")),
         finished_at=result.get("finished_at"),
     )
@@ -928,9 +712,13 @@ async def interact(
     item = get_modeling_session(db, workspace_id, session_id)
     _require_creator(item, user)
     _require_configured(request)
-    if item.dataagent_task_id and body.task_id != item.dataagent_task_id:
-        raise HTTPException(409, "任务不属于当前会话")
+    if not item.dataagent_topic_id:
+        raise HTTPException(404, "当前会话没有 DataAgent 任务")
     dataagent = _client(request, workspace_id, session_id)
+    topic = await dataagent.topic(item.dataagent_topic_id)
+    current_task_id = str(topic.get("current_task_id") or "")
+    if not current_task_id or body.task_id != current_task_id:
+        raise HTTPException(409, "任务不属于当前会话")
     try:
         if body.kind == "permission":
             return await dataagent.permission_decision(
@@ -952,6 +740,19 @@ async def download_file(
 ) -> Response:
     require_read(db, str(workspace_id), user)
     item = get_modeling_session(db, workspace_id, session_id)
+    material_id = _parse_material_rel_path(rel_path)
+    if material_id is not None:
+        material = db.get(MaterialRecord, material_id)
+        if material is None or material.workspace_id != workspace_id:
+            raise HTTPException(404, "材料已删除或不存在")
+        try:
+            path = material_source_path(db, request.app.state.settings, material)
+        except MaterialSourceMissing:
+            raise HTTPException(404, "源文件缺失，请联系管理员恢复备份") from None
+        return FileResponse(
+            path, filename=material.name, media_type=material_media_type(material.name)
+        )
+
     _require_configured(request)
     if not item.dataagent_topic_id:
         raise HTTPException(404, "当前会话没有 DataAgent Topic")
@@ -964,22 +765,14 @@ async def download_file(
     return Response(content=content, media_type=content_type)
 
 
-def modeling_baseline(manifest: dict, materials: list) -> str:
-    """Digest of what a run's modeling depends on (design MR-01).
-
-    The session revision is left out because every message bumps it; the
-    user's own request texts are left out because the agent reads the new
-    message itself and decides what it changes.
-    """
-    basis = {
-        "base_version_id": manifest.get("base_version_id"),
-        "base_version_sha256": manifest.get("base_version_sha256"),
-        "draft_sha256": manifest.get("source_draft_sha256"),
-        "pinned_draft_sha256": draft_sha256(manifest["pinned_draft"]),
-        "materials": sorted(
-            (m.id, m.sha256) for m in materials if getattr(m, "origin", None) != "conversation_request"
-        ),
-        "tables": manifest.get("table_snapshot"),
-        "instances": manifest.get("instance_baseline"),
-    }
-    return hashlib.sha256(json.dumps(basis, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+__all__ = [
+    "USER_MESSAGE_MARK",
+    "MATERIAL_PATH_PREFIX",
+    "ConversationAttachmentInput",
+    "ConversationMessageRequest",
+    "ConversationSettings",
+    "material_attachment_rel_path",
+    "present_messages",
+    "redact_credentials",
+    "router",
+]

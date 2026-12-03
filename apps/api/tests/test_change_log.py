@@ -308,7 +308,7 @@ def test_proposal_edits_do_not_touch_draft_layer(client):
     assert {e["target_id"] for e in revised_events} == {obj["id"], ds["id"], target_fact["target_id"]}
 
 
-def test_import_confirm_and_completion_record_import_and_human_events(client):
+def test_import_confirm_records_import_draft_events(client):
     from test_core1_import_flow import count_document, import_root, preview
 
     wid = client.post(
@@ -330,29 +330,13 @@ def test_import_confirm_and_completion_record_import_and_human_events(client):
 
     evs = client.get(f"/api/v1/workspaces/{wid}/sessions/{sid}/change-events").json()["items"]
     assert len(evs) > 0
-    assert all(e["actor_kind"] == "import" and e["subject"] == "proposal" and e["action"] == "created" and e["run_token"] is None for e in evs)
-
-    # Complete the blocked count metric using the import completion endpoint.
-    report = client.get(import_root(wid, "ossie-0.2") + f"/{prev['import_id']}").json()
-    issue = next(c for c in report["completion"] if c["kind"] == "count_dataset")
-    session = client.get(f"/api/v1/workspaces/{wid}/sessions/{sid}").json()
-    comp = client.post(
-        import_root(wid, "ossie-0.2") + f"/{prev['import_id']}/completions",
-        json={
-            "idempotency_key": "complete-" + uuid4().hex[:8],
-            "issue_id": issue["issue_id"],
-            "expected_session_revision": session["revision"],
-            "expected_draft_sha256": session["draft_sha256"],
-            "dataset_id": issue["datasets"][0]["id"],
-        },
+    assert all(
+        e["actor_kind"] == "import"
+        and e["subject"] == "draft"
+        and e["action"] == "added"
+        and e["run_token"] is None
+        for e in evs
     )
-    assert comp.status_code == 200, comp.text
-    evs_after = client.get(f"/api/v1/workspaces/{wid}/sessions/{sid}/change-events").json()["items"]
-    assert len(evs_after) == len(evs) + 1
-    newest = evs_after[0]
-    assert newest["actor_kind"] == "human"
-    assert newest["subject"] == "proposal"
-    assert newest["action"] == "created"
 
 
 def test_resolve_merge_and_publish_record_draft_and_version_events(client):

@@ -84,6 +84,7 @@ def reconcile_draft_evidence(
     actor_id: str,
     now: datetime,
     collections=EVIDENCE_COLLECTIONS,
+    preserve_manual_evidence: bool = False,
 ) -> dict[str, Any]:
     """Check a draft about to be saved against the stored one; stamp new
     manual evidence with the author and time. Returns the draft to store."""
@@ -118,8 +119,13 @@ def reconcile_draft_evidence(
                                 f"{where}：人工证据保存后不能修改",
                             )
                         continue
-                    evidence["created_by"] = actor_id
-                    evidence["created_at"] = now.isoformat()
+                    if not (
+                        preserve_manual_evidence
+                        and evidence.get("created_by")
+                        and evidence.get("created_at")
+                    ):
+                        evidence["created_by"] = actor_id
+                        evidence["created_at"] = now.isoformat()
                     continue
                 if not unchanged:
                     check_material_evidence(evidence, lookup, where)

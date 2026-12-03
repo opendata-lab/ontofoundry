@@ -6,7 +6,6 @@ import type {
   ImportSource,
   ImportConfirm,
   ImportConfirmed,
-  ImportCompletionRequest,
   Assets,
   TableRows,
   OntologySearchKind,
@@ -33,7 +32,6 @@ import type {
   InstanceList,
   InstanceNeighborhood,
   Items,
-  SessionMode,
   MappingPreview,
   MappingPreviewRequest,
   Material,
@@ -47,7 +45,12 @@ import type {
   NeighborhoodRequest,
   ProposalBatch,
   ProposalBatchDetail,
+  ChangeActorKind,
   ChangeEventPage,
+  UnpublishedChangesPage,
+  UndoBlocker,
+  UndoChangeResult,
+  PublishIssues,
   PublishPreview,
   PublishResult,
   Resolution,
@@ -94,6 +97,7 @@ type ErrorBody = {
     references?: { name: string; field: string }[] | string[] | ConnectionReference[];
     current_version_id?: string | null;
     errors?: ValidationIssue[];
+    blockers?: UndoBlocker[];
   };
   detail?: unknown;
 };
@@ -109,6 +113,8 @@ export class ApiError extends Error {
   references: { name: string; field: string }[] | string[] | ConnectionReference[];
   /** Core validation errors with element locations (body.error.errors). */
   errors: ValidationIssue[];
+  /** Blocking elements preventing an undo (body.error.blockers). */
+  blockers: UndoBlocker[];
 
   constructor(
     message: string,
@@ -127,6 +133,7 @@ export class ApiError extends Error {
     this.references = error?.references ?? [];
     this.currentVersionId = error?.current_version_id ?? null;
     this.errors = error?.errors ?? [];
+    this.blockers = error?.blockers ?? [];
   }
 }
 
@@ -399,8 +406,8 @@ export function definitionsOnly(draft: Draft) {
 
 export const modelingApi = {
   sessions: (id: string) => workspaceRequest<Items<ModelingSessionSummary>>(id, "/sessions"),
-  create: (id: string, title = "新的建模会话", mode: SessionMode = "model") =>
-    workspaceRequest<ModelingSession>(id, "/sessions", { title, mode }).then(withSessionInstances),
+  create: (id: string, title = "新的建模会话") =>
+    workspaceRequest<ModelingSession>(id, "/sessions", { title }).then(withSessionInstances),
   get: (id: string, sid: string) => workspaceRequest<ModelingSession>(id, "/sessions/" + sid).then(withSessionInstances),
   /** Gets or creates the current user's personal modeling session in this workspace. */
   personal: (id: string) => workspaceRequest<ModelingSession>(id, "/sessions/personal").then(withSessionInstances),
@@ -414,6 +421,20 @@ export const modelingApi = {
   abandon: (s: Pick<ModelingSession, "id" | "workspace_id">) =>
     request<{ session_id: string; abandoned_at: string; abandoned_by: string }>(sessionPath(s) + "/abandon", json("POST", {})),
   validate: (s: ModelingSession) => request<ValidationReport>(sessionPath(s) + "/validate", json("POST", {})),
+  unpublishedChanges: (
+    s: Pick<ModelingSession, "id" | "workspace_id">,
+    params?: { target_id?: string; actor_id?: string; actor_kind?: ChangeActorKind; limit?: number; cursor?: string },
+  ) => request<UnpublishedChangesPage>(sessionPath(s) + "/unpublished-changes" + query({ ...params })),
+  undoUnpublishedChange: (
+    s: Pick<ModelingSession, "id" | "workspace_id" | "revision">,
+    eventId: string,
+  ) =>
+    request<UndoChangeResult>(
+      `${sessionPath(s)}/unpublished-changes/${encodeURIComponent(eventId)}/undo`,
+      json("POST", { expected_session_revision: s.revision }),
+    ).then(sessionWithInstances),
+  publishIssues: (s: Pick<ModelingSession, "id" | "workspace_id">) =>
+    request<PublishIssues>(sessionPath(s) + "/publish-issues"),
   snapshot: async (id: string, versionId?: string | null): Promise<Draft> => {
     const current = await api.workspace(id);
     const fixed = versionId ?? current.version_id;
@@ -456,10 +477,10 @@ export const modelingApi = {
     workspaceRequest<Material>(id, `/materials/${materialId}/archive`, {}),
   restoreMaterial: (id: string, materialId: string) =>
     workspaceRequest<Material>(id, `/materials/${materialId}/restore`, {}),
-  upload: (id: string, file: File) =>
+  upload: (id: string, file: File, signal?: AbortSignal) =>
     request<Material>(
       "/api/v1/workspaces/" + id + "/materials?name=" + encodeURIComponent(file.name),
-      { method: "POST", body: file },
+      { method: "POST", body: file, signal },
     ),
   capabilities: (id: string) => workspaceRequest<Capabilities>(id, "/capabilities"),
 };
@@ -594,8 +615,6 @@ export const importApi = {
   get: (workspaceId: string, source: ImportSource) => request<ImportPreview>(importPath(workspaceId, source.adapter, source.report_id)),
   confirm: (workspaceId: string, adapter: string, importId: string, body: ImportConfirm) =>
     request<ImportConfirmed>(`${importPath(workspaceId, adapter, importId)}/confirm`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
-  complete: (workspaceId: string, source: ImportSource, body: ImportCompletionRequest) =>
-    request<ImportConfirmed>(`${importPath(workspaceId, source.adapter, source.report_id)}/completions`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
 };
 
 export const exportApi = {

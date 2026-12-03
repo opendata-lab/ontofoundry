@@ -183,11 +183,13 @@ def _prepare_evidence(
     lookup,
     actor: str,
     now,
+    preserve_manual_evidence: bool = False,
 ) -> None:
     """Fill server-owned fields on new evidence before Pydantic validation (MM-08).
 
     Existing manual evidence keeps its original author/time so ``reconcile_draft_evidence``
-    can still reject tampering or unauthorized deletion."""
+    can still reject tampering or unauthorized deletion. Native imports may pass
+    ``preserve_manual_evidence=True`` to retain validated historical metadata."""
     raw_list = after_elem.get("evidence")
     if not raw_list:
         return
@@ -255,7 +257,11 @@ def _prepare_evidence(
         elif kind == "manual":
             if not entry.get("id"):
                 entry["id"] = str(uuid4())
-            if str(entry["id"]) not in old_by_id:
+            if str(entry["id"]) not in old_by_id and not (
+                preserve_manual_evidence
+                and entry.get("created_by")
+                and entry.get("created_at")
+            ):
                 entry["created_by"] = actor
                 entry["created_at"] = now.isoformat()
 
@@ -513,6 +519,7 @@ def _parse_ops(
     lookup,
     actor: str,
     now,
+    preserve_manual_evidence: bool = False,
 ) -> tuple[list[ParsedItem], list[dict[str, Any]]]:
     """Validate and resolve typed ops into ``ParsedItem`` list plus noop records."""
     parsed_ops: list[DraftChangeOp] = []
@@ -667,7 +674,13 @@ def _parse_ops(
         if after is not None:
             try:
                 _prepare_evidence(
-                    targets[n], befores[n], after, lookup=lookup, actor=actor, now=now
+                    targets[n],
+                    befores[n],
+                    after,
+                    lookup=lookup,
+                    actor=actor,
+                    now=now,
+                    preserve_manual_evidence=preserve_manual_evidence,
                 )
                 after = (
                     TypeAdapter(ELEMENT_MODELS[ElementKind(op.target_kind)])
@@ -937,6 +950,7 @@ def apply_changes(
     actor_kind: ActorKind = "human",
     expected_session_revision: int | None = None,
     atomic_group_all: bool = False,
+    preserve_manual_evidence: bool = False,
     commit: bool = True,
 ) -> dict[str, Any]:
     """Apply typed create/patch/delete ops directly to a session draft in one transaction.
@@ -970,7 +984,13 @@ def apply_changes(
 
         try:
             items, _noops = _parse_ops(
-                ops, existing, instance_entries, lookup=lookup, actor=actor, now=now
+                ops,
+                existing,
+                instance_entries,
+                lookup=lookup,
+                actor=actor,
+                now=now,
+                preserve_manual_evidence=preserve_manual_evidence,
             )
             if not items:
                 return {
@@ -1012,6 +1032,7 @@ def apply_changes(
                 lookup=lookup,
                 actor_id=actor,
                 now=now,
+                preserve_manual_evidence=preserve_manual_evidence,
             )
             dataset_issues = _check_datasets_for_write(
                 db, workspace_id, definitions(before_combined), checked_defs
@@ -2565,7 +2586,7 @@ def list_unpublished_changes(
 
     if not page_stubs:
         return UnpublishedChangesPageRead(
-            items=[], next_cursor=None, total=total
+            items=[], next_cursor=None, total=total, session_revision=session.revision
         ).model_dump(mode="json")
 
     page_diffs = _materialize_page_diffs(
@@ -2653,6 +2674,7 @@ def list_unpublished_changes(
         items=items,
         next_cursor=next_cursor,
         total=total,
+        session_revision=session.revision,
     ).model_dump(mode="json")
 
 
