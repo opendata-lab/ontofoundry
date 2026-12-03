@@ -1360,3 +1360,189 @@ def test_self_link_explicit_reversed_composite_columns_allowed(mcp_client):  # n
         }],
     })
     _assert_business_rejection(inferred_rev, expected_code="data_join_key_order_mismatch")
+
+
+def test_snapshot_candidates_include_key_and_comment_varchar_dates_but_not_plain_varchar(mcp_client):  # noqa: F811
+    """round5 #1: VARCHAR/INT ds in primary key or with date comment becomes a snapshot candidate
+    with explicit basis; plain VARCHAR columns (even in primary key) are excluded."""
+    session = create_session(mcp_client)
+    conn_id = _seed_tables(mcp_client, "星港快照源", "doris", "dw_snap", [
+        {
+            "name": "dws_cmp_redis_df",
+            "primary_key": ["ds", "cmp_code"],
+            "columns": [
+                {"name": "ds", "type": "VARCHAR(255)", "comment": ""},
+                {"name": "cmp_code", "type": "VARCHAR(64)", "comment": "组件编码"},
+                {"name": "biz_ymd", "type": "INT", "comment": "统计日期 yyyymmdd"},
+                {"name": "updated_at", "type": "DATETIME", "comment": "更新时间"},
+                {"name": "status_text", "type": "VARCHAR(32)", "comment": "当前状态"},
+            ],
+        },
+        {
+            "name": "dim_plain_varchar",
+            "primary_key": ["item_code"],
+            "columns": [
+                {"name": "item_code", "type": "VARCHAR(64)", "comment": "编码"},
+                {"name": "item_name", "type": "VARCHAR(128)", "comment": "名称"},
+            ],
+        },
+    ])
+    setup = _call(mcp_client, "apply_changes", {
+        "session_id": session["id"],
+        "ops": [
+            {"operation": "create", "target_kind": "dataset", "client_ref": "ds_snap", "fields": {"name": "ds_redis_df", "source_kind": "table", "connection_id": conn_id, "schema_name": "dw_snap", "table_name": "dws_cmp_redis_df"}},
+            {"operation": "create", "target_kind": "dataset", "client_ref": "ds_plain", "fields": {"name": "ds_plain_tbl", "source_kind": "table", "connection_id": conn_id, "schema_name": "dw_snap", "table_name": "dim_plain_varchar"}},
+        ],
+    })["structuredContent"]
+    assert setup["ok"] is True, setup
+    ids = {w["client_ref"]: w["target_id"] for w in setup["written"] if w.get("client_ref")}
+
+    rev = _call(mcp_client, "list_changes", {
+        "session_id": session["id"], "view": "review", "review_kind": "snapshot_date_candidate",
+    })["structuredContent"]
+    by_target = {item["target_id"]: item for item in rev["review_items"]}
+    assert ids["ds_plain"] not in by_target
+    assert by_target[ids["ds_snap"]]["basis"]["columns"] == [
+        {"name": "ds", "physical_type": "VARCHAR(255)", "comment": "", "basis": "键列中的文本日期"},
+        {"name": "biz_ymd", "physical_type": "INT", "comment": "统计日期 yyyymmdd", "basis": "注释指明日期"},
+        {"name": "updated_at", "physical_type": "DATETIME", "comment": "更新时间", "basis": "日期类型"},
+    ]
+
+
+def test_review_overview_counts_review_kind_filter_and_remaining(mcp_client):  # noqa: F811
+    """round5 #2: list_changes(view=review) returns counts_by_kind on first page, exact remaining
+    on every page, supports review_kind filtering, and rejects review_kind on view=changes."""
+    session = create_session(mcp_client)
+    conn_id = _seed_tables(mcp_client, "星港总览库", "doris", "dw_ov", [
+        {"name": "t_ord", "primary_key": ["ds", "order_id"], "columns": [
+            {"name": "ds", "type": "VARCHAR(16)", "comment": "日期"},
+            {"name": "order_id", "type": "VARCHAR(32)"},
+            {"name": "cust_id", "type": "VARCHAR(32)"},
+        ]},
+        {"name": "t_cust", "primary_key": ["cust_id"], "columns": [
+            {"name": "cust_id", "type": "VARCHAR(32)"},
+            {"name": "as_of", "type": "DATE"},
+        ]},
+    ])
+    setup = _call(mcp_client, "apply_changes", {
+        "session_id": session["id"],
+        "ops": [
+            {"operation": "create", "target_kind": "object_type", "client_ref": "ord", "fields": {"name": "ov_order"}},
+            {"operation": "create", "target_kind": "object_type", "client_ref": "cust", "fields": {"name": "ov_cust"}},
+            {"operation": "create", "target_kind": "dataset", "client_ref": "ds_ord", "fields": {"name": "ds_ov_ord", "source_kind": "table", "connection_id": conn_id, "schema_name": "dw_ov", "table_name": "t_ord"}},
+            {"operation": "create", "target_kind": "dataset", "client_ref": "ds_cust", "fields": {"name": "ds_ov_cust", "source_kind": "table", "connection_id": conn_id, "schema_name": "dw_ov", "table_name": "t_cust"}},
+            {"operation": "create", "target_kind": "mapping", "fields": {"type_id": {"client_ref": "ord"}, "binding_mode": "independent", "sources": [{"id": "main", "dataset_id": {"client_ref": "ds_ord"}, "key_columns": ["order_id"]}], "fields": {}}},
+            {"operation": "create", "target_kind": "mapping", "fields": {"type_id": {"client_ref": "cust"}, "binding_mode": "independent", "sources": [{"id": "main", "dataset_id": {"client_ref": "ds_cust"}, "key_columns": ["cust_id"]}], "fields": {}}},
+            {"operation": "create", "target_kind": "link_type", "fields": {"name": "ov_order_cust", "source_type_id": {"client_ref": "ord"}, "target_type_id": {"client_ref": "cust"}, "multiplicity": "many_to_one"}},
+        ],
+    })["structuredContent"]
+    assert setup["ok"] is True, setup
+
+    # Page 1 overview (limit=1): total=3, remaining=2, counts_by_kind present.
+    p1 = _call(mcp_client, "list_changes", {"session_id": session["id"], "view": "review", "limit": 1})["structuredContent"]
+    assert p1["total"] == 3
+    assert p1["remaining"] == 2
+    assert p1["counts_by_kind"] == {"link_join_candidate": 1, "snapshot_date_candidate": 2}
+    assert p1["next_cursor"] is not None
+
+    # Page 2: remaining=1, counts_by_kind omitted on subsequent pages.
+    p2 = _call(mcp_client, "list_changes", {"session_id": session["id"], "view": "review", "limit": 1, "cursor": p1["next_cursor"]})["structuredContent"]
+    assert p2["remaining"] == 1
+    assert "counts_by_kind" not in p2
+
+    # Filtered by review_kind="snapshot_date_candidate".
+    snaps = _call(mcp_client, "list_changes", {"session_id": session["id"], "view": "review", "review_kind": "snapshot_date_candidate", "limit": 1})["structuredContent"]
+    assert snaps["total"] == 2 and snaps["remaining"] == 1
+    assert snaps["counts_by_kind"] == {"snapshot_date_candidate": 2}
+    assert all(i["kind"] == "snapshot_date_candidate" for i in snaps["review_items"])
+    snaps_p2 = _call(mcp_client, "list_changes", {"session_id": session["id"], "view": "review", "review_kind": "snapshot_date_candidate", "limit": 1, "cursor": snaps["next_cursor"]})["structuredContent"]
+    assert snaps_p2["remaining"] == 0 and snaps_p2["next_cursor"] is None
+
+    # review_kind on view=changes is rejected.
+    bad = _call(mcp_client, "list_changes", {"session_id": session["id"], "view": "changes", "review_kind": "snapshot_date_candidate"})
+    assert bad["structuredContent"]["ok"] is False
+    assert bad["structuredContent"]["errors"][0]["path"] == "/review_kind"
+
+
+def test_link_verbalizes_multiplicity_cardinality_and_metric_time_field_fixes(mcp_client):  # noqa: F811
+    """round5 #3: Link verbalizes/multiplicity/cardinality and metric time_field validation errors
+    return actionable fix (and candidates where applicable) via the unified error structure."""
+    session = create_session(mcp_client)
+    conn_id = _seed_tables(mcp_client, "星港报错源", "doris", "dw_err", [
+        {"name": "fact_roll", "primary_key": ["ds", "id"], "columns": [
+            {"name": "ds", "type": "VARCHAR(16)", "comment": "日期"},
+            {"name": "id", "type": "VARCHAR(32)"},
+            {"name": "biz_date", "type": "DATE", "comment": "业务日期"},
+        ]},
+    ])
+    setup = _call(mcp_client, "apply_changes", {
+        "session_id": session["id"],
+        "ops": [
+            {"operation": "create", "target_kind": "object_type", "client_ref": "a", "fields": {"name": "err_ord"}},
+            {"operation": "create", "target_kind": "object_type", "client_ref": "b", "fields": {"name": "err_store"}},
+            {"operation": "create", "target_kind": "dataset", "client_ref": "ds", "fields": {"name": "ds_err_roll", "source_kind": "table", "connection_id": conn_id, "schema_name": "dw_err", "table_name": "fact_roll"}},
+        ],
+    })["structuredContent"]
+    assert setup["ok"] is True, setup
+    ids = {w["client_ref"]: w["target_id"] for w in setup["written"] if w.get("client_ref")}
+
+    # 1. Link with bare-string verbalizes + missing multiplicity + extra cardinality.
+    bad_link = _call(mcp_client, "apply_changes", {
+        "session_id": session["id"],
+        "ops": [{
+            "operation": "create",
+            "target_kind": "link_type",
+            "fields": {
+                "name": "ord_store",
+                "source_type_id": ids["a"],
+                "target_type_id": ids["b"],
+                "verbalizes": "门店拥有订单",
+                "cardinality": "many_to_one",
+            },
+        }],
+    })
+    sc = _assert_business_rejection(bad_link)
+    by_path = {e["path"]: e for e in sc["errors"]}
+    assert "{source}" in by_path["/ops/0/fields/verbalizes"]["fix"]
+    assert "many_to_one" in by_path["/ops/0/fields/multiplicity"]["candidates"]
+    assert "multiplicity" in by_path["/ops/0/fields/cardinality"]["fix"]
+    assert "many_to_one" in by_path["/ops/0/fields/cardinality"]["candidates"]
+
+    # 2. Link with verbalizes list missing placeholders -> still gives fix.
+    bad_verb = _call(mcp_client, "apply_changes", {
+        "session_id": session["id"],
+        "ops": [{
+            "operation": "create",
+            "target_kind": "link_type",
+            "fields": {
+                "name": "ord_store",
+                "source_type_id": ids["a"],
+                "target_type_id": ids["b"],
+                "multiplicity": "many_to_one",
+                "verbalizes": ["门店拥有订单"],
+            },
+        }],
+    })
+    sc = _assert_business_rejection(bad_verb)
+    assert sc["errors"][0]["path"] == "/ops/0/fields/verbalizes"
+    assert "{source}" in sc["errors"][0]["fix"] and "{target}" in sc["errors"][0]["fix"]
+
+    # 3. Metric time_field pointing to VARCHAR ds -> invalid_time_field with fix + date column candidates.
+    bad_tf = _call(mcp_client, "apply_changes", {
+        "session_id": session["id"],
+        "ops": [{
+            "operation": "create",
+            "target_kind": "metric",
+            "fields": {
+                "name": "roll_cnt",
+                "kind": "simple",
+                "dataset_id": ids["ds"],
+                "aggregation": "count",
+                "time_field": {"column": "ds"},
+            },
+        }],
+    })
+    sc = _assert_business_rejection(bad_tf, expected_code="invalid_time_field")
+    assert sc["errors"][0]["path"] == "/ops/0/fields/time_field/column"
+    assert "snapshot_date_column" in sc["errors"][0]["fix"]
+    assert sc["errors"][0]["candidates"] == ["biz_date"]

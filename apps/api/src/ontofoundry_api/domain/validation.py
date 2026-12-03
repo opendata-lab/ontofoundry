@@ -512,10 +512,24 @@ def _metric(draft, index, metrics, metric):
     _require(metric.dataset_id in index.datasets, "指标数据集不存在")
     if metric.time_field:
         kind = _column(index, metric.dataset_id, metric.time_field.column, path="time_field/column")
-        _require(
-            kind is None or kind in {ValueKind.DATE, ValueKind.DATETIME},
-            "指标时间字段必须是日期类",
-        )
+        if kind is not None and kind not in {ValueKind.DATE, ValueKind.DATETIME}:
+            ds = index.datasets.get(metric.dataset_id)
+            date_cols = [
+                c.name
+                for c in (ds.columns if ds else ())
+                if physical_value_kind(c.physical_type) in {ValueKind.DATE, ValueKind.DATETIME}
+            ][:10]
+            raise GraphValidationError(
+                f"指标时间字段必须是日期类（列 {metric.time_field.column} 为 {kind.value}）",
+                path="time_field/column",
+                code="invalid_time_field",
+                fix=(
+                    "请改用该数据集中的 date/datetime 列，或省略 time_field（文本/整数日期列只能作数据集 snapshot_date_column）"
+                    if date_cols
+                    else "该数据集无 date/datetime 列，请省略 time_field（文本/整数日期列只能作数据集 snapshot_date_column）"
+                ),
+                candidates=date_cols or None,
+            )
     if isinstance(metric, ExpressionMetric):
         resolve_metric_expression(draft, metric)
     else:

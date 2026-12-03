@@ -88,9 +88,21 @@ class _SessionToolInput(Strict):
     session_id: str = Field(min_length=1, max_length=64)
 
 
+ReviewKind = Literal[
+    "link_join_candidate",
+    "snapshot_date_candidate",
+    "physical_relationship",
+    "relationship_binding",
+]
+
+
 class ListChangesInput(_SessionToolInput):
     view: Literal["changes", "review"] = Field(
         default="changes", description="changes 查看未发布修改，review 查看本会话待核对项"
+    )
+    review_kind: ReviewKind | None = Field(
+        default=None,
+        description="仅用于 view=review：按待核对项类别筛选（link_join_candidate / snapshot_date_candidate / physical_relationship / relationship_binding）",
     )
     element_id: UUID | None = None
     actor_kind: Literal["human", "agent", "import"] | None = None
@@ -566,6 +578,12 @@ def _list_changes(
     ]
     if args.view == "review":
         return _list_review_items(db, ctx, args, settings, cursor_context)
+    if args.review_kind is not None:
+        raise _field_error(
+            "review_kind 筛选仅用于 review 视图",
+            code="INVALID_ARGUMENTS",
+            path="/review_kind",
+        )
     after_id: str | None = None
     if args.cursor is not None:
         _, section = _decode_cursor(settings, args.cursor, cursor_context)
@@ -669,19 +687,32 @@ def _list_review_items(db, ctx, args, settings, cursor_context):
                 for cand in item.get("candidates", ())
             )
         ]
+    if args.review_kind is not None:
+        items = [item for item in items if item["kind"] == args.review_kind]
+    counts_by_kind: dict[str, int] = {}
+    for item in items:
+        counts_by_kind[item["kind"]] = counts_by_kind.get(item["kind"], 0) + 1
+
+    def _build_review_envelope(page: list[Any], next_cursor: str | None) -> dict[str, Any]:
+        envelope: dict[str, Any] = {
+            "session_id": ctx.session.id,
+            "workspace_id": ctx.workspace_id,
+            "total": len(items),
+            "remaining": max(0, len(items) - (offset + len(page))),
+            "review_items": page,
+            "next_cursor": next_cursor,
+        }
+        if offset == 0:
+            envelope["counts_by_kind"] = counts_by_kind
+        return envelope
+
     return _paginate_items(
         items,
         offset=offset,
         limit=args.limit,
         settings=settings,
         cursor_context=cursor_context,
-        build_envelope=lambda page, next_cursor: {
-            "session_id": ctx.session.id,
-            "workspace_id": ctx.workspace_id,
-            "total": len(items),
-            "review_items": page,
-            "next_cursor": next_cursor,
-        },
+        build_envelope=_build_review_envelope,
     )
 
 

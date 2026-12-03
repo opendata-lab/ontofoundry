@@ -822,6 +822,29 @@ def _validate_container_shapes(kind: str, value: dict[str, Any]) -> bool:
     return needs_join_inference
 
 
+def _element_validation_fix(target_kind: str, path: str) -> dict[str, Any]:
+    if target_kind == "link_type":
+        if path == "multiplicity":
+            return {
+                "fix": "请填写 multiplicity，合法值：one_to_one / many_to_one / many_to_many（一对多从多端建 many_to_one）",
+                "candidates": ["one_to_one", "many_to_one", "many_to_many"],
+            }
+        if path == "cardinality":
+            return {
+                "fix": "关系基数字段名是 multiplicity（不是 cardinality），合法值：one_to_one / many_to_one / many_to_many",
+                "candidates": ["one_to_one", "many_to_one", "many_to_many"],
+            }
+        if path == "verbalizes" or path.startswith("verbalizes/"):
+            return {
+                "fix": 'verbalizes 必须是字符串数组，且每条须同时包含 {source} 和 {target} 占位符，例如 ["{source}属于{target}"]；不需要时可省略',
+            }
+    if target_kind == "metric" and (path == "time_field" or path.startswith("time_field/")):
+        return {
+            "fix": 'time_field 必须是列引用对象 {"column": "日期列名"}（同数据集可省略 dataset_id），且目标列须为 date/datetime；无日期列时可省略',
+        }
+    return {}
+
+
 def _parse_ops(
     ops: list[DraftChangeOp | dict[str, Any]],
     existing: dict[str, tuple[str, dict[str, Any]]],
@@ -1027,15 +1050,18 @@ def _parse_ops(
                 ServiceError(str(exc), code=exc.code, status_code=422), n, path="evidence"
             ) from exc
         except ValidationError as exc:
-            details = [
-                {
-                    "path": "/".join(_clean_pydantic_loc(err["loc"], after, str(err.get("type") or ""))),
-                    "op_index": n,
-                    "scope": "fields",
-                    "message": err["msg"],
-                }
-                for err in exc.errors()[:10]
-            ]
+            details = []
+            for err in exc.errors()[:10]:
+                err_path = "/".join(_clean_pydantic_loc(err["loc"], after, str(err.get("type") or "")))
+                details.append(
+                    {
+                        "path": err_path,
+                        "op_index": n,
+                        "scope": "fields",
+                        "message": err["msg"],
+                        **_element_validation_fix(op.target_kind, err_path),
+                    }
+                )
             raise ServiceError(
                 f"元素校验失败：{exc}",
                 code="VALIDATION_FAILED",

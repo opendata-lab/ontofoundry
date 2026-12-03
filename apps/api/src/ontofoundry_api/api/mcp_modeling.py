@@ -104,10 +104,11 @@ TOOLS = {
         "查看未发布修改",
         "默认 view=changes，列出当前草稿相对发布基线的未发布差异（含暂存实例、前后值、"
         "字段差异、最近修改人及撤销依赖），可按 element_id、actor_kind 或 actor_id 筛选。"
-        "view=review 返回本会话的 review_items（待核对项），对所有会话优先给出未配置 data_join 的已有关系连接候选"
-        "（link_join_candidate，含映射数据集 UUID、两端有序列、端点键、依据及缺项），以及未补全的导入物理关联、"
-        "关系绑定和同步表快照日期候选，可按 element_id 筛选；补全后自动消失，写入时重校验。"
-        "两种视图均用 next_cursor 分页续读",
+        "view=review 返回本会话的 review_items（待核对项），首屏附 counts_by_kind（各类计数）、total 与 remaining（剩余未读数），"
+        "支持 review_kind 按类筛选（link_join_candidate / snapshot_date_candidate / physical_relationship / relationship_binding）"
+        "及 element_id 筛选；对所有会话优先给出未配置 data_join 的已有关系连接候选，以及未补全的导入缺口与同步表快照日期候选"
+        "（含日期类型与有键列/注释依据的文本/整数日期列，附 basis）；补全后自动消失，写入时重校验。"
+        "未读完时返回 remaining 与 next_cursor，两种视图均用 next_cursor 分页续读",
         read_only=True,
         destructive=False,
     ),
