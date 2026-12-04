@@ -80,6 +80,40 @@ def _principal(user: UserRecord, request: Request) -> Principal:
     )
 
 
+def principal_for_user(
+    user: UserRecord,
+    request: Request,
+    *,
+    service_token_id: str | None = None,
+    service_workspace_id: str | None = None,
+    scopes: frozenset[str] = frozenset(),
+) -> Principal:
+    """Build a Principal for a known user under the current request's auth config."""
+    return replace(
+        _principal(user, request),
+        service_token_id=service_token_id,
+        service_workspace_id=service_workspace_id,
+        scopes=scopes,
+    )
+
+
+def require_modeling_mcp_token(request: Request) -> None:
+    """Authenticate requests to the dedicated modeling MCP endpoint (MM-05)."""
+    expected = _settings(request).modeling_mcp_token
+    if not expected:
+        raise HTTPException(
+            status_code=503,
+            detail="未配置建模 MCP 令牌（ONTOFOUNDRY_MODELING_MCP_TOKEN）",
+        )
+    scheme, _, token = request.headers.get("authorization", "").partition(" ")
+    if (
+        scheme.lower() != "bearer"
+        or not token
+        or not hmac.compare_digest(token.encode(), expected.encode())
+    ):
+        raise HTTPException(status_code=401, detail="建模 MCP 令牌无效")
+
+
 def current_principal(
     request: Request,
     session: Session = Depends(get_db),
@@ -157,39 +191,6 @@ def safe_return_to(value: str) -> str:
     )
 
 
-def _run_principal(
-    request: Request, session: Session, token: str, workspace_id: str | None
-) -> Principal:
-    from ontofoundry_api.db_models import ModelingSessionRecord
-    from ontofoundry_api.services.run_credentials import verify
-    from ontofoundry_api.services.run_status import ACTIVE_RUN_STATUSES
-
-    grant = verify(_settings(request).session_secret, token)
-    item = session.get(ModelingSessionRecord, grant.session_id) if grant else None
-    if (
-        grant is None
-        or item is None
-        or item.workspace_id != grant.workspace_id
-        or grant.workspace_id != workspace_id
-        or item.dataagent_run_token != grant.run_token
-        or item.task_status not in ACTIVE_RUN_STATUSES
-        or not __import__(
-            "ontofoundry_api.services.access", fromlist=["can_read_workspace"]
-        ).can_read_workspace(session, grant.workspace_id, grant.user_id)
-    ):
-        raise HTTPException(401, "建模运行凭据无效、已失效或不属于当前空间")
-    user = session.get(UserRecord, grant.user_id)
-    if not user:
-        raise HTTPException(401, "运行发起用户不存在")
-    return replace(
-        _principal(user, request),
-        service_token_id=f"run:{grant.run_token}",
-        service_workspace_id=grant.workspace_id,
-        scopes=frozenset(["ontology:read", "instances:read", "mappings:read"]),
-        pinned_version_id=grant.version_id or "",
-    )
-
-
 # Read scopes granted to the deployment's fixed MCP token.
 STATIC_SCOPES = frozenset(["ontology:read", "mappings:read", "instances:read"])
 
@@ -222,20 +223,17 @@ def _ontology_principal(
     session: Session,
     *,
     workspace_id: str | None,
-    allow_run: bool = False,
 ) -> Principal:
     authorization = request.headers.get("authorization", "")
     if authorization:
         scheme, _, token = authorization.partition(" ")
-        if token.startswith("ofrun."):
-            # Run credentials are for MCP and run-scoped proposal checks only.
-            if not allow_run or scheme.lower() != "bearer":
-                raise HTTPException(401, "建模运行凭据只能用于本体 MCP")
-            return _run_principal(request, session, token, workspace_id)
+        modeling = _settings(request).modeling_mcp_token
+        if modeling and hmac.compare_digest(token.encode(), modeling.encode()):
+            raise HTTPException(401, "建模 MCP 令牌不能用于只读本体接口")
         static = _settings(request).mcp_token
         if static and scheme.lower() == "bearer" and hmac.compare_digest(token.encode(), static.encode()):
             return _static_principal(session, workspace_id, request)
-        # Only the deployment's fixed token and modeling run credentials are accepted.
+        # Only the deployment's fixed read-only MCP token is accepted here.
         raise HTTPException(401, "本体令牌无效")
     return current_principal(request, session)
 
@@ -249,7 +247,7 @@ def ontology_principal(request: Request, session: Session = Depends(get_db)) -> 
 
 
 def mcp_principal(request: Request, session: Session = Depends(get_db)) -> Principal:
-    principal = _ontology_principal(request, session, workspace_id=request.path_params.get("workspace_id"), allow_run=True)
+    principal = _ontology_principal(request, session, workspace_id=request.path_params.get("workspace_id"))
     from ontofoundry_api.services.access import require_read
 
     require_read(session, request.path_params["workspace_id"], principal)

@@ -86,27 +86,52 @@ def _column_issues(index, dataset_id, label: str, used=()) -> list[str]:
     return found
 
 
-def definition_issues(draft: CoreDraft, changes: list[Change]) -> list[str]:
-    """AC-04: a touched object that has a table is fully bound; AC-10: columns
-    used by accepted metrics can be verified."""
+def definition_issue_entries(draft: CoreDraft, changes: list[Change]) -> list[dict[str, str]]:
+    """Structured completeness issues for touched definitions (MM-02)."""
     index = draft_index(draft)
-    issues: list[str] = []
+    entries: list[dict[str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    def add(target_kind: str, target_id: str, code: str, message: str) -> None:
+        key = (target_kind, target_id, message)
+        if key not in seen:
+            seen.add(key)
+            entries.append(
+                {
+                    "target_kind": target_kind,
+                    "target_id": target_id,
+                    "code": code,
+                    "message": message,
+                    "category": "completeness",
+                }
+            )
+
     for type_id in sorted(_touched_types(draft, changes), key=str):
         binding = resolve_binding(draft, type_id)
         if not binding.mappings:
             continue  # no table: document-only objects and virtual parents
         obj = index.objects[type_id]
         if binding.main is None or any(not s.key_columns for s in binding.sources.values()):
-            issues.append(f"{_label(obj)}：来源逻辑键待补全")
+            add("object_type", str(type_id), "LOGICAL_KEY_MISSING", f"{_label(obj)}：来源逻辑键待补全")
         for prop in index.effective_properties(type_id):
             if prop.name not in binding.fields:
-                issues.append(f"{_label(obj)}：属性 {_label(prop)}（{prop.name}）未绑定")
+                add(
+                    "property",
+                    str(prop.id),
+                    "PROPERTY_UNBOUND",
+                    f"{_label(obj)}：属性 {_label(prop)}（{prop.name}）未绑定",
+                )
         used, _ = _used_columns(draft, binding)
-        datasets = {str(s.dataset_id): used.get(source_id, ()) for source_id, s in binding.sources.items()}
+        datasets = {
+            str(s.dataset_id): used.get(source_id, ()) for source_id, s in binding.sources.items()
+        }
         for join in binding.link_bindings.values():  # relation tables read through this binding
-            datasets.update({d: () for d in _dataset_ids(join.model_dump(mode="json")) if d not in datasets})
+            datasets.update(
+                {d: () for d in _dataset_ids(join.model_dump(mode="json")) if d not in datasets}
+            )
         for dataset_id, columns in datasets.items():
-            issues.extend(_column_issues(index, dataset_id, _label(obj), columns))
+            for message in _column_issues(index, dataset_id, _label(obj), columns):
+                add("object_type", str(type_id), "DATASET_COLUMNS_INVALID", message)
     metrics = {str(m.id): m.model_dump(mode="json") for m in draft.metrics}
     for change in changes:
         if change.after is None or change.kind not in ("metric", "link_type"):
@@ -120,8 +145,15 @@ def definition_issues(draft: CoreDraft, changes: list[Change]) -> list[str]:
         label = change.after.get("display_name") or change.after.get("name")
         what = "指标" if change.kind == "metric" else "关系"
         for dataset_id in sorted(found):
-            issues.extend(_column_issues(index, dataset_id, f"{what} {label}"))
-    return list(dict.fromkeys(issues))
+            for message in _column_issues(index, dataset_id, f"{what} {label}"):
+                add(change.kind, change.target_id, "DATASET_COLUMNS_INVALID", message)
+    return entries
+
+
+def definition_issues(draft: CoreDraft, changes: list[Change]) -> list[str]:
+    """AC-04: a touched object that has a table is fully bound; AC-10: columns
+    used by accepted metrics can be verified."""
+    return list(dict.fromkeys(entry["message"] for entry in definition_issue_entries(draft, changes)))
 
 
 def _dataset_ids(value) -> set[str]:
@@ -173,3 +205,70 @@ def link_count_issues(draft: CoreDraft, objects: dict, links: list[dict], change
                     f"已被 {title(other['source_id'])} 连接"
                 )
     return list(dict.fromkeys(issues))
+
+
+def instance_accept_checks(
+    draft: CoreDraft,
+    objects: dict[str, dict],
+    links: list[dict],
+    target_object_ids: set[str],
+    target_link_ids: set[str],
+) -> tuple[list[dict[str, str]], list[str]]:
+    """Run former accept-time instance checks: strict value types, multiplicity,
+    and executable constraint rules (MM-02).
+
+    Returns ``(issues, notices)`` where ``notices`` are rules that could not be
+    evaluated (non-blocking warnings)."""
+    from ontofoundry_api.domain.instance_display import document_display_text
+    from ontofoundry_api.domain.instances import instance_value_errors
+    from ontofoundry_api.domain.models import OntologyDraft
+    from ontofoundry_api.domain.rule_evaluation import (
+        check_instance_rules,
+        unchecked_message,
+        violation_message,
+    )
+
+    model = (
+        draft
+        if isinstance(draft, OntologyDraft)
+        else OntologyDraft.model_validate(draft.model_dump(mode="json"))
+    )
+    index = draft_index(model)
+    entries: list[dict[str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
+    notices: list[str] = []
+
+    def add(target_kind: str, target_id: str, code: str, message: str) -> None:
+        key = (target_kind, target_id, message)
+        if key not in seen:
+            seen.add(key)
+            entries.append(
+                {
+                    "target_kind": target_kind,
+                    "target_id": target_id,
+                    "code": code,
+                    "message": message,
+                    "category": "instance",
+                }
+            )
+
+    for obj_id in sorted(target_object_ids & objects.keys()):
+        obj = MaterialObject.model_validate(objects[obj_id])
+        for message in instance_value_errors(model, obj, strict=True):
+            add("material_object", obj_id, "INSTANCE_VALUE_INVALID", message)
+        owner = index.objects.get(obj.type_id)
+        if owner is not None:
+            where = f"{_label(owner)}「{document_display_text(model, obj)}」"
+            for outcome in check_instance_rules(model, UUID(str(obj.type_id)), obj.values):
+                if outcome.passed is False:
+                    add("material_object", obj_id, "RULE_VIOLATION", violation_message(where, outcome))
+                elif outcome.passed is None:
+                    notice = unchecked_message(outcome)
+                    if notice not in notices:
+                        notices.append(notice)
+
+    for link_id in sorted(target_link_ids):
+        for message in link_count_issues(model, objects, links, {link_id}):
+            add("material_link", link_id, "LINK_MULTIPLICITY_VIOLATION", message)
+
+    return entries, notices

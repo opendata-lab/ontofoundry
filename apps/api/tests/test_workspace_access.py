@@ -26,7 +26,6 @@ from ontofoundry_api.api.auth import (
 from ontofoundry_api.db_models import (
     MetadataSyncJobRecord,
     ModelingSessionRecord,
-    ProposalBatchRecord,
     UserRecord,
     WorkspaceMemberRecord,
     WorkspaceRecord,
@@ -47,8 +46,9 @@ READS = [
     ("GET", W + "/capabilities"), ("GET", W + "/versions/{version_id}/presentation"),
     ("GET", W + "/version-comparison"), ("GET", W + "/sessions"), ("GET", S),
     ("GET", S + "/instances"), ("GET", S + "/instance-baseline"),
-    ("GET", S + "/proposal-batches"), ("GET", S + "/proposal-batches/{batch_id}"),
     ("GET", S + "/change-events"),
+    ("GET", S + "/unpublished-changes"),
+    ("GET", S + "/publish-issues"),
     ("GET", A), ("GET", A + "/events"),
     ("GET", A + "/files/{rel_path:path}"), ("GET", W + "/instances"),
     ("GET", W + "/instances/{kind}/{instance_id}/history"),
@@ -69,7 +69,6 @@ READS = [
     ("POST", W + "/mapping-preview"), ("POST", W + "/datasets/validate"),
     ("POST", W + "/datasets/preview"),
     ("POST", "/api/v1/workspaces/{workspace_id}/metrics/preview"),
-    ("POST", S + "/validate"),
     ("POST", S + "/publish-preview"),
 ]
 MANAGE = [("GET", W + "/feedback"), ("GET", W + "/members"), ("GET", W + "/users/search"),
@@ -80,9 +79,8 @@ MANAGE = [("GET", W + "/feedback"), ("GET", W + "/members"), ("GET", W + "/users
 # and material deletion (design UM-08).
 MANAGE_WRITES = [("POST", W + "/connections"), ("PATCH", W + "/connections/{connection_id}"),
                  ("DELETE", W + "/connections/{connection_id}"), ("DELETE", W + "/materials/{material_id}")]
-# The run endpoint uses a separately signed write credential; no browser session
-# can submit through it. GET MCP is a protocol-level 405, not a data read.
-SPECIAL = [("POST", S + "/proposals"), ("POST", S + "/no-change"), ("GET", ONTOLOGY_ROOT + "/mcp")]
+# GET MCP is a protocol-level 405, not a data read.
+SPECIAL = [("GET", ONTOLOGY_ROOT + "/mcp")]
 
 
 def route_key(route):
@@ -110,20 +108,18 @@ def matrix(client, monkeypatch):
     export = client.get(f"/api/v1/workspaces/{wid}/exports/ontofoundry-core-1?version_id={version}").json()
     raw = client.get(export["download_url"]).content
     imported = client.post(f"/api/v1/workspaces/{wid}/imports/ontofoundry-core-1?name=fiction.json", content=raw).json()
-    bid, job, uid = str(uuid4()), str(uuid4()), str(uuid4())
+    job, uid = str(uuid4()), str(uuid4())
     with client.app.state.session_factory() as db:
         db.add(UserRecord(id=uid, username="fiction-visitor", display_name="虚构访客"))
         db.add(MetadataSyncJobRecord(id=job, workspace_id=wid, connection_id=DEMO_CONNECTION_ID, scope="all", state="succeeded", schema_name="public", created_by=DEV_USER_ID))
-        db.add(ProposalBatchRecord(id=bid, workspace_id=wid, session_id=session["id"], run_token="fiction-run", schema_version="ontofoundry.proposals/v1", base_version_id=version, base_version_sha256="a" * 64, source_session_revision=1, source_draft_sha256="b" * 64, material_manifest_json=[], producer_json={}, result_sha256="c" * 64, status="available"))
         item = db.get(ModelingSessionRecord, session["id"])
         item.dataagent_topic_id = "fiction-topic"
-        item.dataagent_task_id = "fiction-task"
-        # The terminal task avoids triggering background reconciliation writes.
-        item.task_status = "idle"
         db.commit()
     client.app.state.settings.dataagent_base_url = "http://agent.invalid"
 
     class Agent:
+        async def topic(self, *args):
+            return {"topic_id": "fiction-topic", "current_task_id": "fiction-task", "current_task_status": "finished"}
         async def messages(self, *args):
             return []
         async def task(self, *args):
@@ -159,9 +155,9 @@ def matrix(client, monkeypatch):
     ref = objects[0]["ref"]
     ids = dict(workspace_id=wid, connection_id=DEMO_CONNECTION_ID, version_id=version,
                session_id=session["id"], material_id=material["id"], import_id=imported["import_id"],
-               adapter_id="ontofoundry-core-1", content_sha256=export["content_sha256"], batch_id=bid,
+               adapter_id="ontofoundry-core-1", content_sha256=export["content_sha256"],
                job_id=job, type_id=draft["object_types"][0]["id"], instance_id=instance["target_id"],
-               kind="material_object", ref=ref, member_id=99999, user_id=uid, proposal_id=str(uuid4()))
+               kind="material_object", ref=ref, member_id=99999, user_id=uid, event_id=str(uuid4()))
     yield dict(client=client, ids=ids, draft=draft, session=session, uid=uid)
     source.dispose()
 
@@ -374,8 +370,14 @@ def test_removed_routes_and_prefixes_have_no_forwarding_routes(client):
         C + "/assets/refresh", C + "/table-material", S + "/preview",
         W + "/runs/{run_token}/proposals",
         S + "/proposal-items/{proposal_id}/revision",
+        S + "/proposals",
+        S + "/no-change",
+        S + "/proposal-batches",
+        S + "/proposal-batches/{batch_id}",
+        S + "/proposal-decisions",
+        S + "/validate",
     ):
         assert path not in paths
     assert "/api/v1/mcp" in paths
     assert "/api/v1/mcp/workspaces" in paths
-    assert "post" in paths[S + "/proposals"]
+    assert "/api/v1/mcp/modeling" in paths

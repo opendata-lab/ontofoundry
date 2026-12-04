@@ -6,7 +6,6 @@ import type {
   ImportSource,
   ImportConfirm,
   ImportConfirmed,
-  ImportCompletionRequest,
   Assets,
   TableRows,
   OntologySearchKind,
@@ -17,23 +16,18 @@ import type {
   DataConnection,
   ConnectionReference,
   DataTable,
-  Decision,
-  DecisionResult,
   Draft,
   Presentation,
   SessionElementSave,
   SessionElementSaveImpact,
   SessionElementSavePreview,
   SessionElementSaveResult,
-  SessionSettingsPatch,
-  FactProposalRevision,
   ISODate,
   InstanceDetail,
   InstanceEnvelope,
   InstanceList,
   InstanceNeighborhood,
   Items,
-  SessionMode,
   MappingPreview,
   MappingPreviewRequest,
   Material,
@@ -42,12 +36,14 @@ import type {
   MetricPreview,
   MetricPreviewRequest,
   ModelingSession,
-  RegisteredTable,
   ModelingSessionSummary,
   NeighborhoodRequest,
-  ProposalBatch,
-  ProposalBatchDetail,
+  ChangeActorKind,
   ChangeEventPage,
+  UnpublishedChangesPage,
+  UndoBlocker,
+  UndoChangeResult,
+  PublishIssues,
   PublishPreview,
   PublishResult,
   Resolution,
@@ -69,7 +65,6 @@ import type {
   UpdateWorkspaceRequest,
   WorkspaceRole,
   ValidationIssue,
-  ValidationReport,
   VersionSummary,
   Workspace,
   WorkspaceOverview,
@@ -89,11 +84,11 @@ type ErrorBody = {
   error?: {
     code?: string;
     message?: string;
-    items?: { proposal_id: string; reason: string }[];
     conflicts?: MergeConflict[];
     references?: { name: string; field: string }[] | string[] | ConnectionReference[];
     current_version_id?: string | null;
     errors?: ValidationIssue[];
+    blockers?: UndoBlocker[];
   };
   detail?: unknown;
 };
@@ -102,13 +97,13 @@ export class ApiError extends Error {
   status: number;
   code: string;
   detail: unknown;
-  /** Per-item reasons, e.g. which proposals were stale (body.error.items). */
-  items: { proposal_id: string; reason: string }[];
   conflicts: MergeConflict[];
   currentVersionId: string | null;
   references: { name: string; field: string }[] | string[] | ConnectionReference[];
   /** Core validation errors with element locations (body.error.errors). */
   errors: ValidationIssue[];
+  /** Blocking elements preventing an undo (body.error.blockers). */
+  blockers: UndoBlocker[];
 
   constructor(
     message: string,
@@ -122,11 +117,11 @@ export class ApiError extends Error {
     this.status = status;
     this.code = code;
     this.detail = detail;
-    this.items = error?.items ?? [];
     this.conflicts = error?.conflicts ?? [];
     this.references = error?.references ?? [];
     this.currentVersionId = error?.current_version_id ?? null;
     this.errors = error?.errors ?? [];
+    this.blockers = error?.blockers ?? [];
   }
 }
 
@@ -399,21 +394,28 @@ export function definitionsOnly(draft: Draft) {
 
 export const modelingApi = {
   sessions: (id: string) => workspaceRequest<Items<ModelingSessionSummary>>(id, "/sessions"),
-  create: (id: string, title = "新的建模会话", mode: SessionMode = "model") =>
-    workspaceRequest<ModelingSession>(id, "/sessions", { title, mode }).then(withSessionInstances),
+  create: (id: string, title = "新的建模会话") =>
+    workspaceRequest<ModelingSession>(id, "/sessions", { title }).then(withSessionInstances),
   get: (id: string, sid: string) => workspaceRequest<ModelingSession>(id, "/sessions/" + sid).then(withSessionInstances),
   /** Gets or creates the current user's personal modeling session in this workspace. */
   personal: (id: string) => workspaceRequest<ModelingSession>(id, "/sessions/personal").then(withSessionInstances),
-  /** Updates session settings via PATCH; definitions are never written here. */
-  updateSettings: (
-    session: Pick<ModelingSession, "id" | "workspace_id" | "revision">,
-    settings: Omit<SessionSettingsPatch, "revision">,
-  ) =>
-    request<ModelingSession>(sessionPath(session), json("PATCH", { revision: session.revision, ...settings })).then(withSessionInstances),
   /** Abandons a session: drops its staged instances; published content is untouched. */
   abandon: (s: Pick<ModelingSession, "id" | "workspace_id">) =>
     request<{ session_id: string; abandoned_at: string; abandoned_by: string }>(sessionPath(s) + "/abandon", json("POST", {})),
-  validate: (s: ModelingSession) => request<ValidationReport>(sessionPath(s) + "/validate", json("POST", {})),
+  unpublishedChanges: (
+    s: Pick<ModelingSession, "id" | "workspace_id">,
+    params?: { target_id?: string; actor_id?: string; actor_kind?: ChangeActorKind; limit?: number; cursor?: string },
+  ) => request<UnpublishedChangesPage>(sessionPath(s) + "/unpublished-changes" + query({ ...params })),
+  undoUnpublishedChange: (
+    s: Pick<ModelingSession, "id" | "workspace_id" | "revision">,
+    eventId: string,
+  ) =>
+    request<UndoChangeResult>(
+      `${sessionPath(s)}/unpublished-changes/${encodeURIComponent(eventId)}/undo`,
+      json("POST", { expected_session_revision: s.revision }),
+    ).then(sessionWithInstances),
+  publishIssues: (s: Pick<ModelingSession, "id" | "workspace_id">) =>
+    request<PublishIssues>(sessionPath(s) + "/publish-issues"),
   snapshot: async (id: string, versionId?: string | null): Promise<Draft> => {
     const current = await api.workspace(id);
     const fixed = versionId ?? current.version_id;
@@ -456,10 +458,10 @@ export const modelingApi = {
     workspaceRequest<Material>(id, `/materials/${materialId}/archive`, {}),
   restoreMaterial: (id: string, materialId: string) =>
     workspaceRequest<Material>(id, `/materials/${materialId}/restore`, {}),
-  upload: (id: string, file: File) =>
+  upload: (id: string, file: File, signal?: AbortSignal) =>
     request<Material>(
       "/api/v1/workspaces/" + id + "/materials?name=" + encodeURIComponent(file.name),
-      { method: "POST", body: file },
+      { method: "POST", body: file, signal },
     ),
   capabilities: (id: string) => workspaceRequest<Capabilities>(id, "/capabilities"),
 };
@@ -518,31 +520,6 @@ export const instancesApi = {
 };
 
 export const proposalsApi = {
-  reviseContent: (workspaceId: string, sessionId: string, proposalId: string, fields: Record<string, unknown>, revision: number) => workspaceRequest<{ proposal_id: string; session_revision: number }>(workspaceId, `/sessions/${sessionId}/proposals/${proposalId}/after`, { fields, expected_session_revision: revision }, "PATCH"),
-  reviseDataset: (workspaceId: string, sessionId: string, proposalId: string, dataset: Dataset, revision: number) => workspaceRequest<{ proposal_id: string; session_revision: number }>(workspaceId, `/sessions/${sessionId}/proposals/${proposalId}/dataset`, { dataset, expected_session_revision: revision }, "PUT"),
-  batches: (s: Pick<ModelingSession, "id" | "workspace_id">, params?: { limit?: number; cursor?: string }) =>
-    request<Items<ProposalBatch> & { next_cursor: string | null }>(
-      sessionPath(s) + "/proposal-batches" + query({ ...params }),
-    ),
-  batch: (s: Pick<ModelingSession, "id" | "workspace_id">, batchId: string) =>
-    request<ProposalBatchDetail>(sessionPath(s) + "/proposal-batches/" + batchId),
-  /** partial: accept what passes; refused proposals come back pending with their reason. */
-  decide: (s: ModelingSession, decisions: Decision[], idempotencyKey: string, partial = false) =>
-    request<DecisionResult>(
-      sessionPath(s) + "/proposal-decisions",
-      json("POST", {
-        idempotency_key: idempotencyKey,
-        expected_session_revision: s.revision,
-        decisions,
-        ...(partial ? { partial: true } : {}),
-      }),
-    ).then(sessionWithInstances),
-  /** Turns a pending duplicate-fact create into an update of an existing fact. */
-  reviseFact: (s: ModelingSession, proposalId: string, payload: FactProposalRevision) =>
-    request<ProposalBatchDetail>(
-      sessionPath(s) + "/proposals/" + proposalId + "/fact-revision",
-      json("POST", payload),
-    ),
   changeEvents: (
     workspaceId: string,
     sessionId: string,
@@ -594,8 +571,6 @@ export const importApi = {
   get: (workspaceId: string, source: ImportSource) => request<ImportPreview>(importPath(workspaceId, source.adapter, source.report_id)),
   confirm: (workspaceId: string, adapter: string, importId: string, body: ImportConfirm) =>
     request<ImportConfirmed>(`${importPath(workspaceId, adapter, importId)}/confirm`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
-  complete: (workspaceId: string, source: ImportSource, body: ImportCompletionRequest) =>
-    request<ImportConfirmed>(`${importPath(workspaceId, source.adapter, source.report_id)}/completions`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
 };
 
 export const exportApi = {
@@ -605,8 +580,6 @@ export const exportApi = {
 
 
 export const datasetApi = {
-  registeredTables: (id: string, sessionId?: string) =>
-    workspaceRequest<Items<RegisteredTable>>(id, "/registered-tables" + query({ session_id: sessionId })),
   validate: (id: string, dataset: Dataset, revision?: number | null) => workspaceRequest<DatasetCheckResult>(id, "/datasets/validate", { dataset, expected_session_revision: revision ?? null }),
   preview: (id: string, dataset: Dataset) => workspaceRequest<DatasetPreview>(id, "/datasets/preview", { dataset }),
 };

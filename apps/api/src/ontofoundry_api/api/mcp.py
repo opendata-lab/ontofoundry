@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, Request
 from sqlalchemy.orm import Session
 
 from ontofoundry_api.api.auth import Principal, mcp_principal
-from ontofoundry_api.api.mcp_rpc import execute_tool, handle_rpc
+from ontofoundry_api.api.mcp_rpc import ToolSpec, execute_tool, handle_rpc
 from ontofoundry_api.contracts.read_models import OntologyKind
 from ontofoundry_api.database import get_db
 from ontofoundry_api.services.access import require_read
@@ -18,11 +18,11 @@ INSTRUCTIONS = (
     "写提案以 definition 和本轮 proposal Schema 为准。"
 )
 TOOLS = {
-    "search_ontology": ("搜索本体", f"按问题中的名称、英文标识、同义词和描述检索核心语义，按相关程度排序；expand 默认 true，只扩展一层关系并用 match.via 标明来源；返回 retrieval 与未覆盖原文 unmatched_terms；kinds 在扩展排序后过滤，可选 {_SEARCH_KINDS_TEXT}；limit/cursor 分页，空间与版本由令牌绑定"),
-    "get_ontology": ("查询本体", "读取核心定义、继承及授权物理投影；对象类型附带适用动作摘要，动作仅定义不执行（含参数与效果），数据集含来源方式、表位置或 SQL、列和被引用元素，值类型含基础类型、约束和使用属性"),
-    "search_objects": ("搜索事实", "按事实 UUID 分页搜索已接受的文档事实"),
-    "resolve_entity": ("解析实体", "把实体提及解析到指定实体类型（UUID）的实例：业务标识或名称精确、名称包含三级判定，返回 MATCHED／AMBIGUOUS／NOT_FOUND 与候选；AMBIGUOUS 必须追问，不得任选"),
-    "get_object": ("查看事实", "读取文档事实、证据与直接邻接"),
+    "search_ontology": ToolSpec("搜索本体", f"按问题中的名称、英文标识、同义词和描述检索核心语义，按相关程度排序；expand 默认 true，只扩展一层关系并用 match.via 标明来源；返回 retrieval 与未覆盖原文 unmatched_terms；kinds 在扩展排序后过滤，可选 {_SEARCH_KINDS_TEXT}；limit/cursor 分页，空间与版本由令牌绑定"),
+    "get_ontology": ToolSpec("查询本体", "读取核心定义、继承及授权物理投影；对象类型附带适用动作摘要，动作仅定义不执行（含参数与效果），数据集含来源方式、表位置或 SQL、列和被引用元素，值类型含基础类型、约束和使用属性"),
+    "search_objects": ToolSpec("搜索事实", "按事实 UUID 分页搜索已接受的文档事实"),
+    "resolve_entity": ToolSpec("解析实体", "把实体提及解析到指定实体类型（UUID）的实例：业务标识或名称精确、名称包含三级判定，返回 MATCHED／AMBIGUOUS／NOT_FOUND 与候选；AMBIGUOUS 必须追问，不得任选"),
+    "get_object": ToolSpec("查看事实", "读取文档事实、证据与直接邻接"),
 }
 
 

@@ -1,20 +1,22 @@
 """Four read-only ontology tools with authorization-bound segmented pagination."""
 
 import json
+from collections import defaultdict
+from collections.abc import Sequence
 from copy import deepcopy
 from typing import Literal
 from uuid import UUID
 
 from pydantic import Field
 
-from ontofoundry_api.contracts.read_models import (
-    OntologyKind as Kind,
-    OntologySearchRequest,
-)
+from ontofoundry_api.contracts.read_models import OntologyKind as Kind
+from ontofoundry_api.contracts.read_models import OntologySearchRequest
 from ontofoundry_api.domain.bindings import resolve_binding
-from ontofoundry_api.domain.core import CoreDraft, Strict
+from ontofoundry_api.domain.core import CoreDraft, MaterialLink, MaterialObject, Strict
+from ontofoundry_api.domain.dependencies import reference_index
 from ontofoundry_api.domain.graph import draft_index
 from ontofoundry_api.domain.instance_display import document_display_text
+from ontofoundry_api.domain.instances import instance_references
 from ontofoundry_api.domain.models import COLLECTIONS, ElementKind
 from ontofoundry_api.domain.snapshot import empty_snapshot
 from ontofoundry_api.services.access import (
@@ -231,6 +233,270 @@ def _initial_segment_chunk(entry: str, max_wire_bytes: int = 4_000) -> str:
     return chunk[:lo]
 
 
+def search_object_items(
+    draft: CoreDraft,
+    objects: Sequence[dict],
+    *,
+    type_id: UUID | None = None,
+    q: str = "",
+) -> list[dict]:
+    """Pure content-only search over passed-in material objects (MM-14)."""
+    index = draft_index(draft)
+    needle = q.casefold()
+    matched = [
+        o
+        for entry in objects
+        if entry.get("state") != "deleted"
+        for o in [MaterialObject.model_validate(entry["element"])]
+        if (type_id is None or index.is_a(o.type_id, type_id))
+        and needle
+        in (
+            document_display_text(draft, o)
+            + " "
+            + " ".join(map(str, o.values.values()))
+        ).casefold()
+    ]
+    matched.sort(key=lambda o: o.id.bytes)
+    return [
+        {
+            "id": str(o.id),
+            "type_id": str(o.type_id),
+            "display_text": document_display_text(draft, o),
+            "values": dict(list(o.values.items())[:4]),
+        }
+        for o in matched
+    ]
+
+
+def read_object_detail(
+    draft: CoreDraft,
+    objects: Sequence[dict],
+    links: Sequence[dict],
+    object_id: UUID,
+) -> tuple[dict, dict[str, list[dict]]] | None:
+    """Pure content-only read of one material object and its sections (MM-14)."""
+    index = draft_index(draft)
+    target = str(object_id)
+    entry = next(
+        (
+            e
+            for e in objects
+            if e.get("state") != "deleted" and e["target_id"] == target
+        ),
+        None,
+    )
+    if entry is None:
+        return None
+    fact = MaterialObject.model_validate(entry["element"])
+    item = {
+        "id": str(fact.id),
+        "type_id": str(fact.type_id),
+        "display_text": document_display_text(draft, fact),
+        "values": dict(list(fact.values.items())[:4]),
+    }
+    sections: dict[str, list[dict]] = {
+        "properties": [
+            {"property_id": str(p.id), "value": fact.values[p.name]}
+            for p in index.effective_properties(fact.type_id)
+            if p.name in fact.values
+        ],
+        "evidence": [e.model_dump(mode="json") for e in fact.evidence],
+        "adjacency": [],
+    }
+    for link_entry in links:
+        if link_entry.get("state") == "deleted":
+            continue
+        link = MaterialLink.model_validate(link_entry["element"])
+        for direction, endpoint in (
+            ("forward", link.source_id),
+            ("reverse", link.target_id),
+        ):
+            if endpoint == fact.id:
+                sections["adjacency"].append(
+                    {
+                        "link_type_id": str(link.type_id),
+                        "direction": direction,
+                        "source_id": str(link.source_id),
+                        "target_id": str(link.target_id),
+                    }
+                )
+    sections["adjacency"].sort(
+        key=lambda e: (e["link_type_id"], e["direction"], e["source_id"], e["target_id"])
+    )
+    return item, sections
+
+
+def _safe_definition_references(draft: CoreDraft):
+    try:
+        return reference_index(draft)
+    except (ValueError, KeyError):
+        # Fall back to per-element resolution so one malformed expression does
+        # not hide reverse references for healthy elements in the same draft.
+        refs = {}
+        for collection in COLLECTIONS.values():
+            for item in getattr(draft, collection):
+                try:
+                    refs.update(reference_index(draft, owner_ids={item.id}))
+                except (ValueError, KeyError):
+                    refs[item.id] = ()
+        return refs
+
+
+def reverse_references_in_content(
+    draft: CoreDraft,
+    instance_items: Sequence[dict] | None = None,
+    *,
+    include_mappings: bool = True,
+    include_instances: bool = True,
+) -> dict[str, list[dict]]:
+    """Pure content-only reverse-reference map over definitions + instances (MM-14)."""
+    index = draft_index(draft)
+    owners: dict[UUID, tuple[str, str | None, str | None]] = {}
+    for identity, (kind, element) in index.elements.items():
+        if not include_mappings and kind in {"dataset", "mapping"}:
+            continue
+        name = getattr(element, "name", None)
+        display_name = getattr(element, "display_name", None)
+        if kind == "mapping":
+            obj = index.objects.get(element.type_id)
+            if obj is not None:
+                name = obj.name
+                display_name = obj.display_name
+        owners[identity] = (kind, name, display_name)
+
+    all_refs = dict(_safe_definition_references(draft))
+    if include_instances and instance_items:
+        objects = [
+            entry["element"]
+            for entry in instance_items
+            if entry.get("state") != "deleted"
+            and entry.get("target_kind") == "material_object"
+        ]
+        links = [
+            entry["element"]
+            for entry in instance_items
+            if entry.get("state") != "deleted"
+            and entry.get("target_kind") == "material_link"
+        ]
+        for obj_dict in objects:
+            obj = MaterialObject.model_validate(obj_dict)
+            text = document_display_text(draft, obj)
+            owners[obj.id] = ("material_object", text, text)
+        for link_dict in links:
+            link = MaterialLink.model_validate(link_dict)
+            lt = index.links.get(link.type_id)
+            owners[link.id] = (
+                "material_link",
+                lt.name if lt is not None else None,
+                lt.display_name if lt is not None else None,
+            )
+        all_refs.update(instance_references(draft, objects, links))
+
+    by_target: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+    for owner_id, refs in all_refs.items():
+        if owner_id not in owners:
+            continue
+        for ref in refs:
+            if ref.target_id == owner_id:
+                continue
+            by_target[str(ref.target_id)][str(owner_id)].add(ref.path)
+
+    result: dict[str, list[dict]] = {}
+    for target_id, referrers in by_target.items():
+        entries = []
+        for owner_id_str in sorted(referrers):
+            kind, name, display_name = owners[UUID(owner_id_str)]
+            item = {
+                "id": owner_id_str,
+                "kind": kind,
+                "paths": sorted(referrers[owner_id_str]),
+            }
+            if name is not None:
+                item["name"] = name
+            if display_name is not None:
+                item["display_name"] = display_name
+            entries.append(item)
+        result[target_id] = entries
+    return result
+
+
+def read_element_in_content(
+    draft: CoreDraft,
+    instance_items: Sequence[dict] | None,
+    element_id: UUID,
+    *,
+    include_evidence: bool = False,
+    include_mappings: bool = True,
+    include_instances: bool = True,
+) -> dict | None:
+    """Pure content-only read of any element by UUID with reverse references (MM-14)."""
+    index = draft_index(draft)
+    reverse = reverse_references_in_content(
+        draft,
+        instance_items,
+        include_mappings=include_mappings,
+        include_instances=include_instances,
+    )
+    located = index.elements.get(element_id)
+    if located is not None:
+        kind, element = located
+        if not include_mappings and kind in {"dataset", "mapping"}:
+            return None
+        definition = element.model_dump(mode="json")
+        evidence = definition.get("evidence")
+        evidence_count = len(evidence) if isinstance(evidence, list) else 0
+        if not include_evidence:
+            definition.pop("evidence", None)
+        if kind == "value_type":
+            definition["constraints"] = [
+                r.expression
+                for r in draft.rules
+                if r.owner_kind.value == "value_type" and r.owner_id == element_id
+            ]
+            definition["used_by_property_ids"] = [
+                str(p.id) for p in draft.properties if p.value_type_id == element_id
+            ]
+        return {
+            "id": str(element_id),
+            "kind": kind,
+            "definition": definition,
+            "evidence_count": evidence_count,
+            "referenced_by": reverse.get(str(element_id), []),
+        }
+    if not include_instances or not instance_items:
+        return None
+    target = str(element_id)
+    entry = next(
+        (
+            e
+            for e in instance_items
+            if e.get("state") != "deleted" and e["target_id"] == target
+        ),
+        None,
+    )
+    if entry is None:
+        return None
+    kind = entry["target_kind"]
+    definition = deepcopy(entry["element"])
+    evidence = definition.get("evidence")
+    evidence_count = len(evidence) if isinstance(evidence, list) else 0
+    if not include_evidence:
+        definition.pop("evidence", None)
+    payload = {
+        "id": target,
+        "kind": kind,
+        "state": entry.get("state", "active"),
+        "definition": definition,
+        "evidence_count": evidence_count,
+        "referenced_by": reverse.get(target, []),
+    }
+    if kind == "material_object":
+        payload["display_text"] = document_display_text(
+            draft, MaterialObject.model_validate(entry["element"])
+        )
+    return payload
+
+
 def _invoke(db, workspace_id, principal, name, arguments, settings, *, request_id=None):
     require_read(db, workspace_id, principal)
     args = INPUTS[name].model_validate(arguments)
@@ -249,9 +515,15 @@ def _invoke(db, workspace_id, principal, name, arguments, settings, *, request_i
             ) from exc
         # Shared immutable definitions are read directly; every response projection is new.
         snapshot = read_context(version).snapshot
+        version_number = version.version_number
     else:
         snapshot = empty_snapshot(workspace_id)
-    envelope = {"workspace_id": workspace_id, "version_id": version_id or None}
+        version_number = None
+    envelope = {
+        "workspace_id": workspace_id,
+        "version_id": version_id or None,
+        "version_number": version_number,
+    }
     from ontofoundry_api.services.instance_store import change_sequence
 
     context = [
@@ -945,7 +1217,6 @@ def _invoke(db, workspace_id, principal, name, arguments, settings, *, request_i
         )
         return checked_response(items, page_fields, next_cursor, missing, verified)
     require_instances(db, workspace_id, principal)
-    from ontofoundry_api.domain.core import MaterialLink, MaterialObject
     from ontofoundry_api.services.instance_store import visible
 
     stored = visible(db, workspace_id, draft)
@@ -973,38 +1244,18 @@ def _invoke(db, workspace_id, principal, name, arguments, settings, *, request_i
             ),
         }
     if name == "search_objects":
-        objects = [
-            o
-            for entry in stored["objects"]
-            for o in [MaterialObject.model_validate(entry["element"])]
-            if (args.type_id is None or index.is_a(o.type_id, args.type_id))
-            and args.q.casefold()
-            in (
-                document_display_text(draft, o)
-                + " "
-                + " ".join(map(str, o.values.values()))
-            ).casefold()
-        ]
-        objects.sort(key=lambda o: o.id.bytes)
         return {
             **envelope,
             **page(
-                [
-                    {
-                        "id": str(o.id),
-                        "type_id": str(o.type_id),
-                        "display_text": document_display_text(draft, o),
-                        "values": dict(list(o.values.items())[:4]),
-                    }
-                    for o in objects
-                ],
+                search_object_items(
+                    draft, stored["objects"], type_id=args.type_id, q=args.q
+                ),
                 [],
                 offset,
             ),
         }
-    entry = next((e for e in stored["objects"] if e["target_id"] == str(args.id)), None)
-    fact = MaterialObject.model_validate(entry["element"]) if entry else None
-    if fact is None:
+    detail = read_object_detail(draft, stored["objects"], stored["links"], args.id)
+    if detail is None:
         raise ServiceError(
             "文档实例不存在",
             code="not_found",
@@ -1014,39 +1265,7 @@ def _invoke(db, workspace_id, principal, name, arguments, settings, *, request_i
                 for k in ("filtered_count", "warnings", "instance_change_sequence")
             },
         )
-    item = {
-        "id": str(fact.id),
-        "type_id": str(fact.type_id),
-        "display_text": document_display_text(draft, fact),
-        "values": dict(list(fact.values.items())[:4]),
-    }
-    sections = {
-        "properties": [
-            {"property_id": str(p.id), "value": fact.values[p.name]}
-            for p in index.effective_properties(fact.type_id)
-            if p.name in fact.values
-        ],
-        "evidence": [e.model_dump(mode="json") for e in fact.evidence],
-        "adjacency": [],
-    }
-    for entry in stored["links"]:
-        link = MaterialLink.model_validate(entry["element"])
-        for direction, endpoint in (
-            ("forward", link.source_id),
-            ("reverse", link.target_id),
-        ):
-            if endpoint == fact.id:
-                sections["adjacency"].append(
-                    {
-                        "link_type_id": str(link.type_id),
-                        "direction": direction,
-                        "source_id": str(link.source_id),
-                        "target_id": str(link.target_id),
-                    }
-                )
-    sections["adjacency"].sort(
-        key=lambda e: (e["link_type_id"], e["direction"], e["source_id"], e["target_id"])
-    )
+    item, sections = detail
     for key in args.include:
         item[key] = page(
             sections[key], [key], offset if section and section.get("path") == [key] else 0
@@ -1095,6 +1314,7 @@ def invoke(db, workspace_id, principal, name, arguments, settings, *, request_id
         return {
             "workspace_id": workspace_id,
             "version_id": version_id or None,
+            "version_number": value.get("version_number"),
             "field_segments": [
                 {
                     "element_id": section["element_id"],

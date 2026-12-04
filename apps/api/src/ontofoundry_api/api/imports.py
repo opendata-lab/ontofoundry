@@ -1,4 +1,4 @@
-"""File import previews, confirmation and explicit human completion."""
+"""File import previews and draft-pipeline confirmation."""
 
 from uuid import UUID
 
@@ -7,7 +7,6 @@ from sqlalchemy.orm import Session
 
 from ontofoundry_api.api.auth import Principal, current_principal
 from ontofoundry_api.contracts.imports import (
-    ImportCompletionRequest,
     ImportConfirm,
     ImportConfirmed,
     ImportPreview,
@@ -15,7 +14,6 @@ from ontofoundry_api.contracts.imports import (
 from ontofoundry_api.database import get_db
 from ontofoundry_api.services.access import require_edit, require_read
 from ontofoundry_api.services.errors import ServiceError
-from ontofoundry_api.services.import_completion import complete_import
 from ontofoundry_api.services.imports import (
     confirm_import,
     get_import,
@@ -68,11 +66,16 @@ def read(
     workspace_id: UUID,
     adapter_id: str,
     import_id: UUID,
+    request: Request,
     db: Session = Depends(get_db),
     user: Principal = Depends(current_principal),
 ):
     require_read(db, str(workspace_id), user)
-    return import_view(db, get_import(db, str(workspace_id), adapter_id, str(import_id)))
+    return import_view(
+        db,
+        get_import(db, str(workspace_id), adapter_id, str(import_id)),
+        settings=request.app.state.settings,
+    )
 
 
 @router.post("/{import_id}/confirm", response_model=ImportConfirmed)
@@ -87,28 +90,6 @@ def confirm(
 ):
     require_edit(db, str(workspace_id), user)
     return confirm_import(
-        db,
-        request.app.state.settings,
-        str(workspace_id),
-        user.id,
-        adapter_id,
-        str(import_id),
-        body,
-    )
-
-
-@router.post("/{import_id}/completions", response_model=ImportConfirmed)
-def complete(
-    workspace_id: UUID,
-    adapter_id: str,
-    import_id: UUID,
-    body: ImportCompletionRequest,
-    request: Request,
-    db: Session = Depends(get_db),
-    user: Principal = Depends(current_principal),
-):
-    require_edit(db, str(workspace_id), user)
-    return complete_import(
         db,
         request.app.state.settings,
         str(workspace_id),

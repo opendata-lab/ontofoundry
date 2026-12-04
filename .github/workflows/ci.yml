@@ -54,10 +54,11 @@ jobs:
         # -rs lists every skip, so a PostgreSQL test that stops running shows up.
         run: uv run --python 3.13 pytest -q -rs
 
-      - name: Validate modeling skill and executable examples offline
+      - name: Validate DataAgent skills and packaging offline
         working-directory: apps/api
         run: |
           uv run --python 3.13 pytest -q ../../integrations/dataagent/tests
+          uv run --python 3.13 pytest -q ../../scripts/regression/tests
           uv run --python 3.13 python ../../integrations/dataagent/scripts/offline_budget.py
 
   node:

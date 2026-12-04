@@ -21,10 +21,10 @@ from ontofoundry_api.api import (
     instances,
     materials,
     mcp,
+    mcp_modeling,
     metrics,
     ontology,
     ontology_gateway,
-    proposals,
     sessions,
     workspaces,
 )
@@ -161,7 +161,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             and origin not in allowed
             and (
                 request.method not in ("GET", "HEAD", "OPTIONS")
-                or request.url.path.endswith("/mcp")
+                or request.url.path.endswith(("/mcp", "/mcp/modeling"))
             )
         ):
             return JSONResponse({"detail": "请求来源不被允许"}, status_code=403)
@@ -232,7 +232,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(ontology.directory_router)
     app.include_router(sessions.router)
     app.include_router(metrics.router)
-    app.include_router(proposals.router)
     app.include_router(materials.router)
     app.include_router(imports.router)
     app.include_router(exports.router)
@@ -240,6 +239,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(connections.router)
     app.include_router(instances.router)
     app.include_router(mcp.router)
+    app.include_router(mcp_modeling.router)
     app.include_router(ontology_gateway.router)
     app.include_router(ontology_gateway.history_router)
     if app_settings.web_dist:

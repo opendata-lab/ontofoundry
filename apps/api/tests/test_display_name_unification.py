@@ -166,11 +166,8 @@ def test_cutover_cleans_every_content_table_and_preserves_configuration():
         "actor_id": "users",
         "user_id": "users",
         "session_id": "modeling_sessions",
-        "batch_id": "proposal_batches",
         "connection_id": "data_connections",
         "material_id": "materials",
-        "request_id": "proposal_decision_requests",
-        "item_id": "proposal_items",
         "job_id": "metadata_sync_jobs",
         "token_id": "personal_access_tokens",
         "call_id": "ontology_gateway_calls",
@@ -252,7 +249,13 @@ def test_cutover_cleans_every_content_table_and_preserves_configuration():
 def test_native_package_http_restores_material_evidence_before_review(client):
     import hashlib
 
-    from test_core1_import_flow import accept, confirm, preview, publish
+    from test_core1_import_flow import (
+        bind_imported_datasets,
+        confirm,
+        preview,
+        publish,
+        session,
+    )
 
     from ontofoundry_api.domain.core import MaterialEvidence
     from ontofoundry_api.services.materials_lookup import material_lookup
@@ -295,10 +298,10 @@ def test_native_package_http_restores_material_evidence_before_review(client):
     p = preview(client, workspace_id, artifact.document)
     assert not p["document_error"]
     result = confirm(client, workspace_id, p).json()
-    accepted = accept(client, workspace_id, result)
+    drafted = session(client, workspace_id, result["session_id"])
     obj = next(
         o
-        for o in accepted["draft"]["object_types"]
+        for o in drafted["draft"]["object_types"]
         if o["name"] == model.object_types[0].name
     )
     restored = next(e for e in obj["evidence"] if e["material_sha256"] == sha)
@@ -308,7 +311,7 @@ def test_native_package_http_restores_material_evidence_before_review(client):
             restored["material_id"]
         )
         assert material == (sha, data.decode().splitlines())
-    publish(client, workspace_id, accepted)
+    publish(client, workspace_id, bind_imported_datasets(client, workspace_id, drafted["id"]))
     files = read_archive(artifact.document)
     manifest = json.loads(files["manifest.json"])
     manifest["materials"] = []

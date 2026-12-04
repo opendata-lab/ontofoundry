@@ -223,16 +223,11 @@ def test_new_server_connection_through_sync_details_dataset_edit_and_builder_lin
         draft = {**session["draft"], "datasets": [
             *[d for d in session["draft"]["datasets"] if d["id"] != dataset_id], dataset,
         ]}
-        linked = [{"connection_id": server.id, "schema_name": schema, "table_name": "fiction_shared"}]
         from test_element_save import submit
         saved = submit(client, draft, session=session, kind="dataset", target_id=dataset_id)
         assert saved.status_code == 200, saved.text
         session = saved.json()
-        saved = client.patch(ROOT + f"/sessions/{session['id']}", json={"revision": session["revision"], "linked_tables": linked})
-        assert saved.status_code == 200, saved.text
-        session = saved.json()
         assert next(d for d in session["draft"]["datasets"] if d["id"] == dataset_id)["schema_name"] == schema
-        assert session["linked_tables"] == linked
         catalog = client.get(ROOT + "/registered-tables", params={"session_id": session["id"]})
         assert catalog.status_code == 200, catalog.text
         used = [t for t in catalog.json()["items"] if t["connection_id"] == server.id and t["datasets"]]

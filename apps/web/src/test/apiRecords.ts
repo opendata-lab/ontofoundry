@@ -13,15 +13,12 @@ export function modelingSession(
     workspace_id: workspaceId,
     created_by: "u1",
     title: "建模会话",
-    mode: "model",
     base_version_id: null,
     revision: 1,
     draft,
     draft_sha256: "d".repeat(64),
     base_version_sha256: "b".repeat(64),
-    pending_proposal_count: 0,
     unpublished_change_count: 0,
-    latest_batch_id: null,
     base_diff: [],
     graph: {
       workspace_id: workspaceId,
@@ -32,12 +29,7 @@ export function modelingSession(
       nodes: [],
       edges: [],
     },
-    material_ids: [],
-    table_scope: "all",
-    task_status: "idle",
-    task_detail: "",
     dataagent_topic_id: null,
-    dataagent_task_id: null,
     updated_at: "2026-10-16T08:00:00Z",
     ...extra,
   };
@@ -47,7 +39,6 @@ export function sessionSummary(
   extra: Partial<ModelingSessionSummary> & Pick<ModelingSessionSummary, "id" | "title">,
 ): ModelingSessionSummary {
   return {
-    task_status: "idle",
     updated_at: "2026-10-16T08:00:00Z",
     base_version_id: null,
     has_unpublished_changes: false,

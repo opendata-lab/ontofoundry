@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
@@ -25,22 +25,6 @@ PROPOSAL_ACTIONS = frozenset(
 )
 DRAFT_ACTIONS = frozenset({"added", "updated", "removed"})
 VERSION_ACTIONS = frozenset({"published"})
-
-
-def proposal_snapshot(
-    *,
-    status: str,
-    operation: str,
-    before: dict[str, Any] | None,
-    after: dict[str, Any] | None,
-) -> dict[str, Any]:
-    """Canonical proposal-layer snapshot captured in change_events."""
-    return {
-        "status": status,
-        "operation": operation,
-        "before": deepcopy(before),
-        "after": deepcopy(after),
-    }
 
 
 def _next_seq(db: Session, session_id: str) -> int:
@@ -81,6 +65,8 @@ def append_event(
     before: dict[str, Any] | None = None,
     after: dict[str, Any] | None = None,
     cause_id: str | None = None,
+    atomic_group_id: str | None = None,
+    undone_at: datetime | None = None,
     at: datetime | None = None,
 ) -> ChangeEventRecord:
     """Append one immutable change event in the caller's active transaction."""
@@ -100,7 +86,9 @@ def append_event(
         id=str(uuid4()),
         workspace_id=workspace_id,
         session_id=session_id,
-        at=at or utc_now(),
+        at=(at.replace(tzinfo=UTC) if at.tzinfo is None else at.astimezone(UTC))
+        if at is not None
+        else utc_now(),
         seq=_next_seq(db, session_id),
         actor_id=actor_id,
         actor_kind=actor_kind,
@@ -115,47 +103,11 @@ def append_event(
         before=deepcopy(before) if before is not None else None,
         after=deepcopy(after) if after is not None else None,
         cause_id=cause_id,
+        atomic_group_id=atomic_group_id,
+        undone_at=undone_at,
     )
     db.add(record)
     return record
-
-
-def record_proposal_event(
-    db: Session,
-    *,
-    workspace_id: str,
-    session_id: str,
-    actor_id: str,
-    actor_kind: ActorKind,
-    action: ChangeAction,
-    target_kind: str,
-    target_id: str,
-    proposal_id: str,
-    batch_id: str,
-    before: dict[str, Any] | None,
-    after: dict[str, Any] | None,
-    run_token: str | None = None,
-    cause_id: str | None = None,
-    at: datetime | None = None,
-) -> ChangeEventRecord:
-    return append_event(
-        db,
-        workspace_id=workspace_id,
-        session_id=session_id,
-        actor_id=actor_id,
-        actor_kind=actor_kind,
-        run_token=run_token,
-        subject="proposal",
-        action=action,
-        target_kind=target_kind,
-        target_id=target_id,
-        proposal_id=proposal_id,
-        batch_id=batch_id,
-        before=before,
-        after=after,
-        cause_id=cause_id,
-        at=at,
-    )
 
 
 def record_draft_event(
@@ -172,7 +124,10 @@ def record_draft_event(
     after: dict[str, Any] | None,
     proposal_id: str | None = None,
     batch_id: str | None = None,
+    version_id: str | None = None,
     cause_id: str | None = None,
+    atomic_group_id: str | None = None,
+    undone_at: datetime | None = None,
     at: datetime | None = None,
 ) -> ChangeEventRecord:
     return append_event(
@@ -187,11 +142,25 @@ def record_draft_event(
         target_id=target_id,
         proposal_id=proposal_id,
         batch_id=batch_id,
+        version_id=version_id,
         before=before,
         after=after,
         cause_id=cause_id,
+        atomic_group_id=atomic_group_id,
+        undone_at=undone_at,
         at=at,
     )
+
+
+def mark_undone(
+    events: list[ChangeEventRecord],
+    *,
+    at: datetime | None = None,
+) -> None:
+    """Stamp the undone marker on reverted draft change events (MM-03)."""
+    timestamp = at or utc_now()
+    for event in events:
+        event.undone_at = timestamp
 
 
 def record_version_event(
@@ -297,6 +266,8 @@ def list_events(
             before=row.before,
             after=row.after,
             cause_id=row.cause_id,
+            atomic_group_id=row.atomic_group_id,
+            undone_at=row.undone_at,
         )
         for row in page
     ]

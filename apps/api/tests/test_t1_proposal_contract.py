@@ -303,21 +303,109 @@ def test_committed_proposal_schema_matches_runtime():
     assert schema == result_schema()
 
 
-def test_skill_fact_example_is_valid_as_a_complete_graph():
+def test_same_batch_definitions_instances_and_link_resolve_instance_ids():
     import hashlib
-    from pathlib import Path
 
-    kit = Path(__file__).parents[3] / "integrations/dataagent/shared/references/extract-kit"
-    items = [i for n in ("01", "02", "03", "04", "05") for i in json.loads((kit / f"{n}.json").read_bytes())]
-    material = (kit / "material.md").read_bytes()
+    material_text = "澄页图书馆记录：借阅记录 L-101 对应索赔记录 C-201。\n"
+    material_sha = hashlib.sha256(material_text.encode()).hexdigest()
+    material_id = str(uuid4())
+    evidence = [
+        {
+            "kind": "material",
+            "material_id": material_id,
+            "locator": {"line_start": 1, "line_end": 1},
+            "quote": "借阅记录 L-101 对应索赔记录 C-201",
+        }
+    ]
+    items = [
+        create(
+            "loan_type",
+            "object_type",
+            {"name": "fictional_loan", "display_name": "借阅记录", "evidence": evidence},
+        ),
+        create(
+            "loan_code",
+            "property",
+            {
+                "owner_type_id": {"client_ref": "loan_type"},
+                "name": "loan_no",
+                "display_name": "借阅号",
+                "value_kind": "string",
+                "required": True,
+                "unique": True,
+                "evidence": evidence,
+            },
+        ),
+        create(
+            "claim_type",
+            "object_type",
+            {"name": "fictional_claim", "display_name": "索赔记录", "evidence": evidence},
+        ),
+        create(
+            "claim_code",
+            "property",
+            {
+                "owner_type_id": {"client_ref": "claim_type"},
+                "name": "claim_no",
+                "display_name": "索赔号",
+                "value_kind": "string",
+                "required": True,
+                "unique": True,
+                "evidence": evidence,
+            },
+        ),
+        create(
+            "claim_for_loan",
+            "link_type",
+            {
+                "name": "claim_for_loan",
+                "display_name": "对应借阅",
+                "source_type_id": {"client_ref": "claim_type"},
+                "target_type_id": {"client_ref": "loan_type"},
+                "multiplicity": "many_to_one",
+                "evidence": evidence,
+            },
+        ),
+        create(
+            "loan_inst",
+            "material_object",
+            {
+                "type_id": {"client_ref": "loan_type"},
+                "values": {"loan_no": "L-101"},
+                "evidence": evidence,
+            },
+        ),
+        create(
+            "claim_inst",
+            "material_object",
+            {
+                "type_id": {"client_ref": "claim_type"},
+                "values": {"claim_no": "C-201"},
+                "evidence": evidence,
+            },
+        ),
+        create(
+            "claim_link",
+            "material_link",
+            {
+                "type_id": {"client_ref": "claim_for_loan"},
+                "source_id": {"client_ref": "claim_inst"},
+                "target_id": {"client_ref": "loan_inst"},
+                "evidence": evidence,
+            },
+        ),
+    ]
     ctx = context(empty_snapshot(uuid4()))
     parsed = parse(
         result(ctx, items),
         ctx,
-        lambda _: (hashlib.sha256(material).hexdigest(), material.decode().splitlines()),
+        lambda mid: (material_sha, material_text.splitlines()) if mid == material_id else None,
     )
     loan, claim, link = parsed.items[-3:]
-    assert (link.after["source_id"], link.after["target_id"]) == (claim.target_id, loan.target_id)
+    assert (link.after["source_id"], link.after["target_id"]) == (
+        claim.target_id,
+        loan.target_id,
+    )
 
 
 def test_import_id_rewrite_preserves_reference_named_mapping_fields():

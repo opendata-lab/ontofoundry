@@ -9,9 +9,9 @@ from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from test_instance_store import accept_all, baseline, instance_update
 from test_modeling import ROOT, create_session, publish
-from test_t4_proposal_decisions import decide, seed_batch
 
 from ontofoundry_api.db_models import InstanceDraftRecord
+from ontofoundry_api.services.errors import ServiceError
 
 
 def public(client, target_id):
@@ -22,9 +22,9 @@ def test_abandoning_a_session_discards_its_pending_changes(client):
     session, other = create_session(client), create_session(client)
     entry = baseline(client, session)["items"][0]
     session, _ = accept_all(client, session, [instance_update(entry, values={"label": "放弃前修改"})])
-    blocked = seed_batch(client, other, [instance_update(entry, values={"label": "另一会话修改"})])
-    refused = decide(client, other, [(blocked["items"][0]["id"], "accept")])
-    assert refused.json()["error"]["code"] == "INSTANCE_PENDING_ELSEWHERE"
+    with pytest.raises(ServiceError) as exc_info:
+        accept_all(client, other, [instance_update(entry, values={"label": "另一会话修改"})])
+    assert exc_info.value.code == "INSTANCE_PENDING_ELSEWHERE"
 
     abandoned = client.post(ROOT + f"/sessions/{session['id']}/abandon",
                             json={"expected_session_revision": session["revision"]})
@@ -36,8 +36,8 @@ def test_abandoning_a_session_discards_its_pending_changes(client):
                          params={"session_id": session["id"]}).json()["items"]
     assert "abandon_session" not in {h["operation"] for h in history}
     # The instance is free again for the other session.
-    accepted = decide(client, other, [(blocked["items"][0]["id"], "accept")])
-    assert accepted.status_code == 200, accepted.text
+    other, _ = accept_all(client, other, [instance_update(entry, values={"label": "另一会话修改"})])
+    assert baseline(client, other)["items"][0]["element"]["values"]["label"] == "另一会话修改"
 
 
 def test_publishing_applies_pending_changes_in_one_step(client):

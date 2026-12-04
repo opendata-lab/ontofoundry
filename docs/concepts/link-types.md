@@ -113,7 +113,9 @@ LEFT JOIN dw.customers AS c ON o.customer_id = c.customer_id;
 
 没有附加信息的学生选课可以用 many_to_many 和映射表。选课若还有成绩、选课日期或重修次数，应把“选课记录”建为中间对象；三方供货事实也使用中间对象和多条二元关系。
 
-direct 适合两端已有有用业务属性且目标唯一的关联；只有物理外键、没有业务属性时，可以把该端表作为 mapping_table。不要为每个辅助 JOIN 列强造属性。
+本体建模不需要外键属性：关系只表达业务语义，物理连接（`data_join`）直接用表的列连两端。`direct` 只用于两端都已有有用业务属性且目标唯一的关联；多对一或一对一关系只有物理外键列时，直接用源表本身作为 `mapping_table`（只有多对多才需要独立关系表），不要为连表强造外键属性。
+
+例如：订单表（`orders`）含 `order_id` 和外键列 `customer_code`，客户表（`customers`）含唯一键 `customer_code`，而订单对象本身不建 `customer_code` 属性。此时“订单 → 客户”（`many_to_one`）的 `data_join` 可直接复用订单表数据集作为 `mapping_table`：`dataset_id` 填订单表数据集，`source_columns` 为 `["order_id"]`，`target_columns` 为 `["customer_code"]`，`source_key` 与 `target_key` 按两端主来源逻辑键（`mapping_key`）或唯一属性/完整标识填写，无需新增外键属性，也不需要额外建中间表。
 
 多元关系导入为中间对象。按每个实体角色的有效完整标识逐项生成同类型编号属性，值角色也生成属性；生成角色属性 required=true。ManyToOne 的键为除最后角色外的全部角色表示，含非最后值角色；无基数时全部角色构键。复合标识展开，同类型不同角色不合并。编号属性就是角色 direct 连接的 source_property_ids，target_property_ids 是参与对象的完整标识组，按项对应，关系由这组编号定义，不另加一致性 Rule。
 

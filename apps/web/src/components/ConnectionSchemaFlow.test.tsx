@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -8,7 +8,6 @@ import { MappingsPage } from "../pages/MappingsPage";
 import { example } from "../test/drafts";
 import { renderWithProviders } from "../test/renderWithProviders";
 import { DatasetPanel } from "./elements/DatasetPanel";
-import { TableMaterialPicker } from "./TableMaterialPicker";
 import { TableSyncDialog } from "./TableSyncDialog";
 
 vi.mock("../hooks/useWorkspaceContext", () => ({ useWorkspaceContext: () => ({ workspace: { id: "fiction", role: "admin" } }) }));
@@ -46,7 +45,6 @@ beforeEach(() => {
       if (url.pathname.endsWith("/assets/rows")) return reply({ columns: ["id"], items: [{ id: 42 }], limit: 100 });
       return reply({ connection_id: "c", items: [table(schema)], changes: [], status: "ready" });
     }
-    if (url.pathname.endsWith("/registered-tables")) return reply({ items: schemas.map((s) => ({ connection_id: "c", connection_name: "虚构服务", schema_name: s, table_name: "fiction_orders", column_count: 1, datasets: [] })) });
     if (url.pathname.endsWith("/datasets/validate")) return reply({ valid: true, columns: [{ name: "id", physical_type: "integer" }], diagnostics: [], referenced_tables: [] });
     if (url.pathname.endsWith("/datasets/preview")) return reply({ columns: [{ name: "id", physical_type: "integer" }], items: [{ id: 42 }], limit: 20 });
     throw new Error(`Unexpected request: ${method} ${path}`);
@@ -176,25 +174,4 @@ it("preserves PostgreSQL's default schema when editing a dataset without an expl
   expect(latest.datasets[0]).toMatchObject({ connection_id: "c", schema_name: null, table_name: "fiction_orders" });
   expect(calls.filter((c) => c.path.endsWith("/assets"))).toEqual([expect.objectContaining({ schema: null })]);
   expect(screen.queryByText("请选择库")).not.toBeInTheDocument();
-});
-
-it("links same-named tables from two databases through the builder's registered-table catalog", async () => {
-  const onSave = vi.fn().mockResolvedValue(undefined);
-  renderPage(<TableMaterialPicker workspaceId="fiction" tableScope="selected" linked={[]} disabled={false} onSave={onSave} />);
-  fireEvent.click(screen.getByRole("button", { name: "选择数据表…" }));
-  // Same table name in two databases stays two separately selectable rows.
-  for (const schema of schemas) {
-    await waitFor(() => expect(screen.getByRole("checkbox", { name: new RegExp(`${schema}.fiction_orders`) })).toBeInTheDocument());
-  }
-  await act(async () => { await Promise.resolve(); });
-  const first = screen.getByRole("checkbox", { name: new RegExp(`${schemas[0]}.fiction_orders`) });
-  fireEvent.click(first);
-  await waitFor(() => expect(first).toBeChecked());
-  fireEvent.click(screen.getByRole("button", { name: "关联到会话" }));
-  await waitFor(() => expect(onSave).toHaveBeenCalledWith({
-    table_scope: "selected",
-    linked_tables: [{ connection_id: "c", schema_name: schemas[0], table_name: "fiction_orders" }],
-  }));
-  expect(calls.some((c) => c.path.endsWith("/registered-tables"))).toBe(true);
-  expect(calls.some((c) => c.path.endsWith("/assets") || c.path.endsWith("/table-material"))).toBe(false);
 });

@@ -19,14 +19,14 @@ from ontofoundry_api.domain.core import CoreDraft
 from ontofoundry_api.domain.models import OntologyDraft
 from ontofoundry_api.domain.snapshot import draft_sha256, empty_snapshot
 from ontofoundry_api.services.element_diff import element_changes
-from ontofoundry_api.services.errors import ServiceError, SessionRequestError
+from ontofoundry_api.services.errors import NotFoundError, ServiceError, SessionRequestError
+from ontofoundry_api.services.instance_store import lock_workspace, require_open_session
 from ontofoundry_api.services.ontology_query import (
     _all_graph,
     current_version,
     snapshot_of,
     version_summary,
 )
-from ontofoundry_api.services.proposals import pending_summary, proposal_state
 from ontofoundry_api.services.publish_preview import (
     auto_merged,
     element_labels,
@@ -34,9 +34,25 @@ from ontofoundry_api.services.publish_preview import (
     three_way,
 )
 from ontofoundry_api.services.read_cache import session_reads, version_snapshots
-from ontofoundry_api.services.run_status import ACTIVE_RUN_STATUSES
-from ontofoundry_api.services.session_gate import lock_session, require_draft_edit
 from ontofoundry_api.services.workspaces import get_workspace, publish_draft
+
+
+def lock_session(db: Session, workspace_id: str, session_id: str, *, allow_abandoned: bool = False):
+    lock_workspace(db, workspace_id)
+    session = db.scalar(
+        select(ModelingSessionRecord)
+        .where(
+            ModelingSessionRecord.id == session_id,
+            ModelingSessionRecord.workspace_id == workspace_id,
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if session is None:
+        raise NotFoundError("会话不存在")
+    if not allow_abandoned:
+        require_open_session(session)
+    return session
 
 
 def get_modeling_session(db: Session, workspace_id: str, session_id: str):
@@ -69,8 +85,8 @@ def version_snapshot(db, workspace_id: str, version_id: str | None) -> dict:
 
 
 def session_response(db, item) -> dict:
-    """A session as the API returns it: data plus proposal summary and the
-    element-level changes relative to its base version."""
+    """A session as the API returns it: data plus element-level changes
+    relative to its base version."""
     data = session_data(item)
     data["import_source"] = import_source(db, item.workspace_id, item.id)
     key = _read_key(item)
@@ -81,20 +97,14 @@ def session_response(db, item) -> dict:
         except ValueError:  # an invalid draft field never blocks reading the session
             return []
 
-    def summary():
-        return pending_summary(db, item.workspace_id, item.id, item.draft_json)
-
     if key is None:
         changes = base_diff()
-        return {**data, **summary(), "base_diff": changes, "unpublished_change_count": len(changes)}
+        return {**data, "base_diff": changes, "unpublished_change_count": len(changes)}
     changes = session_reads.get(
         (*key, "base_diff", item.base_version_id, item.base_version_sha256), base_diff
     )
     return {
         **data,
-        **session_reads.get(
-            (*key, "pending", proposal_state(db, item.workspace_id, item.id)), summary
-        ),
         "base_diff": changes,
         "unpublished_change_count": len(changes),
     }
@@ -149,32 +159,7 @@ def session_data(item):
         "base_version_sha256": item.base_version_sha256,
         "draft_sha256": item.draft_sha256 or draft_sha256(draft),
         "draft": draft,
-        "material_ids": item.material_ids,
-        "table_scope": item.table_scope,
-        "linked_tables": item.linked_tables or [],
-        "mode": item.mode,
-        "task_status": item.task_status,
-        "task_detail": item.task_detail,
         "dataagent_topic_id": item.dataagent_topic_id,
-        "dataagent_task_id": (
-            item.dataagent_task_id
-            if item.task_status
-            in (
-                "submitting",
-                "queued",
-                "running",
-                "waiting_input",
-                "waiting_permission",
-            )
-            else None
-        ),
-        "dataagent_task_mode": item.dataagent_task_mode,
-        "dataagent_run_token": item.dataagent_run_token,
-        "uploaded_material_ids": item.uploaded_material_ids,
-        "last_result_task_id": item.last_result_task_id,
-        "result_state": item.result_state,
-        "result_warnings": item.result_warnings,
-        "result_claimed_at": item.result_claimed_at,
         "updated_at": item.updated_at,
         "abandoned_at": item.abandoned_at,
         "abandoned_by": item.abandoned_by,
@@ -199,12 +184,10 @@ def revise(db, item, revision, *, commit: bool = True, **values):
             mode="json"
         )
         values["draft_sha256"] = draft_sha256(values["draft_json"])
-    # Only a real change to the draft waits for the run and the review; saving
-    # materials or settings carries the draft along unchanged.
     if values.get("draft_sha256", item.draft_sha256) != item.draft_sha256 or (
         "base_version_id" in values and values["base_version_id"] != item.base_version_id
     ):
-        require_draft_edit(db, item)
+        require_open_session(item)
     if "base_version_id" in values:
         values["base_version_sha256"] = version_snapshot_sha256(
             db, item.workspace_id, values["base_version_id"]
@@ -285,32 +268,6 @@ def check_resolutions(conflicts: list[dict], resolutions: dict[str, Any]) -> Non
                 )
 
 
-def revised_material_bookkeeping(item, material_ids):
-    """Release unselected upload bookkeeping once no run is using it.
-
-    A terminal run's proposal batch keeps its own material manifest, so this
-    session-level copy only blocks deletion of documents the user unchecked.
-    """
-    from ontofoundry_api.services.session_gate import occupied
-
-    if occupied(item):
-        return {}
-    selected = set(material_ids)
-    values = {}
-    uploaded = item.uploaded_material_ids or []
-    if any(material_id not in selected for material_id in uploaded):
-        values["uploaded_material_ids"] = [
-            material_id for material_id in uploaded if material_id in selected
-        ]
-    manifest = item.run_manifest_json
-    if manifest:
-        materials = manifest.get("materials") or []
-        kept = [entry for entry in materials if entry.get("id") in selected]
-        if len(kept) != len(materials):
-            values["run_manifest_json"] = {**manifest, "materials": kept}
-    return values
-
-
 def resolve_merge(
     workspace_id: str,
     session_id: str,
@@ -321,7 +278,7 @@ def resolve_merge(
 ):
     space = get_workspace(db, workspace_id)
     item = lock_session(db, workspace_id, session_id)
-    require_draft_edit(db, item)
+    require_open_session(item)
     expected_current = body.expected_current_version_id
     revision = body.expected_session_revision
     if space.current_version_id != expected_current:
@@ -358,13 +315,10 @@ def resolve_merge(
     # Values typed while resolving are the user's own edits (§4.3); everything
     # else the merge brings in comes from the latest version, not from them.
     custom = _custom_elements(conflicts, body.resolutions)
-    custom_items = _check_custom_resolutions(draft, merge.merged, custom)
+    _check_custom_resolutions(draft, merge.merged, custom)
     # The draft now starts from the current version: resolved conflicts are
     # its content, and the base moves so they are never asked again.
-    draft_diffs = [
-        d for d in element_changes(draft, merge.merged)
-        if (d["element_kind"], d["element_id"]) not in custom
-    ]
+    all_diffs = element_changes(draft, merge.merged)
     revise(
         db,
         item,
@@ -374,22 +328,22 @@ def resolve_merge(
         base_version_id=space.current_version_id,
     )
     actor = user_id or item.created_by
+    now = utc_now()
     _record_draft_diffs(
         db,
         workspace_id=workspace_id,
         session_id=session_id,
         actor_id=actor,
-        diffs=draft_diffs,
-        at=utc_now(),
+        diffs=all_diffs,
+        at=now,
     )
-    if custom_items:
-        from types import SimpleNamespace
+    db.flush()
+    from ontofoundry_api.services import draft_writes
 
-        from ontofoundry_api.services.changes import _record_human_changes
-
-        # Accepted human proposals in the session's batch of unpublished edits,
-        # with proposal and draft rows in the change log, like any save.
-        _record_human_changes(db, item, SimpleNamespace(items=custom_items), actor, item.revision)
+    # Advance this session's undo cutoff past the merge resolution (same cutoff
+    # mechanism as the upgrade boundary): pre-merge diffs remain visible in the
+    # unpublished-changes list but are no longer individually undoable.
+    draft_writes.advance_session_undo_cutoff(db, workspace_id, session_id, at=now)
     db.commit()
     db.refresh(item)
     return session_response(db, item)
@@ -434,6 +388,7 @@ def _record_draft_diffs(
     session_id: str,
     actor_id: str,
     diffs: list[dict[str, Any]],
+    version_id: str | None = None,
     at,
 ) -> None:
     from ontofoundry_api.services import change_log
@@ -451,6 +406,7 @@ def _record_draft_diffs(
             action=action,
             target_kind=change["element_kind"],
             target_id=change["element_id"],
+            version_id=version_id,
             before=change["before"],
             after=change["after"],
             at=at,
@@ -461,14 +417,9 @@ def sessions(
     workspace_id: str,
     db: Session,
 ):
-    # Polled while a run is live: never load the drafts.
     rows = db.scalars(
         select(ModelingSessionRecord)
-        .options(
-            defer(ModelingSessionRecord.draft_json),
-            defer(ModelingSessionRecord.candidates_json),
-            defer(ModelingSessionRecord.run_manifest_json),
-        )
+        .options(defer(ModelingSessionRecord.draft_json))
         .where(ModelingSessionRecord.workspace_id == workspace_id)
         .order_by(ModelingSessionRecord.updated_at.desc())
     ).all()
@@ -490,7 +441,6 @@ def sessions(
                 "title": r.title,
                 "import_source": sources.get(r.id),
                 "updated_at": r.updated_at,
-                "task_status": r.task_status,
                 "base_version_id": r.base_version_id,
                 # Both hashes are stored on every write, so this costs no
                 # draft read: the draft differs from the version it started from.
@@ -521,7 +471,6 @@ def create_session(
         workspace_id=workspace_id,
         created_by=user.id,
         title=body.title,
-        mode=body.mode,
         base_version_id=space.current_version_id,
         base_version_sha256=snapshot_sha256(draft),
         draft_json=draft,
@@ -533,8 +482,6 @@ def create_session(
 
 
 def personal_session(workspace_id: str, db: Session, user):
-    from ontofoundry_api.services.instance_store import lock_workspace
-
     space = lock_workspace(db, workspace_id)
 
     def existing():
@@ -552,7 +499,7 @@ def personal_session(workspace_id: str, db: Session, user):
         draft = version_snapshot(db, workspace_id, space.current_version_id)
         item = ModelingSessionRecord(
             id=str(uuid4()), workspace_id=workspace_id, created_by=user.id,
-            personal_owner_id=user.id, title="个人会话", mode="model",
+            personal_owner_id=user.id, title="个人会话",
             base_version_id=space.current_version_id,
             base_version_sha256=snapshot_sha256(draft), draft_json=draft,
             draft_sha256=snapshot_sha256(draft),
@@ -578,57 +525,15 @@ def save_session(
 ):
     item = lock_session(db, workspace_id, session_id)
     values = {}
-    if body.mode is not None and body.mode != item.mode:
-        if item.dataagent_topic_id:
-            raise ServiceError(
-                "会话已开始对话，模式不能再修改",
-                code="SESSION_MODE_LOCKED",
-                status_code=409,
-            )
-        values["mode"] = body.mode
     if body.title is not None:
         values["title"] = body.title
-    if body.material_ids is not None:
-        from ontofoundry_api.db_models import MaterialRecord
-
-        for material_id in body.material_ids:
-            material = db.get(MaterialRecord, material_id)
-            if not material or material.workspace_id != workspace_id:
-                raise SessionRequestError(422, "材料不属于当前空间")
-        values["material_ids"] = body.material_ids
-        values.update(revised_material_bookkeeping(item, body.material_ids))
-    if body.table_scope is not None or body.linked_tables is not None:
-        from ontofoundry_api.services.dataset_sources import linked_table_details
-
-        scope = body.table_scope or "selected"
-        linked = (
-            [t.model_dump() for t in body.linked_tables]
-            if body.linked_tables is not None
-            else item.linked_tables or []
-        )
-        if scope == "all":
-            linked = []
-        else:
-            linked_table_details(db, workspace_id, linked)
-        values.update(table_scope=scope, linked_tables=linked)
     result = revise(db, item, body.revision, **values)
     return result
 
 
-def validate_session(
-    workspace_id: str,
-    session_id: str,
-    db: Session,
-):
-    item = get_modeling_session(db, workspace_id, session_id)
-    return validate_draft(item.draft_json, get_workspace(db, workspace_id))
-
-
-def _check_merged_definitions(db, workspace_id, current_version_id, model):
-    """Each side passed the accept checks, but their merge can still leave a bound
-    object incomplete (another session bound a table while this one added a
-    property). Re-check the definitions this publish changes, on the merged result."""
-    from ontofoundry_api.domain.accept_checks import Change, definition_issues
+def _merged_definition_issue_entries(db, workspace_id, current_version_id, model) -> list[dict[str, str]]:
+    """Structured completeness issues for definitions changed since current published version."""
+    from ontofoundry_api.domain.accept_checks import Change, definition_issue_entries
     from ontofoundry_api.domain.instances import INSTANCE_KINDS
 
     latest = version_snapshot(db, workspace_id, current_version_id)
@@ -638,7 +543,25 @@ def _check_merged_definitions(db, workspace_id, current_version_id, model):
         for change in _definition_changes(latest, merged)
         if change["kind"] not in INSTANCE_KINDS
     ]
-    issues = definition_issues(model, changes)
+    return definition_issue_entries(model, changes)
+
+
+def _merged_definition_issues(db, workspace_id, current_version_id, model) -> list[str]:
+    """Check definitions changed since the current published version on the merged result."""
+    return list(
+        dict.fromkeys(
+            entry["message"]
+            for entry in _merged_definition_issue_entries(
+                db, workspace_id, current_version_id, model
+            )
+        )
+    )
+
+
+def _check_merged_definitions(db, workspace_id, current_version_id, model):
+    """Each side passed structural checks, but their merge or draft can still leave
+    a bound object incomplete. Re-check the definitions this publish changes."""
+    issues = _merged_definition_issues(db, workspace_id, current_version_id, model)
     if issues:
         raise ServiceError(
             "发布后的模型不完整：" + "；".join(issues),
@@ -683,7 +606,7 @@ def publish_session(
     )
     if not item:
         raise ServiceError("建模会话不存在", code="SESSION_NOT_FOUND", status_code=404)
-    require_draft_edit(db, item)
+    require_open_session(item)
     if (
         body.expected_merged_snapshot_sha256 is None
         or "expected_current_version_id" not in body.model_fields_set
@@ -691,18 +614,17 @@ def publish_session(
         raise ServiceError(
             "发布需要最新预览的版本和内容哈希", code="PREVIEW_OUTDATED", status_code=409
         )
-    # All five active states, not just the two obvious ones: a run parked on
-    # waiting_input or waiting_permission is still live, and publishing a draft
-    # the agent is mid-way through rewriting would capture a half-applied model.
-    if item.revision != body.session_revision or item.task_status in ACTIVE_RUN_STATUSES:
+    # Legacy task_status is no longer updated in Phase 2 (dropped in Phase 3);
+    # only revision mismatch invalidates the preview.
+    if item.revision != body.session_revision:
         if body.strict:
             raise ServiceError(
-                "会话已变化或仍在生成，请重新预览",
+                "会话已变化，请重新预览",
                 code="PREVIEW_OUTDATED",
                 status_code=409,
                 details={"current_version_id": space.current_version_id},
             )
-        raise SessionRequestError(409, "会话已变化或仍在生成，请刷新后发布")
+        raise SessionRequestError(409, "会话已变化，请刷新后发布")
     from ontofoundry_api.services.instance_store import change_sequence
 
     if body.expected_instance_change_sequence != change_sequence(db, workspace_id):
@@ -755,6 +677,17 @@ def publish_session(
                 "merged": merged,
             },
         )
+    # Validate the merged snapshot before canonical hashing or dataset checks so a
+    # structurally invalid 3-way merge returns 422 with diagnostics instead of 500.
+    try:
+        OntologyDraft.model_validate(merged)
+    except (ValidationError, ValueError) as exc:
+        raise ServiceError(
+            "发布草稿校验失败：" + str(exc),
+            code="VALIDATION_FAILED",
+            status_code=422,
+            details={"errors": [{"message": str(exc)}]},
+        ) from exc
     if body.strict and merge.merged_sha256 != body.expected_merged_snapshot_sha256:
         raise ServiceError(
             "待发布内容与预览不一致，请重新预览",
@@ -775,9 +708,12 @@ def publish_session(
     )
     try:
         model = OntologyDraft.model_validate(merged)
-    except ValidationError as exc:
+    except (ValidationError, ValueError) as exc:
         raise ServiceError(
-            "发布草稿校验失败：" + str(exc), code="VALIDATION_FAILED", status_code=422
+            "发布草稿校验失败：" + str(exc),
+            code="VALIDATION_FAILED",
+            status_code=422,
+            details={"errors": [{"message": str(exc)}]},
         ) from exc
     _check_merged_definitions(db, workspace_id, space.current_version_id, model)
     try:
@@ -796,7 +732,6 @@ def publish_session(
             session_id=session_id,
             commit=False,
         )
-        item.human_batch_id = None
         item.base_version_id = version.id
         item.base_version_sha256 = snapshot_sha256(final_draft)
         # The session continues from exactly what was published: same
@@ -804,8 +739,6 @@ def publish_session(
         item.draft_json = final_draft
         item.draft_sha256 = item.base_version_sha256
         item.revision += 1
-        # Everything decided so far is now part of a version: closed (§4.4).
-        item.published_revision = item.revision
         item.updated_at = utc_now()
         _record_draft_diffs(
             db,
@@ -813,6 +746,7 @@ def publish_session(
             session_id=session_id,
             actor_id=user.id,
             diffs=draft_diffs,
+            version_id=version.id,
             at=item.updated_at,
         )
         change_log.record_version_event(
@@ -837,6 +771,153 @@ def publish_session(
     return {"version": version_summary(version), "session": session_response(db, item)}
 
 
+def evaluate_merged_publish(
+    db: Session,
+    workspace_id: str,
+    item: ModelingSessionRecord,
+    settings,
+) -> dict[str, Any]:
+    """Shared B/L/D merge + validation + dataset/definition/instance checks
+    used by both publish-preview and /publish-issues (fix #6)."""
+    from ontofoundry_api.services.instance_store import (
+        change_sequence,
+        publish_impact_with_notices,
+    )
+    from ontofoundry_api.services.join_validation import dataset_checks
+
+    space = get_workspace(db, workspace_id)
+    merge = three_way(
+        version_snapshot(db, workspace_id, item.base_version_id),
+        version_snapshot(db, workspace_id, space.current_version_id),
+        session_draft(item),
+        workspace_id,
+    )
+    if merge.conflicts:
+        conflict_issues = [
+            {
+                "target_kind": conflict.get("element_kind"),
+                "target_id": str(conflict["element_id"]) if conflict.get("element_id") else None,
+                "code": "MERGE_CONFLICTS",
+                "message": f"{conflict.get('element_label') or conflict.get('key')}：与最新版本存在合并冲突，请先解决",
+                "category": "structure",
+            }
+            for conflict in merge.conflicts
+        ]
+        return {
+            "space": space,
+            "merge": merge,
+            "conflicts": merge.conflicts,
+            "report": None,
+            "dataset_checks": [],
+            "instance_impact": None,
+            "issues": conflict_issues,
+            "warnings": [],
+        }
+
+    report = validate_draft(merge.merged, space)
+    issues: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = list(report.get("warnings") or [])
+
+    for err in report.get("errors") or []:
+        issues.append(
+            {
+                "target_kind": None,
+                "target_id": None,
+                "code": err.get("code") or "VALIDATION_FAILED",
+                "message": err.get("message") or str(err),
+                "category": "structure",
+            }
+        )
+
+    instance_impact = {"instance_change_sequence": 0, "affected_instances": []}
+    if not report["publishable"]:
+        # Stop before dataset_checks/CoreDraft parsing when structural validation
+        # already failed on the merged snapshot (prevents 500 on invalid merges).
+        instance_impact["instance_change_sequence"] = change_sequence(db, workspace_id)
+        return {
+            "space": space,
+            "merge": merge,
+            "conflicts": [],
+            "report": report,
+            "dataset_checks": [],
+            "instance_impact": instance_impact,
+            "issues": issues,
+            "warnings": warnings,
+        }
+
+    checks = dataset_checks(db, workspace_id, merge.latest, merge.merged, settings)
+    for check in checks:
+        if not check["valid"]:
+            for diag in check["diagnostics"]:
+                if diag.get("severity", "error") == "error":
+                    issues.append(
+                        {
+                            "target_kind": "dataset",
+                            "target_id": check["dataset_id"],
+                            "code": diag.get("code") or "DATASET_SOURCE_INVALID",
+                            "message": f"数据集 {check.get('display_name') or check['name']}：{diag['message']}",
+                            "category": "dataset",
+                        }
+                    )
+
+    merged_model = OntologyDraft.model_validate(merge.merged)
+    def_entries = _merged_definition_issue_entries(
+        db, workspace_id, space.current_version_id, merged_model
+    )
+    if def_entries:
+        issues.extend(def_entries)
+        def_messages = list(dict.fromkeys(e["message"] for e in def_entries))
+        report = {
+            **report,
+            "errors": [
+                *(report.get("errors") or []),
+                *[
+                    {"severity": "error", "code": "ACCEPT_CHECK_FAILED", "message": msg}
+                    for msg in def_messages
+                ],
+            ],
+            "publishable": False,
+        }
+    instance_impact, notices = publish_impact_with_notices(
+        db, workspace_id, merge.merged, item.id
+    )
+    if notices:
+        notice_warnings = [
+            {"severity": "warning", "code": "RULE_NOT_CHECKED", "message": msg}
+            for msg in notices
+        ]
+        warnings.extend(notice_warnings)
+        report = {
+            **report,
+            "warnings": [*(report.get("warnings") or []), *notice_warnings],
+        }
+    if instance_impact["affected_instances"]:
+        report = {**report, "publishable": False}
+        for inst in instance_impact["affected_instances"]:
+            issues.append(
+                {
+                    "target_kind": inst["target_kind"],
+                    "target_id": inst["target_id"],
+                    "code": "INSTANCE_CHECK_FAILED",
+                    "message": inst["reason"],
+                    "category": "instance",
+                }
+            )
+    if any(not c["valid"] for c in checks):
+        report = {**report, "publishable": False}
+
+    return {
+        "space": space,
+        "merge": merge,
+        "conflicts": [],
+        "report": report,
+        "dataset_checks": checks,
+        "instance_impact": instance_impact,
+        "issues": issues,
+        "warnings": warnings,
+    }
+
+
 def preview_definition(
     workspace_id: str,
     session_id: str,
@@ -846,22 +927,16 @@ def preview_definition(
 ):
     """Exactly what publishing now would produce: the B/L/D merge of base,
     latest and draft, validated and compiled, with the values publish checks."""
-    from ontofoundry_api.services.join_validation import dataset_checks
-
     item = lock_session(db, workspace_id, session_id)
-    require_draft_edit(db, item)
+    require_open_session(item)
     if item.revision != body.session_revision:
         raise ServiceError(
             "草稿已更新，请重新预览", code="SESSION_REVISION_CHANGED", status_code=409
         )
-    space = get_workspace(db, workspace_id)
-    merge = three_way(
-        version_snapshot(db, workspace_id, item.base_version_id),
-        version_snapshot(db, workspace_id, space.current_version_id),
-        session_draft(item),
-        workspace_id,
-    )
-    if merge.conflicts:
+    evaluated = evaluate_merged_publish(db, workspace_id, item, settings)
+    space = evaluated["space"]
+    merge = evaluated["merge"]
+    if evaluated["conflicts"]:
         raise ServiceError(
             f"与最新版本存在 {len(merge.conflicts)} 处冲突，请先解决",
             code="MERGE_CONFLICTS",
@@ -871,18 +946,9 @@ def preview_definition(
                 "current_version_id": space.current_version_id,
             },
         )
-    report = validate_draft(merge.merged, space)
-    from ontofoundry_api.services.instance_store import publish_impact
-
-    instance_impact = {"instance_change_sequence": 0, "affected_instances": []}
-    if report["publishable"]:
-        instance_impact = publish_impact(db, workspace_id, merge.merged, session_id)
-        if instance_impact["affected_instances"]:
-            report = {**report, "publishable": False}
-    else:
-        from ontofoundry_api.services.instance_store import change_sequence
-
-        instance_impact["instance_change_sequence"] = change_sequence(db, workspace_id)
+    report = evaluated["report"]
+    checks = evaluated["dataset_checks"]
+    instance_impact = evaluated["instance_impact"]
     current = current_version(db, workspace_id) if space.current_version_id else None
     changes = element_changes(merge.latest, merge.merged)
     base = (
@@ -890,6 +956,12 @@ def preview_definition(
         if item.base_version_id
         else None
     )
+    try:
+        merged_sha = merge.merged_sha256
+    except ValidationError:
+        from ontofoundry_api.domain.canonical import domain_sha256
+
+        merged_sha = domain_sha256(merge.merged)
     return {
         "revision": item.revision,
         "session_revision": item.revision,
@@ -907,7 +979,7 @@ def preview_definition(
         )
         + 1,
         "current_version_sha256": snapshot_sha256(merge.latest),
-        "merged_snapshot_sha256": merge.merged_sha256,
+        "merged_snapshot_sha256": merged_sha,
         **instance_impact,
         "merged_model": merge.merged,
         "validation": report,
@@ -915,9 +987,7 @@ def preview_definition(
         "labels": element_labels(merge.latest, merge.merged),
         "impacts": impacts(changes, merge.merged),
         "auto_merged": auto_merged(merge),
-        "dataset_checks": dataset_checks(
-            db, workspace_id, merge.latest, merge.merged, settings
-        ),
+        "dataset_checks": checks,
     }
 
 

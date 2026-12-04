@@ -23,23 +23,40 @@ MaterialLookup = Callable[[str], tuple[str, list[str]] | None]
 
 
 class EvidenceError(ValueError):
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, *, element_id: str | None = None) -> None:
         super().__init__(message)
         self.code = code
+        self.element_id = element_id
 
 
 def check_material_evidence(evidence: dict, lookup: MaterialLookup, where: str) -> None:
-    found = lookup(str(evidence["material_id"]))
+    material_id = evidence.get("material_id")
+    if not isinstance(material_id, str) or not material_id.strip():
+        raise EvidenceError("EVIDENCE_INVALID", f"{where}：材料证据缺少有效的 material_id")
+    found = lookup(material_id)
     if found is None:
         raise EvidenceError(
-            "EVIDENCE_INVALID", f"{where}：材料 {evidence['material_id']} 不属于当前空间"
+            "EVIDENCE_INVALID", f"{where}：材料 {material_id} 不属于当前空间"
         )
     sha, lines = found
     if evidence.get("material_sha256") != sha:
         raise EvidenceError(
             "EVIDENCE_INVALID", f"{where}：材料哈希缺失或与已保存的材料不一致"
         )
-    start, end = evidence["locator"]["line_start"], evidence["locator"]["line_end"]
+    locator = evidence.get("locator")
+    if not isinstance(locator, dict):
+        raise EvidenceError("EVIDENCE_INVALID", f"{where}：材料证据缺少有效的 locator")
+    start, end = locator.get("line_start"), locator.get("line_end")
+    if (
+        isinstance(start, bool)
+        or not isinstance(start, int)
+        or isinstance(end, bool)
+        or not isinstance(end, int)
+    ):
+        raise EvidenceError(
+            "EVIDENCE_INVALID",
+            f"{where}：材料证据 locator 缺少有效的整数 line_start / line_end",
+        )
     if start < 1 or end < start or end > len(lines):
         raise EvidenceError("EVIDENCE_INVALID", f"{where}：证据行号超出材料范围")
     quote = " ".join((evidence.get("quote") or "").split())
@@ -68,6 +85,7 @@ def reconcile_draft_evidence(
     actor_id: str,
     now: datetime,
     collections=EVIDENCE_COLLECTIONS,
+    preserve_manual_evidence: bool = False,
 ) -> dict[str, Any]:
     """Check a draft about to be saved against the stored one; stamp new
     manual evidence with the author and time. Returns the draft to store."""
@@ -80,14 +98,14 @@ def reconcile_draft_evidence(
             ids = [str(e["id"]) for e in element.get("evidence") or []]
             if len(ids) != len(set(ids)):
                 raise EvidenceError(
-                    "EVIDENCE_ID_DUPLICATE", f"{collection}[{element_id}]：证据 id 重复"
+                    "EVIDENCE_ID_DUPLICATE", f"{collection}[{element_id}]：证据 id 重复", element_id=element_id
                 )
             kept_ids = set()
             for position, evidence in enumerate(element.get("evidence") or []):
                 evidence_id = str(evidence["id"])
                 if evidence_id in owners and owners[evidence_id] != element_id:
                     raise EvidenceError(
-                        "EVIDENCE_ID_DUPLICATE", "证据 UUID 不能转移到其他元素"
+                        "EVIDENCE_ID_DUPLICATE", "证据 UUID 不能转移到其他元素", element_id=element_id
                     )
                 kept_ids.add(evidence_id)
                 where = f"{collection}[{element_id}].evidence[{position}]"
@@ -100,13 +118,23 @@ def reconcile_draft_evidence(
                             raise EvidenceError(
                                 "MANUAL_EVIDENCE_IMMUTABLE",
                                 f"{where}：人工证据保存后不能修改",
+                                element_id=element_id,
                             )
                         continue
-                    evidence["created_by"] = actor_id
-                    evidence["created_at"] = now.isoformat()
+                    if not (
+                        preserve_manual_evidence
+                        and evidence.get("created_by")
+                        and evidence.get("created_at")
+                    ):
+                        evidence["created_by"] = actor_id
+                        evidence["created_at"] = now.isoformat()
                     continue
                 if not unchanged:
-                    check_material_evidence(evidence, lookup, where)
+                    try:
+                        check_material_evidence(evidence, lookup, where)
+                    except EvidenceError as exc:
+                        exc.element_id = element_id
+                        raise
             for evidence_id, evidence in old.items():
                 if (
                     evidence_id not in kept_ids
@@ -116,5 +144,6 @@ def reconcile_draft_evidence(
                     raise EvidenceError(
                         "MANUAL_EVIDENCE_IMMUTABLE",
                         f"{collection}[{element_id}]：不能删除他人录入的人工证据",
+                        element_id=element_id,
                     )
     return draft

@@ -4,9 +4,11 @@ from types import SimpleNamespace
 
 import pytest
 from core1_query_fixtures import source_database
+from sqlalchemy import Column, MetaData, String, Table
+from sqlalchemy.dialects import mysql, postgresql, sqlite
 
 from ontofoundry_api.services.instance_neighborhood import database_neighborhood
-from ontofoundry_api.services.instance_plan import query_instances
+from ontofoundry_api.services.instance_plan import contains_filter, query_instances
 
 
 @pytest.mark.parametrize(
@@ -111,3 +113,21 @@ def test_neighborhood_uses_declared_join_columns(
         assert len(result["objects"]) <= 100 and len(result["links"]) <= 300
     finally:
         engine.dispose()
+
+
+def test_contains_filter_omits_escape_for_mysql_doris_and_escapes_wildcards():
+    table = Table("dim_store", MetaData(), Column("store_name", String))
+    needle = r"100%_test\branch"
+
+    mysql_expr = contains_filter(table.c.store_name, needle, dialect_name="mysql")
+    mysql_compiled = mysql_expr.compile(dialect=mysql.dialect())
+    mysql_sql = str(mysql_compiled)
+    assert "ESCAPE" not in mysql_sql.upper(), mysql_sql
+    assert "LIKE" in mysql_sql.upper(), mysql_sql
+    assert list(mysql_compiled.params.values()) == [r"%100\%\_test\\branch%"]
+
+    # Non-MySQL/Doris dialects keep SQLAlchemy's standard autoescape clause.
+    for name, dialect in (("postgresql", postgresql.dialect()), ("sqlite", sqlite.dialect())):
+        expr = contains_filter(table.c.store_name, needle, dialect_name=name)
+        compiled = expr.compile(dialect=dialect)
+        assert "ESCAPE" in str(compiled).upper(), str(compiled)

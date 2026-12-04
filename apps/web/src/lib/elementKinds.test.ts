@@ -26,7 +26,6 @@ import {
   INSTANCE_COLLECTION_KEYS,
   INSTANCE_TARGET_KINDS,
   KIND_BY_COLLECTION,
-  LOCKED_PROPOSAL_FIELDS,
   NAMED_DRAFT_COLLECTIONS,
   NAVIGABLE_SEARCH_KINDS,
   PUBLISH_KIND_ORDER,
@@ -147,9 +146,5 @@ describe("frontend element-kind and collection coverage", () => {
       schemaCollections,
       ["properties", "rules", "mappings"],
     );
-  });
-
-  it("keeps locked proposal review fields explicit", () => {
-    expect([...LOCKED_PROPOSAL_FIELDS].sort()).toEqual(["effects", "evidence", "extends", "id", "parameters", "type_id"]);
   });
 });

@@ -44,6 +44,7 @@ services:
       ONTOFOUNDRY_CORS_ORIGINS: ${ONTOFOUNDRY_CORS_ORIGINS:-}
       ONTOFOUNDRY_PUBLIC_BASE_URL: ${ONTOFOUNDRY_PUBLIC_BASE_URL:-}
       ONTOFOUNDRY_MCP_TOKEN: ${ONTOFOUNDRY_MCP_TOKEN-ontofoundry-mcp-default-token}
+      ONTOFOUNDRY_MODELING_MCP_TOKEN: ${ONTOFOUNDRY_MODELING_MCP_TOKEN:-}
       ONTOFOUNDRY_DATABASE_URL: postgresql+psycopg://ontofoundry:ontofoundry@postgres:5432/ontofoundry
       # Uploaded material and import artifacts are local files; keep them on a
       # named volume so recreating the container does not orphan material rows.

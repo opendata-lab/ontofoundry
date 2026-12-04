@@ -2,6 +2,8 @@
 
 日期：2026-11-15。状态：AC-03（PR #75）、AC-12（PR #76）已实施；AC-01、02、04、05、08、09、10、11 见[实施计划](../plans/2026-11-15-accept-completeness-plan.md)；AC-07 已实施（`domain/rule_evaluation.py`）；验证待实施。来源：用户 2026-11-15 决定（“提案可以不完整，接受时必须修好”）；Codex 校验阶段审查（`~/.agents/handoffs/2026-11-15-codex-validation-review/`）；Codex 对本设计的审查（`~/.agents/handoffs/2026-11-15-codex-accept-checks-review/`），其中的实现约束已并入 AC-04、AC-07。
 
+> **修订（2026-12-01）**：接受时检查改为发布前问题，见[架构简化](2026-12-01-modeling-mcp.md) MM-02。
+
 ## 1. 问题
 
 智能体提交的提案可以不完整，但目前接受时也不检查，缺口直接进入模型：

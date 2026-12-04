@@ -12,14 +12,7 @@ from ontofoundry_api.db_models import (
     InstanceHistoryRecord,
     ModelingSessionRecord,
     OntologyVersionRecord,
-    ProposalBatchRecord,
-    ProposalItemRecord,
 )
-from ontofoundry_api.services.session_gate import occupied
-
-# A run that is still being produced may yet cite its uploaded materials; once
-# it settles, its generated batch carries the manifest that matters.
-UNSETTLED_RESULT_STATES = {"processing"}
 
 COLLECTIONS = {
     "object_types": "object_type", "link_types": "link_type",
@@ -82,23 +75,14 @@ def material_usage(db: Session, workspace_id: str, material_ids: set[str]) -> di
         element("material_object" if row.owner_kind == "instance" else "material_link", row.owner_id, [row.before, row.after])
     for row in db.scalars(select(ImportRecord).where(ImportRecord.workspace_id == workspace_id)):
         mark("导入报告", row.material_id)
-    for row in db.scalars(select(ProposalItemRecord).where(ProposalItemRecord.workspace_id == workspace_id)):
-        values = [row.evidence_json, row.before_json, row.after_json]
-        mark("提案", values)
-        element(row.target_kind, row.target_id, [row.evidence_json,
-            (row.before_json or {}).get("evidence", []), (row.after_json or {}).get("evidence", [])])
-    for row in db.scalars(select(ProposalBatchRecord).where(ProposalBatchRecord.workspace_id == workspace_id)):
-        mark("运行清单", row.material_manifest_json)
     for row in db.scalars(select(ModelingSessionRecord).where(ModelingSessionRecord.workspace_id == workspace_id)):
-        mark("会话草稿", [row.draft_json, row.material_ids, row.candidates_json])
-        if occupied(row) or row.result_state in UNSETTLED_RESULT_STATES:
-            mark("运行清单", [row.run_manifest_json, row.uploaded_material_ids])
+        mark("会话草稿", row.draft_json)
         snapshot(row.draft_json)
     for row in db.scalars(select(OntologyVersionRecord).where(OntologyVersionRecord.workspace_id == workspace_id)):
         mark("已发布版本", row.snapshot_json)
         snapshot(row.snapshot_json)
 
-    order = ["实例证据", "实例历史", "导入报告", "提案", "运行清单", "会话草稿", "已发布版本"]
+    order = ["实例证据", "实例历史", "导入报告", "会话草稿", "已发布版本"]
     return {material_id: MaterialUsage(
         **{collection: len(elements[material_id][kind]) for collection, kind in COLLECTIONS.items()},
         references=[label for label in order if label in references[material_id]],

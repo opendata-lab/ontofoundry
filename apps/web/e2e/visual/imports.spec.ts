@@ -22,7 +22,7 @@ test("import upload, report expansion and explicit confirmation", async ({ page 
   await page.evaluate(() => document.fonts.ready);
   await expect(page).toHaveScreenshot("import-preview.png", { fullPage: true });
   await dialog.getByRole("button", { name: "下一步", exact: true }).click();
-  await expect(dialog.getByText("确认后将创建独立会话和待审提案")).toBeVisible();
+  await expect(dialog.getByText("确认后将创建独立会话并写入草稿")).toBeVisible();
   expect(confirmed).toBe(false);
   await expect(page).toHaveScreenshot("import-confirm.png", { fullPage: true });
   await dialog.getByRole("button", { name: "取消", exact: true }).click();

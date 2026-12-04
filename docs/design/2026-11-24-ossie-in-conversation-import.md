@@ -2,6 +2,8 @@
 
 日期：2026-11-24，2026-11-25 重写。状态：用户已确认方向，待实施。来源：内网大型 Ossie 材料重放（`2026-11-18-large-material-modeling.md` §7）；用户 2026-11-19“在对话里识别到是 Ossie 后用脚本处理导入”；Ossie 导入修复 PR #106、#107、#109。
 
+> **修订（2026-12-01）**：发消息时的隐式导入取消，改走显式导入，见[架构简化](2026-12-01-modeling-mcp.md) MM-12。
+
 本文替代本文件的前一版（“智能体调脚本、平台接口返回片段”，见 git 历史）。前一版经 Codex、Gemini Neon 两轮设计评审和一轮计划评审，记录在 `~/.agents/handoffs/2026-11-24-codex-ossie-in-conversation-review/`、`2026-11-24-neon-ossie-in-conversation-review/`、`2026-11-25-codex-ossie-in-conversation-plan-review/`。用户 2026-11-25 逐项审视复杂度后改为本方案，理由见 §6。
 
 ## 1. 问题

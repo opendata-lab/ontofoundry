@@ -10,6 +10,7 @@
     "test": "vitest",
     "test:visual": "playwright test",
     "test:visual:update": "playwright test --update-snapshots",
+    "test:fullflow": "../../apps/api/.venv/bin/python ../../scripts/e2e/run_fullflow.py",
     "preview": "vite preview --host 127.0.0.1",
     "generate:core-types": "node ../../scripts/generate_core_types.mjs",
     "check:core-types": "node ../../scripts/generate_core_types.mjs --check"
@@ -21,9 +22,7 @@
     "@xyflow/react": "^12.10.0",
     "antd": "5.27.4",
     "dayjs": "1.11.23",
-    "dompurify": "^3.4.15",
     "lucide-react": "^0.468.0",
-    "marked": "^17.0.6",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "react-router-dom": "^7.6.0"

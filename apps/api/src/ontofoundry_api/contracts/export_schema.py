@@ -13,10 +13,6 @@ from ontofoundry_api.contracts.gateway import gateway_schema
 from ontofoundry_api.contracts.imports import imports_schema
 from ontofoundry_api.contracts.instances import instances_schema
 from ontofoundry_api.contracts.materials import MaterialOverview
-from ontofoundry_api.contracts.proposal_submit import (
-    ProposalSubmitResponse,
-    no_change_schema,
-)
 from ontofoundry_api.contracts.proposals import result_schema
 from ontofoundry_api.contracts.read_models import read_models_schema
 from ontofoundry_api.contracts.session_writes import session_writes_schema
@@ -112,24 +108,6 @@ def export(*, check=False):
             raise SystemExit("接口读模型 schema 与模型不一致，请重新生成")
     else:
         READ_TARGET.write_text(read_payload)
-    for model, name in ((ProposalSubmitResponse, "proposal-submit"),):
-        target = Path(__file__).with_name(f"ontofoundry.{name}.v1.schema.json")
-        schema = {"$schema": "https://json-schema.org/draft/2020-12/schema", **model.model_json_schema()}
-        payload = json.dumps(schema, ensure_ascii=False, indent=2) + "\n"
-        if check:
-            if not target.exists() or target.read_text() != payload:
-                raise SystemExit(f"{name} schema 与模型不一致，请重新生成")
-        else:
-            target.write_text(payload)
-    no_change_target = Path(__file__).with_name("ontofoundry.no-change.v1.schema.json")
-    no_change_payload = (
-        json.dumps(no_change_schema(), ensure_ascii=False, indent=2, sort_keys=True) + "\n"
-    )
-    if check:
-        if not no_change_target.exists() or no_change_target.read_text() != no_change_payload:
-            raise SystemExit("no-change schema 与模型不一致，请重新生成")
-    else:
-        no_change_target.write_text(no_change_payload)
     material_schema = MaterialOverview.model_json_schema(mode="serialization")
     material_schema["$schema"] = "https://json-schema.org/draft/2020-12/schema"
     material_schema["$id"] = MATERIAL_TARGET.name

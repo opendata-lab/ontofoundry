@@ -16,5 +16,3 @@
 场景：`xinghe-retail/`（星河，5 表）、`qinghe-scale/`（青禾，34 表）、`accept-checks/`（岚汀，接受检查逐项埋问题）。
 
 `tool_stats.py <conversation.json> [--calls]` 统计一次对话的轮数和工具调用。
-
-概念范围评测的存档在 `../concept_scope/results/`。

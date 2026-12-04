@@ -8,7 +8,7 @@ from uuid import uuid4
 import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
-from sqlalchemy import JSON, DateTime, String, create_engine, inspect, text, update
+from sqlalchemy import JSON, DateTime, create_engine, inspect, text, update
 
 from ontofoundry_api.database import Base, build_session_factory
 from ontofoundry_api.db_models import ModelingSessionRecord, WorkspaceRecord
@@ -25,13 +25,6 @@ MIGRATION = (
     / "versions"
     / "20260921_000001_modeling_session_dataagent_columns.py"
 )
-ACTIVE_STATUSES = (
-    "submitting",
-    "queued",
-    "running",
-    "waiting_input",
-    "waiting_permission",
-)
 
 
 @pytest.fixture
@@ -47,7 +40,7 @@ def session_factory(tmp_path):
     engine.dispose()
 
 
-def _new_record(*, status: str = "idle") -> ModelingSessionRecord:
+def _new_record() -> ModelingSessionRecord:
     workspace_id = str(DEMO_WORKSPACE_ID)
     return ModelingSessionRecord(
         id=str(uuid4()),
@@ -59,10 +52,6 @@ def _new_record(*, status: str = "idle") -> ModelingSessionRecord:
         ).model_dump(mode="json"),
         base_version_sha256="0" * 64,
         draft_sha256="0" * 64,
-        candidates_json=[],
-        material_ids=[],
-        task_status=status,
-        task_detail="",
     )
 
 
@@ -74,70 +63,35 @@ def _load_migration():
     return module
 
 
-def test_new_session_has_explicit_dataagent_fields_and_defaults(session_factory):
-    expected = {
-        "dataagent_topic_id": None,
-        "dataagent_task_id": None,
-        "dataagent_task_mode": "",
-        "dataagent_run_token": None,
-        "uploaded_material_ids": [],
-        "last_result_task_id": None,
-        "result_state": "",
-        "result_warnings": [],
-        "result_claimed_at": None,
-    }
-
+def test_new_session_has_dataagent_topic_id_and_omits_dropped_run_columns(session_factory):
     with session_factory() as db:
         item = _new_record()
         db.add(item)
         db.commit()
         db.refresh(item)
-        assert {key: getattr(item, key) for key in expected} == expected
+        assert item.dataagent_topic_id is None
         projected = session_data(item)
-        assert {key: projected[key] for key in expected} == expected
+        assert projected["dataagent_topic_id"] is None
+        for dropped in (
+            "task_status",
+            "task_detail",
+            "dataagent_task_id",
+            "dataagent_task_mode",
+            "dataagent_run_token",
+            "uploaded_material_ids",
+            "last_result_task_id",
+            "result_state",
+            "result_warnings",
+            "result_claimed_at",
+            "mode",
+            "material_ids",
+            "table_scope",
+            "linked_tables",
+        ):
+            assert dropped not in projected
 
 
-def test_explicit_dataagent_model_columns_match_the_contract():
-    expected = {
-        "dataagent_topic_id": (String, 64, True, None),
-        "dataagent_task_id": (String, 64, True, None),
-        "dataagent_task_mode": (String, 8, False, ""),
-        "dataagent_run_token": (String, 32, True, None),
-        "uploaded_material_ids": (JSON, None, False, "[]"),
-        "last_result_task_id": (String, 64, True, None),
-        "result_state": (String, 20, False, ""),
-        "result_warnings": (JSON, None, False, "[]"),
-        "result_claimed_at": (DateTime, None, True, None),
-    }
-
-    for name, (type_class, length, nullable, server_default) in expected.items():
-        column = ModelingSessionRecord.__table__.c[name]
-        assert isinstance(column.type, type_class)
-        assert getattr(column.type, "length", None) == length
-        assert column.nullable is nullable
-        actual_default = (
-            str(column.server_default.arg) if column.server_default is not None else None
-        )
-        assert actual_default == server_default
-
-    assert ModelingSessionRecord.__table__.c.result_claimed_at.type.timezone is True
-
-
-@pytest.mark.parametrize("status", ACTIVE_STATUSES)
-def test_revise_refuses_draft_edits_while_a_run_is_active(session_factory, status):
-    # A session does one thing at a time: the draft a run started from is
-    # the draft its proposals are reviewed against.
-    with session_factory() as db:
-        item = _new_record(status=status)
-        db.add(item)
-        db.commit()
-
-        with pytest.raises(ServiceError) as exc_info:
-            revise(db, item, item.revision, draft_json=item.draft_json)
-        assert exc_info.value.status_code == 409
-
-
-def test_revise_cas_rejects_status_changed_by_another_transaction(session_factory):
+def test_revise_cas_rejects_revision_changed_by_another_transaction(session_factory):
     with session_factory() as setup_db:
         item = _new_record()
         setup_db.add(item)
@@ -147,13 +101,12 @@ def test_revise_cas_rejects_status_changed_by_another_transaction(session_factor
     with session_factory() as stale_db:
         stale_item = stale_db.get(ModelingSessionRecord, item_id)
         assert stale_item is not None
-        assert stale_item.task_status == "idle"
 
         with session_factory() as concurrent_db:
             concurrent_db.execute(
                 update(ModelingSessionRecord)
                 .where(ModelingSessionRecord.id == item_id)
-                .values(task_status="waiting_permission", revision=stale_item.revision + 1)
+                .values(title="并发标题", revision=stale_item.revision + 1)
             )
             concurrent_db.commit()
 
@@ -253,20 +206,3 @@ def test_migration_backfills_existing_rows_and_can_downgrade(tmp_path):
             column["name"]
             for column in inspect(connection).get_columns("modeling_sessions")
         } == {"id"}
-
-
-@pytest.mark.parametrize(
-    "status",
-    ["submitting", "queued", "running", "waiting_input", "waiting_permission"],
-)
-def test_publish_is_blocked_for_every_active_status(status):
-    """Publishing mid-run would capture a half-rewritten draft.
-
-    The guard used to list queued and running only, so a run parked on
-    waiting_input read as idle — and the publish page, which has no live run
-    state of its own, would happily publish a draft the agent was still
-    working on.
-    """
-    from ontofoundry_api.services.run_status import ACTIVE_RUN_STATUSES
-
-    assert status in ACTIVE_RUN_STATUSES

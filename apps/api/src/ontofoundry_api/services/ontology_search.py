@@ -9,8 +9,9 @@ from uuid import UUID
 
 from ontofoundry_api.contracts.read_models import OntologySearchRead, OntologySearchRequest
 from ontofoundry_api.domain.bindings import resolve_binding
-from ontofoundry_api.domain.core import CoreDraft
+from ontofoundry_api.domain.core import CoreDraft, MaterialLink, MaterialObject
 from ontofoundry_api.domain.graph import draft_index
+from ontofoundry_api.domain.instance_display import document_display_text
 from ontofoundry_api.domain.models import COLLECTIONS, ElementKind
 from ontofoundry_api.domain.snapshot import empty_snapshot
 from ontofoundry_api.services.access import (
@@ -416,6 +417,280 @@ def retrieve(
     return items, retrieval, remaining_fragments(query, coverage)
 
 
+def _mapping_search_elements(draft: CoreDraft) -> list[SearchElement]:
+    """Build searchable elements for DataMapping definitions in content-only search."""
+    index = draft_index(draft)
+    elements: list[SearchElement] = []
+    for mapping in draft.mappings:
+        owner = index.objects.get(mapping.type_id)
+        dataset_ids = [str(source.dataset_id) for source in mapping.sources]
+        synonyms: list[str] = []
+        if owner is not None:
+            synonyms.extend(owner.synonyms)
+        for source in mapping.sources:
+            dataset = index.datasets.get(source.dataset_id)
+            if dataset is not None:
+                synonyms.append(dataset.name)
+                if dataset.display_name:
+                    synonyms.append(dataset.display_name)
+                if dataset.table_name:
+                    synonyms.append(dataset.table_name)
+        for field_name, binding in mapping.fields.items():
+            synonyms.append(field_name)
+            if getattr(binding, "kind", None) == "column":
+                synonyms.append(binding.column)
+        owner_name = owner.name if owner is not None else str(mapping.type_id)
+        owner_display = owner.display_name if owner is not None else None
+        description = f"{mapping.binding_mode.value} " + (owner.description if owner is not None else "")
+        elements.append(
+            SearchElement(
+                str(mapping.id),
+                "mapping",
+                {
+                    "id": str(mapping.id),
+                    "name": owner_name,
+                    "display_name": owner_display,
+                    "description": description.strip(),
+                    "synonyms": list(dict.fromkeys(synonyms)),
+                    "type_id": str(mapping.type_id),
+                    "binding_mode": mapping.binding_mode.value,
+                    "source_count": len(mapping.sources),
+                    "field_count": len(mapping.fields),
+                    "dataset_ids": dataset_ids,
+                },
+            )
+        )
+    return elements
+
+
+def _instance_search_elements(
+    draft: CoreDraft, instance_items: Sequence[dict]
+) -> list[SearchElement]:
+    """Build searchable elements for active/staged document instances and links."""
+    index = draft_index(draft)
+    objects_by_id: dict[str, tuple[MaterialObject, str, str]] = {}
+    elements: list[SearchElement] = []
+    for entry in instance_items:
+        if entry.get("state") == "deleted":
+            continue
+        if entry.get("target_kind") != "material_object":
+            continue
+        obj = MaterialObject.model_validate(entry["element"])
+        display_text = document_display_text(draft, obj)
+        owner = index.objects.get(obj.type_id)
+        state = entry.get("state", "active")
+        objects_by_id[str(obj.id)] = (obj, display_text, state)
+        synonyms = [str(v) for v in obj.values.values() if v is not None and str(v).strip()]
+        if owner is not None:
+            synonyms.append(owner.name)
+            if owner.display_name:
+                synonyms.append(owner.display_name)
+        elements.append(
+            SearchElement(
+                str(obj.id),
+                "material_object",
+                {
+                    "id": str(obj.id),
+                    "name": display_text,
+                    "display_name": display_text,
+                    "description": " ".join(
+                        f"{k}={v}" for k, v in obj.values.items() if v is not None
+                    ),
+                    "synonyms": list(dict.fromkeys(synonyms)),
+                    "type_id": str(obj.type_id),
+                    "values": dict(list(obj.values.items())[:4]),
+                    "state": state,
+                },
+            )
+        )
+    for entry in instance_items:
+        if entry.get("state") == "deleted":
+            continue
+        if entry.get("target_kind") != "material_link":
+            continue
+        link = MaterialLink.model_validate(entry["element"])
+        link_type = index.links.get(link.type_id)
+        source_entry = objects_by_id.get(str(link.source_id))
+        target_entry = objects_by_id.get(str(link.target_id))
+        source_text = source_entry[1] if source_entry is not None else str(link.source_id)
+        target_text = target_entry[1] if target_entry is not None else str(link.target_id)
+        link_name = link_type.name if link_type is not None else str(link.type_id)
+        link_display = link_type.display_name if link_type is not None else None
+        synonyms = [link_name, source_text, target_text]
+        if link_display:
+            synonyms.append(link_display)
+        for endpoint in (source_entry, target_entry):
+            if endpoint is not None:
+                synonyms.extend(
+                    str(v) for v in endpoint[0].values.values() if v is not None and str(v).strip()
+                )
+        elements.append(
+            SearchElement(
+                str(link.id),
+                "material_link",
+                {
+                    "id": str(link.id),
+                    "name": f"{source_text} -> {target_text}",
+                    "display_name": link_display or link_name,
+                    "description": link_type.description if link_type is not None else "",
+                    "synonyms": list(dict.fromkeys(synonyms)),
+                    "type_id": str(link.type_id),
+                    "source_id": str(link.source_id),
+                    "target_id": str(link.target_id),
+                    "source_display_text": source_text,
+                    "target_display_text": target_text,
+                    "state": entry.get("state", "active"),
+                },
+            )
+        )
+    return elements
+
+
+def _content_item_summary(
+    element: SearchElement,
+    match: dict,
+    lookup: dict[str, SearchElement],
+    draft: CoreDraft,
+    *,
+    mappings: bool,
+    query: str,
+) -> dict:
+    if element.kind in SEARCHABLE_KINDS:
+        return item_summary(element, match, lookup, draft, mappings=mappings, query=query)
+    d = element.definition
+    index = draft_index(draft)
+    if element.kind == "mapping":
+        owner = index.objects.get(UUID(d["type_id"]))
+        return {
+            "id": element.id,
+            "kind": "mapping",
+            "type_id": d["type_id"],
+            "owner": {
+                "id": d["type_id"],
+                "name": owner.name if owner is not None else d["name"],
+                "display_name": owner.display_name if owner is not None else d.get("display_name"),
+            },
+            "binding_mode": d["binding_mode"],
+            "source_count": d["source_count"],
+            "field_count": d["field_count"],
+            "dataset_ids": d["dataset_ids"],
+            "match": match,
+        }
+    if element.kind == "material_object":
+        owner = index.objects.get(UUID(d["type_id"]))
+        return {
+            "id": element.id,
+            "kind": "material_object",
+            "type_id": d["type_id"],
+            "type": (
+                {"id": str(owner.id), "name": owner.name, "display_name": owner.display_name}
+                if owner is not None
+                else None
+            ),
+            "display_text": d["display_name"],
+            "values": d["values"],
+            "state": d["state"],
+            "match": match,
+        }
+    link_type = index.links.get(UUID(d["type_id"]))
+    return {
+        "id": element.id,
+        "kind": "material_link",
+        "type_id": d["type_id"],
+        "link_type": (
+            {"id": str(link_type.id), "name": link_type.name, "display_name": link_type.display_name}
+            if link_type is not None
+            else None
+        ),
+        "source_id": d["source_id"],
+        "target_id": d["target_id"],
+        "source_display_text": d["source_display_text"],
+        "target_display_text": d["target_display_text"],
+        "state": d["state"],
+        "match": match,
+    }
+
+
+def search_elements_in_content(
+    query: str,
+    draft: CoreDraft,
+    *,
+    instance_items: Sequence[dict] | None = None,
+    mappings: bool = True,
+    include_mapping_elements: bool = True,
+    include_instances: bool = True,
+    kinds: Sequence[str] | None = None,
+    expand: bool = True,
+    sources: Sequence[RecallSource] = DEFAULT_SOURCES,
+):
+    """Pure content-only search across definitions (optionally mappings) and instances (MM-14)."""
+    elements = list(visible_elements(draft, mappings=mappings))
+    if mappings and include_mapping_elements:
+        elements.extend(_mapping_search_elements(draft))
+    if include_instances and instance_items:
+        elements.extend(_instance_search_elements(draft, instance_items))
+    lookup = {e.id: e for e in elements}
+    hits: dict[str, RecallHit] = {}
+    coverage = []
+    retrieval = {"keyword": False, "vector": False}
+    for source in sources:
+        retrieval[source.name] = True
+        for hit in source.recall(query, elements):
+            if hit.id not in lookup:
+                continue
+            if hit.match["by"] == "name_in_query":
+                coverage.extend(hit.covered_spans)
+            if hit.id not in hits or hit.sort_key < hits[hit.id].sort_key:
+                hits[hit.id] = hit
+    if not query.strip():
+        # Ensure elements whose synthesized names are empty still appear in unfiltered listings.
+        for element in elements:
+            if element.id not in hits:
+                hits[element.id] = RecallHit(element.id, {"by": "query_in_name", "text": ""})
+    direct = sorted(hits.values(), key=lambda h: h.sort_key)
+    if expand and query.strip():
+        index = draft_index(draft)
+        for hit in direct:
+            elem = lookup[hit.id]
+            if elem.kind in SEARCHABLE_KINDS:
+                for identity, relation in expansion_targets(elem, draft, mappings=mappings):
+                    if identity in lookup and identity not in hits:
+                        hits[identity] = RecallHit(
+                            identity,
+                            {"by": "expansion", "via": {"id": hit.id, "relation": relation}},
+                        )
+                if elem.kind == "object_type" and mappings and include_mapping_elements:
+                    mapping = index.mappings_by_type.get(UUID(elem.id))
+                    if mapping is not None and str(mapping.id) in lookup and str(mapping.id) not in hits:
+                        hits[str(mapping.id)] = RecallHit(
+                            str(mapping.id),
+                            {"by": "expansion", "via": {"id": hit.id, "relation": "object_mapping"}},
+                        )
+            elif elem.kind == "mapping":
+                owner_id = elem.definition["type_id"]
+                if owner_id in lookup and owner_id not in hits:
+                    hits[owner_id] = RecallHit(
+                        owner_id,
+                        {"by": "expansion", "via": {"id": hit.id, "relation": "mapping_owner"}},
+                    )
+                for ds_id in elem.definition.get("dataset_ids", []):
+                    if ds_id in lookup and ds_id not in hits:
+                        hits[ds_id] = RecallHit(
+                            ds_id,
+                            {"by": "expansion", "via": {"id": hit.id, "relation": "mapping_dataset"}},
+                        )
+    ordered = sorted(hits.values(), key=lambda h: h.sort_key)
+    kind_filter = set(kinds) if kinds else None
+    items = [
+        _content_item_summary(
+            lookup[h.id], h.match, lookup, draft, mappings=mappings, query=query
+        )
+        for h in ordered
+        if not kind_filter or lookup[h.id].kind in kind_filter
+    ]
+    return items, retrieval, remaining_fragments(query, coverage)
+
+
 def search_ontology(
     db,
     workspace_id,
@@ -491,6 +766,7 @@ def search_ontology(
     response = {
         "workspace_id": workspace_id,
         "version_id": version_id or None,
+        "version_number": version.version_number if version_id else None,
         "items": page,
         "total": len(items),
         "next_cursor": cursor,

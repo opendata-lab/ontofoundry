@@ -1,4 +1,9 @@
-import type { ProposalItem, ProposalStatus, TargetKind } from "../../api/types";
+import type {
+  ChangeActorKind,
+  DraftIssueCategory,
+  TargetKind,
+  UnpublishedChangeAction,
+} from "../../api/types";
 
 export const KIND: Record<TargetKind, { label: string; color: string }> = {
   object_type: { label: "对象", color: "blue" },
@@ -14,47 +19,24 @@ export const KIND: Record<TargetKind, { label: string; color: string }> = {
   action: { label: "动作", color: "default" },
 };
 
-export const OPERATION: Record<ProposalItem["operation"], string> = {
-  create: "新增",
-  update: "修改",
-  delete: "删除",
+export const UNPUBLISHED_ACTION: Record<UnpublishedChangeAction, string> = {
+  added: "新增",
+  updated: "修改",
+  removed: "删除",
 };
 
-export const STATUS: Record<ProposalStatus, string> = {
-  pending: "待审",
-  accepted: "已接受",
-  rejected: "已拒绝",
-  superseded: "已被取代",
+export const ACTOR_KIND_LABEL: Record<ChangeActorKind, string> = {
+  human: "人工",
+  agent: "智能体",
+  import: "导入",
 };
 
-export const STATUS_COLOR: Record<ProposalStatus, string> = {
-  pending: "default",
-  accepted: "success",
-  rejected: "default",
-  superseded: "default",
+export const ISSUE_CATEGORY_LABEL: Record<DraftIssueCategory, string> = {
+  structure: "结构错误",
+  completeness: "待完善",
+  dataset: "数据来源",
+  instance: "实例校验",
 };
-
-/** Heading like "属性 · 供应商.信用等级". */
-export function itemTitle(item: ProposalItem) {
-  const name =
-    item.target_kind === "property" && item.owner_label ? `${item.owner_label}.${item.display_name}` : item.display_name;
-  return `${KIND[item.target_kind].label} · ${name}`;
-}
-
-/** Every pending item whose whole dependency group is pending too. */
-export function acceptableIds(items: ProposalItem[]) {
-  const byId = new Map(items.map((i) => [i.id, i]));
-  return items
-    .filter(
-      (i) =>
-        i.status === "pending" &&
-        i.dependency_group.every((id) => {
-          const dep = byId.get(id);
-          return !dep || dep.status === "pending" || dep.status === "accepted";
-        }),
-    )
-    .map((i) => i.id);
-}
 
 export const FIELD_LABELS: Record<string, string> = {
   display_name: "名称",

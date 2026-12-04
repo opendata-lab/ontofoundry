@@ -16,9 +16,8 @@ from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from jsonschema import Draft202012Validator
 from test_element_save import submit as submit_element_save
-from test_instance_store import baseline, create_instance
+from test_instance_store import accept_all, baseline, instance_update
 from test_modeling import ROOT, create_session, publish
-from test_t4_proposal_decisions import chain, current, decide, seed_batch, update
 
 from ontofoundry_api.contracts.session_writes import session_writes_schema
 from ontofoundry_api.services.workspaces import DEV_USER_ID
@@ -123,60 +122,47 @@ def test_no_update_or_delete_path_exists_for_change_events(client):
     }
 
 
-def test_human_save_coalesce_revert_and_rollback_record_two_layers(client):
+def test_human_save_records_direct_draft_events_and_rolls_back(client):
     session = create_session(client)
     target = session["draft"]["object_types"][0]
     target_id = target["id"]
 
-    # 1. First human save -> proposal:created (accepted) + draft:updated (cause_id -> proposal event)
+    # 1. First human save -> single draft:updated event (MM-01, no proposal layer).
     d1 = deepcopy(session["draft"])
     d1["object_types"][0]["description"] = "第一次人工修改"
     s1 = submit_element_save(client, d1, session=session).json()
 
     page1 = events_for(client, s1["id"], target_id=target_id).json()
-    assert len(page1["items"]) == 2
-    draft_ev1, prop_ev1 = page1["items"]
-    assert prop_ev1["subject"] == "proposal"
-    assert prop_ev1["action"] == "created"
-    assert prop_ev1["actor_kind"] == "human"
-    assert prop_ev1["actor_id"] == DEV_USER_ID
-    assert prop_ev1["run_token"] is None
-    assert prop_ev1["before"] is None
-    assert prop_ev1["after"]["status"] == "accepted"
-    assert prop_ev1["after"]["after"]["description"] == "第一次人工修改"
-
+    assert len(page1["items"]) == 1
+    draft_ev1 = page1["items"][0]
     assert draft_ev1["subject"] == "draft"
     assert draft_ev1["action"] == "updated"
-    assert draft_ev1["cause_id"] == prop_ev1["id"]
-    assert draft_ev1["proposal_id"] == prop_ev1["proposal_id"]
+    assert draft_ev1["actor_kind"] == "human"
+    assert draft_ev1["actor_id"] == DEV_USER_ID
+    assert draft_ev1["run_token"] is None
+    assert draft_ev1["proposal_id"] is None
     assert draft_ev1["before"]["description"] == target["description"]
     assert draft_ev1["after"]["description"] == "第一次人工修改"
 
-    # 2. Repeated save folds -> proposal:revised + draft:updated
+    # 2. Repeated save appends another draft:updated event.
     d2 = deepcopy(s1["draft"])
     d2["object_types"][0]["description"] = "第二次人工修改"
     s2 = submit_element_save(client, d2, session=s1).json()
     page2 = events_for(client, s2["id"], target_id=target_id).json()
-    assert len(page2["items"]) == 4
-    draft_ev2, prop_ev2 = page2["items"][:2]
-    assert prop_ev2["subject"] == "proposal"
-    assert prop_ev2["action"] == "revised"
-    assert prop_ev2["before"]["after"]["description"] == "第一次人工修改"
-    assert prop_ev2["after"]["after"]["description"] == "第二次人工修改"
-    assert draft_ev2["cause_id"] == prop_ev2["id"]
+    assert len(page2["items"]) == 2
+    draft_ev2 = page2["items"][0]
+    assert draft_ev2["subject"] == "draft"
+    assert draft_ev2["action"] == "updated"
     assert draft_ev2["before"]["description"] == "第一次人工修改"
     assert draft_ev2["after"]["description"] == "第二次人工修改"
 
-    # 3. Saving back to original value -> proposal:rejected + draft:updated
+    # 3. Saving back to original value appends a draft:updated event back to original.
     s3 = submit_element_save(client, session["draft"], session=s2).json()
     page3 = events_for(client, s3["id"], target_id=target_id).json()
-    assert len(page3["items"]) == 6
-    draft_ev3, prop_ev3 = page3["items"][:2]
-    assert prop_ev3["subject"] == "proposal"
-    assert prop_ev3["action"] == "rejected"
-    assert prop_ev3["before"]["status"] == "accepted"
-    assert prop_ev3["after"]["status"] == "rejected"
-    assert draft_ev3["cause_id"] == prop_ev3["id"]
+    assert len(page3["items"]) == 3
+    draft_ev3 = page3["items"][0]
+    assert draft_ev3["subject"] == "draft"
+    assert draft_ev3["action"] == "updated"
     assert draft_ev3["before"]["description"] == "第二次人工修改"
     assert draft_ev3["after"]["description"] == target["description"]
 
@@ -191,137 +177,7 @@ def test_human_save_coalesce_revert_and_rollback_record_two_layers(client):
     Draft202012Validator({"$ref": "#/$defs/ChangeEventPageRead", "$defs": schema["$defs"]}).validate(page3)
 
 
-def test_agent_submit_and_rollback_record_actor_and_run_token(client):
-    from test_proposal_submit import running_submit
-    from test_t3_proposal_results import result, some_items
-
-    session, manifest, endpoint, headers = running_submit(client)
-
-    # Failed submission writes no change events.
-    bad = client.post(endpoint, headers=headers, json={"items": [{"invalid": True}]})
-    assert bad.status_code == 200 and bad.json()["passed"] is False
-    assert events_for(client, session["id"]).json()["items"] == []
-
-    # Valid submission records proposal:created with actor_kind=agent, actor_id, run_token.
-    payload = result(manifest, some_items(session["draft"])[:1])
-    ok = client.post(endpoint, headers=headers, json=payload)
-    assert ok.status_code == 200 and ok.json()["passed"] is True, ok.json()
-
-    # Duplicate retry writes no extra events.
-    replay = client.post(endpoint, headers=headers, json=payload)
-    assert replay.status_code == 200 and replay.json()["passed"] is True
-
-    evs = events_for(client, session["id"]).json()["items"]
-    assert len(evs) == 1
-    ev = evs[0]
-    assert ev["subject"] == "proposal"
-    assert ev["action"] == "created"
-    assert ev["actor_kind"] == "agent"
-    assert ev["actor_id"] == DEV_USER_ID
-    assert ev["run_token"] == manifest["run_token"]
-    assert ev["after"]["status"] == "pending"
-
-
-def test_decisions_cascading_undo_and_restore_record_causal_links(client):
-    session = create_session(client)
-    batch = seed_batch(client, session, chain(session)[:2])
-    po, prop = batch["items"]
-
-    # Accept property (cascades to parent object_type)
-    accepted = decide(client, session, [(prop["id"], "accept")])
-    assert accepted.status_code == 200, accepted.text
-    s_after_accept = accepted.json()["session"]
-
-    evs_after_accept = events_for(client, s_after_accept["id"]).json()["items"]
-    # 2 proposals created (from seed_batch) + 2 proposals accepted + 2 drafts added = 6
-    assert len(evs_after_accept) == 6
-    draft_adds = [e for e in evs_after_accept if e["subject"] == "draft" and e["action"] == "added"]
-    prop_accepts = [e for e in evs_after_accept if e["subject"] == "proposal" and e["action"] == "accepted"]
-    assert len(draft_adds) == 2 and len(prop_accepts) == 2
-    accept_by_prop_id = {e["proposal_id"]: e for e in prop_accepts}
-    # Explicit decision was prop; po was pulled in as dependency so po's proposal event links to prop's.
-    assert accept_by_prop_id[prop["id"]]["cause_id"] is None
-    assert accept_by_prop_id[po["id"]]["cause_id"] == accept_by_prop_id[prop["id"]]["id"]
-    for d in draft_adds:
-        assert d["cause_id"] == accept_by_prop_id[d["proposal_id"]]["id"]
-
-    # Reject po -> cascades to prop; both proposals rejected & both drafts removed.
-    undone = decide(client, s_after_accept, [(po["id"], "reject")])
-    assert undone.status_code == 200, undone.text
-    s_after_undo = undone.json()["session"]
-    evs_after_undo = events_for(client, s_after_undo["id"]).json()["items"]
-    assert len(evs_after_undo) == 10
-    recent = evs_after_undo[:4]
-    undo_proposals = [e for e in recent if e["subject"] == "proposal" and e["action"] == "rejected"]
-    undo_drafts = [e for e in recent if e["subject"] == "draft" and e["action"] == "removed"]
-    assert len(undo_proposals) == 2 and len(undo_drafts) == 2
-    rej_by_prop_id = {e["proposal_id"]: e for e in undo_proposals}
-    assert rej_by_prop_id[po["id"]]["cause_id"] is None
-    assert rej_by_prop_id[prop["id"]]["cause_id"] == rej_by_prop_id[po["id"]]["id"]
-    for d in undo_drafts:
-        assert d["cause_id"] == rej_by_prop_id[d["proposal_id"]]["id"]
-
-    # Restore prop (cascades to po) -> only proposal events, zero new draft events.
-    restored = decide(client, s_after_undo, [(prop["id"], "restore")])
-    assert restored.status_code == 200, restored.text
-    evs_after_restore = events_for(client, s_after_undo["id"]).json()["items"]
-    assert len(evs_after_restore) == 12
-    assert all(e["subject"] == "proposal" and e["action"] == "restored" for e in evs_after_restore[:2])
-
-
-def test_proposal_edits_do_not_touch_draft_layer(client):
-    session = create_session(client)
-    obj = session["draft"]["object_types"][0]
-    ds = session["draft"]["datasets"][0]
-    [item_obj] = seed_batch(client, session, [update("object_type", obj, description="原提议")])["items"]
-    # 1. PATCH /proposals/{p}/after
-    r1 = client.patch(
-        ROOT + f"/sessions/{session['id']}/proposals/{item_obj['id']}/after",
-        json={"fields": {"description": "修订后描述"}, "expected_session_revision": session["revision"]},
-    )
-    assert r1.status_code == 200, r1.text
-    session = current(client, session)
-
-    # 2. Reject obj proposal, seed dataset proposal, PUT /proposals/{p}/dataset
-    assert decide(client, session, [(item_obj["id"], "reject")]).status_code == 200
-    session = current(client, session)
-    [item_ds] = seed_batch(client, session, [update("dataset", ds, description="数据集提议")])["items"]
-    edited_ds = deepcopy(ds)
-    edited_ds["description"] = "修订后数据集"
-    r2 = client.put(
-        ROOT + f"/sessions/{session['id']}/proposals/{item_ds['id']}/dataset",
-        json={"dataset": edited_ds, "expected_session_revision": session["revision"]},
-    )
-    assert r2.status_code == 200, r2.text
-    session = current(client, session)
-
-    # 3. Reject ds proposal, seed duplicate fact proposal, POST /proposals/{p}/fact-revision
-    assert decide(client, session, [(item_ds["id"], "reject")]).status_code == 200
-    session = current(client, session)
-    target_fact = baseline(client, session)["items"][0]
-    [item_fact] = seed_batch(client, session, [create_instance(session, target_fact["element"]["values"]["label"])])["items"]
-    revised_fact = deepcopy(target_fact["element"])
-    revised_fact["values"]["label"] = "事实修订后标签"
-    r3 = client.post(
-        ROOT + f"/sessions/{session['id']}/proposals/{item_fact['id']}/fact-revision",
-        json={
-            "expected_session_revision": session["revision"],
-            "target_id": target_fact["target_id"],
-            "expected_target_hash": target_fact["hash"],
-            "after": revised_fact,
-        },
-    )
-    assert r3.status_code == 200, r3.text
-
-    all_events = events_for(client, session["id"]).json()["items"]
-    # None of the 3 proposal revision actions created a draft event.
-    assert [e for e in all_events if e["subject"] == "draft"] == []
-    revised_events = [e for e in all_events if e["action"] == "revised"]
-    assert len(revised_events) == 3
-    assert {e["target_id"] for e in revised_events} == {obj["id"], ds["id"], target_fact["target_id"]}
-
-
-def test_import_confirm_and_completion_record_import_and_human_events(client):
+def test_import_confirm_records_import_draft_events(client):
     from test_core1_import_flow import count_document, import_root, preview
 
     wid = client.post(
@@ -343,29 +199,13 @@ def test_import_confirm_and_completion_record_import_and_human_events(client):
 
     evs = client.get(f"/api/v1/workspaces/{wid}/sessions/{sid}/change-events").json()["items"]
     assert len(evs) > 0
-    assert all(e["actor_kind"] == "import" and e["subject"] == "proposal" and e["action"] == "created" and e["run_token"] is None for e in evs)
-
-    # Complete the blocked count metric using the import completion endpoint.
-    report = client.get(import_root(wid, "ossie-0.2") + f"/{prev['import_id']}").json()
-    issue = next(c for c in report["completion"] if c["kind"] == "count_dataset")
-    session = client.get(f"/api/v1/workspaces/{wid}/sessions/{sid}").json()
-    comp = client.post(
-        import_root(wid, "ossie-0.2") + f"/{prev['import_id']}/completions",
-        json={
-            "idempotency_key": "complete-" + uuid4().hex[:8],
-            "issue_id": issue["issue_id"],
-            "expected_session_revision": session["revision"],
-            "expected_draft_sha256": session["draft_sha256"],
-            "dataset_id": issue["datasets"][0]["id"],
-        },
+    assert all(
+        e["actor_kind"] == "import"
+        and e["subject"] == "draft"
+        and e["action"] == "added"
+        and e["run_token"] is None
+        for e in evs
     )
-    assert comp.status_code == 200, comp.text
-    evs_after = client.get(f"/api/v1/workspaces/{wid}/sessions/{sid}/change-events").json()["items"]
-    assert len(evs_after) == len(evs) + 1
-    newest = evs_after[0]
-    assert newest["actor_kind"] == "human"
-    assert newest["subject"] == "proposal"
-    assert newest["action"] == "created"
 
 
 def test_resolve_merge_and_publish_record_draft_and_version_events(client):
@@ -413,11 +253,8 @@ def test_resolve_merge_and_publish_record_draft_and_version_events(client):
     b_events = events_for(client, s_b["id"], target_id=target_id).json()["items"]
     draft_row = next(e for e in b_events if e["subject"] == "draft" and e["after"] and e["after"].get("description") == "人工合并描述")
     assert draft_row["action"] == "updated"
+    assert draft_row["actor_kind"] == "human"
     assert draft_row["before"]["description"] == "会话B冲突描述"
-    # A value typed while resolving is the user's own edit: an accepted human proposal (§4.3).
-    proposal_row = next(e for e in b_events if e["id"] == draft_row["cause_id"])
-    assert proposal_row["subject"] == "proposal" and proposal_row["actor_kind"] == "human"
-    assert proposal_row["after"]["after"]["description"] == "人工合并描述"
 
 
 def test_resolving_with_the_latest_version_only_moves_the_base(client):
@@ -454,13 +291,13 @@ def test_change_events_pagination_and_cursor_validation(client):
         s = submit_element_save(client, d, session=s).json()
 
     full = events_for(client, s["id"], target_id=target_id, limit=50).json()
-    assert len(full["items"]) == 10
+    assert len(full["items"]) == 5
     assert full["next_cursor"] is None
 
     collected = []
     cursor = None
     while True:
-        page = events_for(client, s["id"], target_id=target_id, limit=3, cursor=cursor).json()
+        page = events_for(client, s["id"], target_id=target_id, limit=2, cursor=cursor).json()
         collected.extend(page["items"])
         cursor = page["next_cursor"]
         if cursor is None:
@@ -507,8 +344,6 @@ def test_publish_auto_merge_records_per_element_draft_events(client):
 
 
 def test_instance_relation_cascade_delete_and_restore_record_draft_events(client):
-    from test_instance_store import accept_all, instance_update
-
     session = create_session(client)
     customer = baseline(client, session)["items"][0]
     order = next(t for t in session["draft"]["object_types"] if t["name"] == "order")
@@ -540,10 +375,10 @@ def test_instance_relation_cascade_delete_and_restore_record_draft_events(client
         i["target_id"] for i in create_batch["items"] if i["target_kind"] == "material_link"
     )
 
-    # Accepting deletion of customer cascades to delete the relation.
+    # Deleting customer cascades to delete the relation.
     deletion = {**instance_update(customer), "operation": "delete", "after": None}
     session, del_batch = accept_all(client, session, [deletion])
-    del_prop_id = del_batch["items"][0]["id"]
+    del_event_id = del_batch["items"][0]["id"]
 
     link_events_after_delete = events_for(client, session["id"], target_id=link_id).json()["items"]
     cascade_del = link_events_after_delete[0]
@@ -551,36 +386,21 @@ def test_instance_relation_cascade_delete_and_restore_record_draft_events(client
     assert cascade_del["action"] == "removed"
     assert cascade_del["target_kind"] == "material_link"
     assert cascade_del["target_id"] == link_id
-    assert cascade_del["proposal_id"] == del_prop_id
     assert cascade_del["before"] is not None
     assert cascade_del["before"]["id"] == link_id
     assert cascade_del["after"] is None
+    assert cascade_del["cause_id"] == del_event_id
 
-    customer_accept_event = next(
-        e
-        for e in events_for(client, session["id"], target_id=customer["target_id"]).json()["items"]
-        if e["subject"] == "proposal" and e["action"] == "accepted"
+    # Undoing the deletion marks the cascaded link removal undone and restores the link.
+    undone = client.post(
+        ROOT + f"/sessions/{session['id']}/unpublished-changes/{del_event_id}/undo",
+        json={"expected_session_revision": session["revision"]},
     )
-    assert cascade_del["cause_id"] == customer_accept_event["id"]
-
-    # Undoing the deletion cascades to restore the relation.
-    undone = decide(client, session, [(del_prop_id, "reject")])
     assert undone.status_code == 200, undone.text
 
     link_events_after_undo = events_for(client, session["id"], target_id=link_id).json()["items"]
-    cascade_restore = link_events_after_undo[0]
-    assert cascade_restore["subject"] == "draft"
-    assert cascade_restore["action"] == "added"
-    assert cascade_restore["target_kind"] == "material_link"
-    assert cascade_restore["target_id"] == link_id
-    assert cascade_restore["proposal_id"] == del_prop_id
-    assert cascade_restore["before"] is None
-    assert cascade_restore["after"] is not None
-    assert cascade_restore["after"]["id"] == link_id
-
-    customer_reject_event = next(
-        e
-        for e in events_for(client, session["id"], target_id=customer["target_id"]).json()["items"]
-        if e["subject"] == "proposal" and e["action"] == "rejected"
+    cascade_after_undo = next(e for e in link_events_after_undo if e["id"] == cascade_del["id"])
+    assert cascade_after_undo["undone_at"] is not None
+    assert any(
+        i["target_id"] == link_id for i in baseline(client, undone.json()["session"])["items"]
     )
-    assert cascade_restore["cause_id"] == customer_reject_event["id"]

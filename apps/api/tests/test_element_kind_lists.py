@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import ast
 import inspect
-import json
 import re
 from pathlib import Path
 from typing import get_args
@@ -39,18 +38,11 @@ from ontofoundry_api.services import (
     import_matching,
     material_usage,
     mcp_ontology,
-    modeling_input,
     ontology_query,
     ontology_search,
-    proposal_alignment,
-    proposal_revision,
-    proposals,
     public_projection,
     version_diff,
 )
-
-REPO_ROOT = Path(__file__).resolve().parents[3]
-EXTRACT_KIT_DIR = REPO_ROOT / "integrations/dataagent/shared/references/extract-kit"
 
 ALL_KINDS = frozenset(kind.value for kind in ElementKind)
 CORE_KINDS = frozenset(kind.value for kind in COLLECTIONS)
@@ -80,7 +72,7 @@ def test_core_and_model_registries_stay_in_sync():
         for name in core.CoreDraft.model_fields
         if name not in {"schema_version", "workspace_id"}
     }
-    assert CORE_COLLECTIONS == draft_list_fields
+    assert draft_list_fields == CORE_COLLECTIONS
     assert tuple(COLLECTIONS.values()) == core.COLLECTIONS
     assert CORE_KINDS | INSTANCE_KINDS == ALL_KINDS
     assert not (CORE_KINDS & INSTANCE_KINDS)
@@ -284,17 +276,13 @@ def test_import_matching_rename_group_kinds():
 
 
 def test_proposals_and_diagnostics_lists():
-    # Proposal diagnostics map every registered ElementKind to a fixed extract-kit part
-    # whose example JSON actually contains a `create` item for that kind.
+    # Proposal diagnostics cover every registered ElementKind until proposal_diagnostics
+    # is removed in Phase 3 cleanup (extract-kit files were removed in Phase 1.E).
     _assert_coverage(
         set(KIT_PARTS),
         ALL_KINDS,
         frozenset(),
     )
-    for kind, part in KIT_PARTS.items():
-        items = json.loads((EXTRACT_KIT_DIR / f"{part}.json").read_text(encoding="utf-8"))
-        create_kinds = {item["target_kind"] for item in items if item.get("operation") == "create"}
-        assert kind in create_kinds, f"KIT_PARTS[{kind!r}] -> {part}.json has no create example for {kind!r}"
 
     # Proposal name-exchange grouping covers all named core kinds; mappings and
     # document instances have no unique `name` field.
@@ -303,24 +291,6 @@ def test_proposals_and_diagnostics_lists():
         ALL_KINDS,
         frozenset({"mapping", *INSTANCE_KINDS}),
     )
-
-    # Proposal KIND_LABELS currently omits value_type (preserved for zero behavior change).
-    _assert_coverage(
-        set(proposals.KIND_LABELS),
-        ALL_KINDS,
-        frozenset({"value_type"}),
-    )
-
-    # Similar-definition hints run only on named semantic concepts where near-duplicates
-    # are common; rules, datasets, mappings, value_types and instances are excluded.
-    _assert_coverage(
-        proposal_alignment.SIMILAR_KINDS,
-        ALL_KINDS,
-        frozenset({"rule", "dataset", "mapping", "value_type", *INSTANCE_KINDS}),
-    )
-
-    # Proposal revision validates against ELEMENT_MODELS (covers all ElementKind values).
-    assert proposal_revision.ELEMENT_MODELS is models.ELEMENT_MODELS
 
 
 def test_element_diff_and_version_diff_lists():
@@ -420,14 +390,6 @@ def test_public_projection_modeling_input_and_legacy_lists():
         set(public_projection.EVIDENCE_CLEARED_COLLECTIONS),
         CORE_COLLECTIONS,
         frozenset({"datasets", "mappings", "value_types"}),
-    )
-
-    # `draft_empty` checks top-level collections only; properties, rules and
-    # mappings cannot exist without an owner in one of these collections.
-    _assert_coverage(
-        set(modeling_input.DRAFT_EMPTY_COLLECTIONS),
-        CORE_COLLECTIONS,
-        frozenset({"properties", "rules", "mappings"}),
     )
 
     # Pre-core-1 legacy files only ever carried `technical_name` on these five

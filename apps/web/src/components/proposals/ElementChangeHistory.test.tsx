@@ -1,11 +1,11 @@
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { proposalsApi } from "../../api/client";
-import type { ChangeEvent, CoreElement, ModelingSession, ProposalItem } from "../../api/types";
+import type { ChangeEvent, CoreElement, ModelingSession, UnpublishedChange } from "../../api/types";
 import { emptyDraft } from "../../lib/coreModel";
 import { renderWithProviders } from "../../test/renderWithProviders";
 import { ElementChangeHistory } from "./ElementChangeHistory";
-import { ProposalDetail } from "./ProposalDetail";
+import { UnpublishedChangeDetail } from "./UnpublishedChangeDetail";
 
 vi.mock("../../api/client", async (importOriginal) => {
   const original = await importOriginal<typeof import("../../api/client")>();
@@ -126,59 +126,46 @@ describe("ElementChangeHistory", () => {
     });
   });
 
-  it("renders 修改记录 inside ProposalDetail for the proposal target", async () => {
+  it("renders 修改记录 inside UnpublishedChangeDetail for the change target and tags undone events", async () => {
     vi.mocked(proposalsApi.changeEvents).mockResolvedValue({
-      items: [makeEvent()],
+      items: [makeEvent({ undone_at: "2026-12-01T12:00:00Z" })],
       next_cursor: null,
     });
     const draft = emptyDraft("w1");
     const session = { id: "s1", workspace_id: "w1", revision: 2, draft } as ModelingSession;
-    const item: ProposalItem = {
-      id: "p1",
-      batch_id: "b1",
-      ordinal: 0,
-      client_ref: null,
-      operation: "update",
+    const item: UnpublishedChange = {
       target_kind: "object_type",
       target_id: "obj-1",
+      action: "updated",
       display_name: "订单",
       owner_label: null,
       before: { id: "obj-1", name: "order", display_name: "订单", description: "旧描述" } as unknown as CoreElement,
       after: { id: "obj-1", name: "order", display_name: "订单", description: "新描述" } as unknown as CoreElement,
       field_changes: [{ path: "description", before: "旧描述", after: "新描述" }],
-      evidence: [],
-      reason: "",
-      depends_on: [],
-      dependency_group: ["p1"],
+      undo_event_id: "ev-1",
+      undoable_event_ids: ["ev-1"],
       atomic_group_id: null,
-      duplicate_candidates: [],
-      status: "pending",
-      stored_status: "pending",
-      status_reason: "",
-      accepted_revision: null,
-      decided_at: null,
+      dependent_event_ids: [],
+      actor_id: "u1",
+      actor_display_name: "林晓",
+      actor_kind: "human",
+      at: "2026-11-16T08:00:00Z",
     };
 
     renderWithProviders(
-      <ProposalDetail
+      <UnpublishedChangeDetail
         item={item}
         items={[item]}
         draft={session.draft}
         technical="order"
+        evidence={[]}
+        issues={[]}
         busy={false}
-        actions={{
-          open: vi.fn(),
-          accept: vi.fn(),
-          reject: vi.fn(),
-          restore: vi.fn(),
-          backToPending: vi.fn(),
-        }}
-        onRevise={vi.fn()}
-        onReviseDataset={vi.fn()}
-        onReviseContent={vi.fn()}
+        undoing={false}
         workspaceId="w1"
         sessionId="s1"
         sessionRevision={2}
+        onUndo={vi.fn()}
         onClose={vi.fn()}
       />,
     );
@@ -186,6 +173,7 @@ describe("ElementChangeHistory", () => {
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByRole("heading", { name: "修改记录" })).toBeInTheDocument();
     expect(await within(dialog).findByText("草稿修改")).toBeInTheDocument();
+    expect(within(dialog).getByText("已撤销")).toBeInTheDocument();
     expect(proposalsApi.changeEvents).toHaveBeenCalledWith("w1", "s1", {
       target_id: "obj-1",
       limit: 20,
