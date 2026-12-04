@@ -927,3 +927,138 @@ def test_fix5_duplicate_notice_preserves_separator_boundary(mcp_client):  # noqa
     })["structuredContent"]
     assert sep_match["ok"] is True, sep_match
     assert any("可能重复：已有" in n and res["written"][0]["target_id"] in n for n in sep_match["notices"]), sep_match
+
+
+# --- fix2 regressions (P2 perf + P3 native element_sources) ------------------
+
+
+def test_fix2_review_200_datasets_constant_snapshot_selects(mcp_client):  # noqa: F811
+    """P2: With 200 unbound datasets x 3 date columns on 1 connection/schema, list_changes(view=review)
+    filters/paginates before preflight and shares one metadata snapshot cache so SELECT count is O(1)."""
+    from sqlalchemy import event
+
+    _clear_workspace_connections(mcp_client)
+    session = create_session(mcp_client)
+    tables = [
+        {
+            "name": f"t_perf_{i:03d}",
+            "primary_key": ["id"],
+            "columns": [
+                {"name": "id", "type": "VARCHAR(32)"},
+                {"name": "d1", "type": "DATE"},
+                {"name": "d2", "type": "DATE"},
+                {"name": "d3", "type": "DATE"},
+            ],
+        }
+        for i in range(200)
+    ]
+    _seed_tables(mcp_client, "星港性能库", "doris", "dw_perf", tables)
+    created = _call(mcp_client, "apply_changes", {
+        "session_id": session["id"],
+        "ops": [
+            {
+                "operation": "create",
+                "target_kind": "dataset",
+                "fields": {
+                    "name": f"ds_perf_{i:03d}",
+                    "source_kind": "table",
+                    "schema_name": "dw_perf",
+                    "table_name": f"t_perf_{i:03d}",
+                },
+            }
+            for i in range(200)
+        ],
+    })["structuredContent"]
+    assert created["ok"] is True, created
+    first_ds_id = created["written"][0]["target_id"]
+
+    selects: list[str] = []
+
+    def _track(_conn, _cursor, statement, _params, _ctx, _many):
+        if statement.lstrip().upper().startswith("SELECT"):
+            selects.append(statement)
+
+    engine = mcp_client.app.state.engine
+    event.listen(engine, "before_cursor_execute", _track)
+    try:
+        # 1. Page 1 of 400 review items (200 connection + 200 snapshot candidates).
+        page1 = _call(mcp_client, "list_changes", {
+            "session_id": session["id"], "view": "review", "page": 1, "limit": 10,
+        })["structuredContent"]
+        page1_selects = list(selects)
+        selects.clear()
+
+        # 2. Single-element snapshot review query.
+        scoped = _call(mcp_client, "list_changes", {
+            "session_id": session["id"],
+            "view": "review",
+            "review_kind": "snapshot_date_candidate",
+            "element_id": first_ds_id,
+        })["structuredContent"]
+        scoped_selects = list(selects)
+    finally:
+        event.remove(engine, "before_cursor_execute", _track)
+
+    assert page1["total"] == 400
+    assert page1["counts_by_kind"] == {"dataset_connection_candidate": 200, "snapshot_date_candidate": 200}
+    assert len(page1["review_items"]) == 10
+    assert all("apply_op" in item for item in page1["review_items"])
+    snap_reads_p1 = [s for s in page1_selects if "metadata_snapshots" in s.lower()]
+    assert len(snap_reads_p1) <= 2, f"Expected O(1) snapshot SELECTs, got {len(snap_reads_p1)}"
+    assert len(page1_selects) <= 15, f"Expected bounded SELECTs on page 1, got {len(page1_selects)}"
+
+    assert scoped["total"] == 1
+    assert all("apply_op" in col for col in scoped["review_items"][0]["basis"]["columns"])
+    snap_reads_scoped = [s for s in scoped_selects if "metadata_snapshots" in s.lower()]
+    assert len(snap_reads_scoped) <= 2, f"Expected O(1) snapshot SELECTs, got {len(snap_reads_scoped)}"
+    assert len(scoped_selects) <= 15, f"Expected bounded SELECTs on scoped query, got {len(scoped_selects)}"
+
+
+def test_fix2_native_import_missing_connection_keeps_dataset_source_locator(mcp_client):  # noqa: F811
+    """P3: Native import DatasetConnection warning must not hijack element_sources away from /draft/datasets/0."""
+    _clear_workspace_connections(mcp_client)
+    _seed_tables(mcp_client, "演练沙盘", "mysql", "demo", [
+        {"name": "fiction_orders", "primary_key": ["id"], "columns": [{"name": "id", "type": "VARCHAR(32)"}]},
+    ])
+    ds_id = str(uuid4())
+    native_doc = {
+        "format": "ontofoundry",
+        "schema_version": "core-1",
+        "exported_at": "2026-12-03T00:00:00Z",
+        "connection_names": {ds_id: "原始账务库"},
+        "draft": {
+            "schema_version": "core-1",
+            "workspace_id": WID,
+            "object_types": [],
+            "properties": [],
+            "link_types": [],
+            "rules": [],
+            "metrics": [],
+            "datasets": [{
+                "id": ds_id,
+                "name": "fiction_orders",
+                "source_kind": "table",
+                "schema_name": "demo",
+                "table_name": "fiction_orders",
+            }],
+            "mappings": [],
+            "value_types": [],
+            "actions": [],
+        },
+    }
+    raw = json.dumps(native_doc, ensure_ascii=False, indent=2).encode()
+    preview = preview_import(mcp_client, WID, raw, "ontofoundry-core-1", prepare=False)
+    src = preview["element_sources"][ds_id]
+    assert src["source_path"] == "/draft/datasets/0", src
+    assert "fiction_orders" in src["quote"], src
+
+    # Confirmed session still preserves declared connection '原始账务库' and never suggests '演练沙盘'.
+    confirmed = confirm_import(mcp_client, WID, preview)
+    assert confirmed.status_code == 200, confirmed.text
+    sid = confirmed.json()["session_id"]
+    rev = _call(mcp_client, "list_changes", {
+        "session_id": sid, "view": "review", "review_kind": "dataset_connection_candidate",
+    })["structuredContent"]
+    [item] = rev["review_items"]
+    assert item["candidates"] == [] and "apply_op" not in item
+    assert item["basis"]["declared_connection_name"] == "原始账务库"

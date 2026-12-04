@@ -57,7 +57,7 @@ from ontofoundry_api.services.material_source import (
 from ontofoundry_api.services.mcp_ontology import read_element_in_content
 from ontofoundry_api.services.metadata_catalog import schema_allowed
 from ontofoundry_api.services.metadata_sync import normalize_schema
-from ontofoundry_api.services.modeling_review import review_items
+from ontofoundry_api.services.modeling_review import preflight_review_items, review_items
 from ontofoundry_api.services.ontology_search import search_elements_in_content
 from ontofoundry_api.services.sessions import session_draft
 
@@ -684,10 +684,11 @@ def _list_review_items(db, ctx, args):
             path="/actor_id" if args.actor_id is not None else "/actor_kind",
         )
     items = []
+    draft = None
     if ctx.mappings_readable:
         draft = read_only_index(CoreDraft.model_validate(session_draft(ctx.session)))
         tables = _workspace_synced_tables(db, ctx.workspace_id)
-        items = review_items(db, ctx.workspace_id, ctx.session.id, draft, tables)
+        items = review_items(db, ctx.workspace_id, ctx.session.id, draft, tables, preflight=False)
     if args.element_id is not None:
         items = [
             item for item in items
@@ -713,6 +714,8 @@ def _list_review_items(db, ctx, args):
     total_pages = (total + page_size - 1) // page_size if total else 0
     start = (args.page - 1) * page_size
     page_slice = items[start : start + page_size]
+    if draft is not None and page_slice:
+        preflight_review_items(db, ctx.workspace_id, draft, page_slice)
     remaining = max(0, total - (start + len(page_slice)))
     envelope: dict[str, Any] = {
         "session_id": ctx.session.id,

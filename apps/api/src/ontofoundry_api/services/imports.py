@@ -228,6 +228,8 @@ def element_sources(db, record, settings=None) -> dict[str, dict]:
     blocked = {b["target_id"] for b in record.preview_json.get("blocked", [])}
     result: dict[str, dict] = {}
     for issue in record.report_json.get("issues", []):
+        if issue.get("construct") == "DatasetConnection":
+            continue
         locator = issue.get("source_locator") or {}
         if locator.get("formatted_sha256") != record.formatted_sha256:
             continue

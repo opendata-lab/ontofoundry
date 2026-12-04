@@ -60,6 +60,7 @@ def _preflight_dataset_patch(
     before_defs: dict[str, Any],
     dataset_id: UUID,
     patch_fields: dict[str, Any],
+    snapshot_cache: dict[tuple[str, str], dict[str, dict[str, Any]] | None],
 ) -> str | None:
     """Dry-run a dataset patch via the write pipeline's exact dataset/column/graph check."""
     ds_str = str(dataset_id)
@@ -68,7 +69,10 @@ def _preflight_dataset_patch(
         for ds in before_defs.get("datasets", [])
     ]
     try:
-        _check_datasets_for_write(db, workspace_id, before_defs, {**before_defs, "datasets": after_datasets})
+        _check_datasets_for_write(
+            db, workspace_id, before_defs, {**before_defs, "datasets": after_datasets},
+            snapshot_tables_cache=snapshot_cache,
+        )
     except (ServiceError, ValueError) as exc:
         return str(exc)
     return None
@@ -100,10 +104,7 @@ def _snapshot_column_basis(column: dict[str, Any], pk_set: set[str]) -> str | No
 
 
 def _snapshot_candidates(
-    db: Session,
-    workspace_id: str,
     draft: CoreDraft,
-    before_defs: dict[str, Any],
     tables_by_name: dict[str, list[dict]],
     declared_connections: dict[UUID, str],
 ):
@@ -114,7 +115,7 @@ def _snapshot_candidates(
         if table is None:
             continue
         pk_set = set(table.get("primary_key") or ())
-        columns, missing = [], []
+        columns = []
         for column in table["columns"]:
             basis = _snapshot_column_basis(column, pk_set)
             if basis is not None:
@@ -123,33 +124,26 @@ def _snapshot_candidates(
                     patch_fields["connection_id"] = table["connection_id"]
                 if not dataset.schema_name and table["schema_name"]:
                     patch_fields["schema_name"] = table["schema_name"]
-                err = _preflight_dataset_patch(db, workspace_id, before_defs, dataset.id, patch_fields)
-                col_entry: dict[str, Any] = {
-                    "name": column["name"],
-                    "physical_type": column["type"],
-                    "comment": column.get("comment") or "",
-                    "basis": basis,
-                }
-                if err is None:
-                    col_entry["apply_op"] = {
-                        "operation": "patch",
-                        "target_kind": "dataset",
-                        "target_id": str(dataset.id),
-                        "fields": patch_fields,
+                columns.append(
+                    {
+                        "name": column["name"],
+                        "physical_type": column["type"],
+                        "comment": column.get("comment") or "",
+                        "basis": basis,
+                        "apply_op": {
+                            "operation": "patch",
+                            "target_kind": "dataset",
+                            "target_id": str(dataset.id),
+                            "fields": patch_fields,
+                        },
                     }
-                elif err not in missing:
-                    missing.append(err)
-                columns.append(col_entry)
+                )
         if columns:
-            item: dict[str, Any] = {
+            yield {
                 "kind": "snapshot_date_candidate",
                 "target_kind": "dataset",
                 "target_id": dataset.id,
-                "message": (
-                    "数据集未声明快照日期列；同步表结构提供日期候选，但预检未通过，未附 apply_op"
-                    if missing and not any("apply_op" in c for c in columns)
-                    else "数据集未声明快照日期列；同步表结构提供日期候选，需核对行语义"
-                ),
+                "message": "数据集未声明快照日期列；同步表结构提供日期候选，需核对行语义",
                 "basis": {
                     "connection_id": table["connection_id"],
                     "schema_name": table["schema_name"],
@@ -158,9 +152,6 @@ def _snapshot_candidates(
                     "columns": columns,
                 },
             }
-            if missing:
-                item["missing"] = missing
-            yield item
 
 
 def _match_import_key(raw_keys: list[EndpointKey], ds_id: UUID | None, columns: list[str]) -> dict[str, Any] | None:
@@ -408,10 +399,7 @@ def _link_join_candidates(
 
 
 def _dataset_connection_candidates(
-    db: Session,
-    workspace_id: str,
     draft: CoreDraft,
-    before_defs: dict[str, Any],
     connections: list[ConnectionRecord],
     tables_by_name: dict[str, list[dict]],
     declared_connections: dict[UUID, str],
@@ -422,9 +410,11 @@ def _dataset_connection_candidates(
         declared_name = declared_connections.get(dataset.id)
         pool = [c for c in connections if c.name == declared_name] if declared_name else connections
         candidates: list[dict[str, Any]] = []
-        missing: list[str] = []
-        if declared_name and not pool:
-            missing.append(f"导入声明的连接「{declared_name}」在当前空间不存在，请先配置该连接或人工核对后绑定")
+        missing = (
+            [f"导入声明的连接「{declared_name}」在当前空间不存在，请先配置该连接或人工核对后绑定"]
+            if declared_name and not pool
+            else []
+        )
         for conn in pool:
             patch_fields: dict[str, Any] = {"connection_id": conn.id}
             matched_table = None
@@ -439,10 +429,6 @@ def _dataset_connection_candidates(
                     matched_table = synced[0]
                     if not dataset.schema_name and matched_table["schema_name"]:
                         patch_fields["schema_name"] = matched_table["schema_name"]
-            err = _preflight_dataset_patch(db, workspace_id, before_defs, dataset.id, patch_fields)
-            if err is not None:
-                missing.append(f"连接 {conn.name} 预检未通过：{err}")
-                continue
             cand: dict[str, Any] = {
                 "connection_id": conn.id,
                 "connection_name": conn.name,
@@ -458,7 +444,6 @@ def _dataset_connection_candidates(
             if patch_fields.get("schema_name") or dataset.schema_name:
                 cand["schema_name"] = patch_fields.get("schema_name") or dataset.schema_name
             candidates.append(cand)
-        label = dataset.display_name or dataset.name
         basis: dict[str, Any] = {
             "dataset_id": dataset.id,
             "source_kind": dataset.source_kind,
@@ -471,23 +456,69 @@ def _dataset_connection_candidates(
             "kind": "dataset_connection_candidate",
             "target_kind": "dataset",
             "target_id": dataset.id,
-            "message": (
-                f"数据集 {label} 未绑定数据连接，仅有唯一可用连接 {candidates[0]['connection_name']}，可直接提交 apply_op"
-                if len(candidates) == 1
-                else f"数据集 {label} 未绑定数据连接，存在 {len(candidates)} 个可用连接，请核对后选择"
-                if candidates
-                else f"数据集 {label} 未绑定数据连接：导入声明的连接「{declared_name}」在当前空间不存在"
-                if declared_name and not pool
-                else f"数据集 {label} 未绑定数据连接，无通过预检的可用连接"
-            ),
-            "candidates": candidates[:10],
+            "message": "",
+            "candidates": candidates,
             "basis": basis,
         }
-        if len(candidates) == 1:
-            item["apply_op"] = candidates[0]["apply_op"]
         if missing:
             item["missing"] = missing
         yield item
+
+
+def preflight_review_items(
+    db: Session, workspace_id: str, draft: CoreDraft, items: list[dict]
+) -> list[dict]:
+    """Preflight only the review items being returned, sharing one metadata snapshot cache."""
+    if not any(i["kind"] in ("dataset_connection_candidate", "snapshot_date_candidate") for i in items):
+        return items
+    before_defs = draft.model_dump(mode="json")
+    ds_labels = {d.id: d.display_name or d.name for d in draft.datasets}
+    # Pin workspace connections in session identity map so resolve_dataset's db.get stays O(1).
+    _conns = list(db.scalars(select(ConnectionRecord).where(ConnectionRecord.workspace_id == workspace_id)))
+    snapshot_cache: dict[tuple[str, str], dict[str, dict[str, Any]] | None] = {}
+    for item in items:
+        if item["kind"] == "dataset_connection_candidate":
+            raw_empty, missing, valid = not item["candidates"], list(item.get("missing") or ()), []
+            for cand in item["candidates"]:
+                err = _preflight_dataset_patch(
+                    db, workspace_id, before_defs, item["target_id"], cand["apply_op"]["fields"], snapshot_cache
+                )
+                if err is None:
+                    valid.append(cand)
+                else:
+                    missing.append(f"连接 {cand['connection_name']} 预检未通过：{err}")
+            item["candidates"] = valid[:10]
+            label, declared = ds_labels.get(item["target_id"], str(item["target_id"])), item["basis"].get("declared_connection_name")
+            if len(valid) == 1:
+                item["apply_op"] = valid[0]["apply_op"]
+            item["message"] = (
+                f"数据集 {label} 未绑定数据连接，仅有唯一可用连接 {valid[0]['connection_name']}，可直接提交 apply_op"
+                if len(valid) == 1
+                else f"数据集 {label} 未绑定数据连接，存在 {len(valid)} 个可用连接，请核对后选择"
+                if valid
+                else f"数据集 {label} 未绑定数据连接：导入声明的连接「{declared}」在当前空间不存在"
+                if declared and raw_empty
+                else f"数据集 {label} 未绑定数据连接，无通过预检的可用连接"
+            )
+            if missing:
+                item["missing"] = missing
+        elif item["kind"] == "snapshot_date_candidate":
+            missing = []
+            for col in item["basis"]["columns"]:
+                if (op := col.get("apply_op")) is None:
+                    continue
+                err = _preflight_dataset_patch(
+                    db, workspace_id, before_defs, item["target_id"], op["fields"], snapshot_cache
+                )
+                if err is not None:
+                    col.pop("apply_op", None)
+                    if err not in missing:
+                        missing.append(err)
+            if missing:
+                item["missing"] = missing
+                if not any("apply_op" in c for c in item["basis"]["columns"]):
+                    item["message"] = "数据集未声明快照日期列；同步表结构提供日期候选，但预检未通过，未附 apply_op"
+    return items
 
 
 def review_items(
@@ -496,6 +527,8 @@ def review_items(
     session_id: str,
     draft: CoreDraft,
     tables: list[dict],
+    *,
+    preflight: bool = True,
 ) -> list[dict]:
     tables_by_name: dict[str, list[dict]] = defaultdict(list)
     for table in tables:
@@ -508,15 +541,11 @@ def review_items(
         )
     )
     declared_connections = session_declared_dataset_connections(db, workspace_id, session_id)
-    before_defs = (
-        draft.model_dump(mode="json")
-        if any(not d.connection_id or not d.snapshot_date_column for d in draft.datasets)
-        else {}
-    )
     import_gaps = list(session_import_review_items(db, workspace_id, session_id, draft))
-    return [
+    items = [
         *_link_join_candidates(draft, tables_by_name, import_gaps),
         *import_gaps,
-        *_dataset_connection_candidates(db, workspace_id, draft, before_defs, connections, tables_by_name, declared_connections),
-        *_snapshot_candidates(db, workspace_id, draft, before_defs, tables_by_name, declared_connections),
+        *_dataset_connection_candidates(draft, connections, tables_by_name, declared_connections),
+        *_snapshot_candidates(draft, tables_by_name, declared_connections),
     ]
+    return preflight_review_items(db, workspace_id, draft, items) if preflight else items

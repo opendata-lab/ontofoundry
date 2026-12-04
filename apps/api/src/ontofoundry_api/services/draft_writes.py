@@ -491,11 +491,14 @@ def _check_datasets_for_write(
     workspace_id: str,
     before_defs: dict[str, Any],
     after_defs: dict[str, Any],
+    *,
+    snapshot_tables_cache: dict[tuple[str, str], dict[str, dict[str, Any]] | None] | None = None,
 ) -> list[dict[str, str]]:
     """Reject unauthorized sources, bad dialects, unsafe SQL and known missing columns;
     return unbound/unsynced datasets as non-blocking completeness issues (MM-02)."""
     issues: list[dict[str, str]] = []
-    snapshot_tables_cache: dict[tuple[str, str], dict[str, dict[str, Any]] | None] = {}
+    if snapshot_tables_cache is None:
+        snapshot_tables_cache = {}
     for index, dataset in datasets_to_check(before_defs, after_defs):
         label = dataset.display_name or dataset.name
         if not dataset.connection_id:
