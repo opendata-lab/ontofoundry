@@ -57,6 +57,8 @@ def test_verify_exact_qa_amount_parses_numbers_not_substrings() -> None:
     assert verify_exact_qa_amount("星帆西湖店有效订单总额为 306.0 元", 306)["matched"] is True
     assert verify_exact_qa_amount("我先加载语义说明。## 有效订单总额：306.00 元", 306)["matched"] is True
     assert verify_exact_qa_amount("我先确认门店。**有效订单总额：306.00 元**", 306)["matched"] is True
+    assert verify_exact_qa_amount("有效订单总额为 **￥306.00 元**。取消订单为 **150.00 元**。", 306)["matched"] is True
+    assert verify_exact_qa_amount("有效订单总额是 **456.00 元**（对账基准 **306 元**）", 306)["matched"] is False
 
     # Must NOT match substrings like 1306, 1,306, 3060, 306.50, or unfiltered sum 456.00
     assert verify_exact_qa_amount("星帆西湖店有效订单总额 = 1306.00 元", 306)["matched"] is False

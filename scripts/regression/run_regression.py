@@ -65,7 +65,7 @@ def _add_common_flags(parser: argparse.ArgumentParser, all_cases: tuple[str, ...
         dest="arch164_checklist",
         type=Path,
         default=None,
-        help="Private JSON checklist file (outside repo) with snapshot_tables, physical_join_links, and baseline thresholds for arch164",
+        help="Private JSON checklist file (outside repo) with snapshot and ordered join truth for arch164",
     )
     parser.add_argument("--permission-mode", default=None, choices=(None, "default", "acceptEdits", "plan"))
     parser.add_argument(

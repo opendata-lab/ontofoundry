@@ -1,8 +1,16 @@
 {
-  "description": "Committed fictional checklist covering the synthetic Doris fixture only (not used as a default for private arch164 runs).",
+  "description": "仅覆盖虚构 Doris 夹具，不作为外部验收的默认清单。",
   "snapshot_tables": [
-    "dim_release_metric_v3",
-    "zz_capacity_audit_daily"
+    {
+      "item": "dim_release_metric_v3",
+      "accepted": ["stat_date"],
+      "evidence": "虚构发布度量日快照表 DDL 的统计日列。"
+    },
+    {
+      "item": "zz_capacity_audit_daily",
+      "accepted": ["ds"],
+      "evidence": "虚构容量巡检日快照表 DDL 的快照日列。"
+    }
   ],
   "physical_join_links": [],
   "baseline": {

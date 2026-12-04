@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import DEFAULT_SYNTHETIC_CHECKLIST_PATH
+from .join_columns import DraftJoinColumns, JoinSignature
 
 LEGACY_WRITE_TOOL_KINDS = frozenset({"bash:prepare_result.py"})
 KNOWN_SKILL_SCRIPTS = frozenset({
@@ -695,41 +696,174 @@ def _link_keys(link: dict[str, Any], objects_by_id: dict[str, str] | None = None
     return keys
 
 
-def _score_against_fixed_checklist(
-    elements: dict[tuple[str, str], dict[str, Any]],
-    *,
-    expected_snapshot_tables: list[str],
-    expected_join_links: list[str],
-) -> tuple[dict[str, int], dict[str, int]]:
-    datasets = [el for (kind, _), el in elements.items() if kind == "dataset"]
-    links = [el for (kind, _), el in elements.items() if kind == "link_type"]
-    objects_by_id = {
-        str(el.get("id") or eid): str(el.get("name") or "")
-        for (kind, eid), el in elements.items()
+_TRUTH_STATUSES = ("correct", "incorrect", "insufficient_evidence", "incomplete")
+_TRUTH_ERROR_LABELS = {
+    "ambiguous_element": "匹配到多个元素",
+    "wrong_snapshot_column": "快照列错误",
+    "unresolved_join_columns": "连接列无法解析",
+    "wrong_join_dataset": "连接数据集错误",
+    "wrong_join_column_order": "连接列序或配对错误",
+    "wrong_join_columns": "连接列错误",
+}
+
+
+def _expected_join(legs: list[dict]) -> JoinSignature:
+    if not isinstance(legs, list) or len(legs) not in (1, 2):
+        raise ValueError("expected one direct comparison or two bridge comparisons")
+    result = []
+    for leg in legs:
+        if not isinstance(leg, dict):
+            raise ValueError("invalid comparison")
+        left, right, pairs = leg.get("left_dataset"), leg.get("right_dataset"), leg.get("column_pairs")
+        if not all(isinstance(table, str) and table.strip() for table in (left, right)):
+            raise ValueError("missing comparison dataset")
+        if not isinstance(pairs, list) or not pairs or any(
+            not isinstance(pair, list) or len(pair) != 2
+            or not all(isinstance(column, str) and column.strip() for column in pair)
+            for pair in pairs
+        ):
+            raise ValueError("invalid ordered column pairs")
+        result.append((left, right, tuple(tuple(pair) for pair in pairs)))
+    if len(result) == 2 and result[0][0] != result[1][0]:
+        raise ValueError("bridge comparisons must share the left dataset")
+    return tuple(result)
+
+
+def _truth_items(checklist: dict, field: str) -> list[tuple[str, set]]:
+    """Use strings from old checklists as item identities with no usable truth."""
+    rows = checklist.get(field, [])
+    if not isinstance(rows, list):
+        raise ValueError(f"{field} must be a list")
+    items = []
+    seen = set()
+    for ordinal, raw in enumerate(rows, 1):
+        try:
+            entry = {"item": raw} if isinstance(raw, str) else raw
+            if not isinstance(entry, dict) or not isinstance(entry.get("item"), str) or not entry["item"].strip():
+                raise ValueError("missing item identity")
+            item = entry["item"]
+            if item in seen:
+                raise ValueError("duplicate item identity")
+            seen.add(item)
+            accepted = entry.get("accepted", [])
+            if not isinstance(accepted, list) or ("accepted" in entry and not accepted):
+                raise ValueError("accepted must be a nonempty list when supplied")
+            evidence = entry.get("evidence")
+            if not isinstance(raw, str) and (not isinstance(evidence, str) or not evidence.strip()):
+                raise ValueError("missing evidence")
+            if field == "snapshot_tables":
+                if any(not isinstance(col, str) or not col.strip() for col in accepted):
+                    raise ValueError("invalid snapshot column")
+                expected = set(accepted)
+            else:
+                expected = {_expected_join(legs) for legs in accepted}
+            items.append((item, expected))
+        except ValueError as exc:
+            # Checklist identifiers and evidence belong to the private input.
+            raise ValueError(f"{field} item #{ordinal}: {exc}") from None
+    return items
+
+
+def _score_truth_items(items, elements_by_key, *, field, resolve):
+    counts = dict.fromkeys(_TRUTH_STATUSES, 0)
+    details = []
+    for ordinal, (key, accepted) in enumerate(items, 1):
+        matches = elements_by_key.get(key, [])
+        reason = None
+        if not accepted:
+            status = "insufficient_evidence"
+        elif len(matches) > 1:
+            status, reason = "incorrect", "ambiguous_element"
+        elif not matches or matches[0].get(field) is None:
+            status = "incomplete"
+        else:
+            actual = resolve(matches[0])
+            if actual in accepted:
+                status = "correct"
+            elif field == "snapshot_date_column":
+                status, reason = "incorrect", "wrong_snapshot_column"
+            elif actual is None:
+                status, reason = "incorrect", "unresolved_join_columns"
+            else:
+                tables = tuple(leg[:2] for leg in actual)
+                same_tables = [
+                    option for option in accepted if tables == tuple(leg[:2] for leg in option)
+                ]
+                column_sets = tuple(tuple(map(set, zip(*leg[2]))) for leg in actual)
+                same_columns = any(
+                    column_sets == tuple(tuple(map(set, zip(*leg[2]))) for leg in option)
+                    for option in same_tables
+                )
+                reason = (
+                    "wrong_join_dataset" if not same_tables else
+                    "wrong_join_column_order" if same_columns else "wrong_join_columns"
+                )
+                status = "incorrect"
+        counts[status] += 1
+        detail = {"item": ordinal, "status": status}
+        if reason:
+            detail["reason"] = reason
+        details.append(detail)
+    ratio = {"identified": counts["correct"], "total": len(items) - counts["insufficient_evidence"]}
+    return ratio, {"counts": counts, "items": details}
+
+
+def _score_against_fixed_checklist(elements, snapshots, joins):
+    dataset_keys = collections.defaultdict(list)
+    link_keys = collections.defaultdict(list)
+    objects = {
+        eid: el["name"] for (kind, eid), el in elements.items()
         if kind == "object_type" and el.get("name")
     }
-
-    snap_identified = 0
-    for expected in expected_snapshot_tables:
-        matched = next((d for d in datasets if expected in _dataset_keys(d)), None)
-        if matched and matched.get("snapshot_date_column"):
-            snap_identified += 1
-    snap_ratio = {"identified": snap_identified, "total": len(expected_snapshot_tables)}
-
-    join_identified = 0
-    for expected in expected_join_links:
-        matched = next((lk for lk in links if expected in _link_keys(lk, objects_by_id)), None)
-        if matched and matched.get("data_join"):
-            join_identified += 1
-    join_ratio = {"identified": join_identified, "total": len(expected_join_links)}
-
-    return snap_ratio, join_ratio
+    for (kind, _), element in elements.items():
+        if kind == "dataset":
+            for key in _dataset_keys(element):
+                dataset_keys[key].append(element)
+        elif kind == "link_type":
+            for key in _link_keys(element, objects):
+                link_keys[key].append(element)
+    snapshot_ratio, snapshot_detail = _score_truth_items(
+        snapshots, dataset_keys, field="snapshot_date_column",
+        resolve=lambda dataset: dataset["snapshot_date_column"],
+    )
+    join_ratio, join_detail = _score_truth_items(
+        joins, link_keys, field="data_join", resolve=DraftJoinColumns(elements).resolve,
+    )
+    return snapshot_ratio, join_ratio, {"snapshot_columns": snapshot_detail, "physical_joins": join_detail}
 
 
 def load_fixed_checklist(path: Path | None = None) -> dict[str, Any]:
-    """Load a fixed expected snapshot-table and physical-join checklist JSON."""
+    """Load a fixed checklist of snapshot columns and ordered join comparisons."""
     target = path or DEFAULT_SYNTHETIC_CHECKLIST_PATH
-    return json.loads(target.read_text(encoding="utf-8"))
+    checklist = json.loads(target.read_text(encoding="utf-8"))
+    _checklist_rules(checklist)
+    return checklist
+
+
+def _truth_threshold(baseline: dict, field: str, items: list[tuple[str, set]]) -> int | None:
+    total = sum(bool(accepted) for _, accepted in items)
+    if items and not total:
+        return None
+    value = baseline.get(field, total)
+    if type(value) is not int or not 0 <= value <= total:
+        raise ValueError(f"baseline.{field} must be an integer from 0 to the truth denominator ({total})")
+    return value
+
+
+def _checklist_rules(checklist: dict) -> tuple[list, list, int | None, int | None]:
+    if not isinstance(checklist, dict):
+        raise ValueError("checklist must be an object")
+    snapshots = _truth_items(checklist, "snapshot_tables")
+    joins = _truth_items(checklist, "physical_join_links")
+    baseline = checklist.get("baseline", {})
+    if not isinstance(baseline, dict):
+        raise ValueError("baseline must be an object")
+    return (
+        snapshots,
+        joins,
+        _truth_threshold(baseline, "snapshot_hits", snapshots),
+        _truth_threshold(baseline, "physical_join_hits", joins),
+    )
 
 
 def compute_import_and_agent_metrics(
@@ -772,8 +906,7 @@ def compute_import_and_agent_metrics(
     final_joins: dict[str, int] | None = None
     snap_added: int | None = None
     joins_added: int | None = None
-    expected_snaps: list[str] = []
-    expected_joins: list[str] = []
+    truth_detail = None
     baseline_snap: int | None = None
     baseline_joins: int | None = None
     meets_snap: bool | None = None
@@ -782,29 +915,21 @@ def compute_import_and_agent_metrics(
 
     if checklist_available:
         assert expected_checklist is not None
-        expected_snaps = [str(x) for x in (expected_checklist.get("snapshot_tables") or []) if str(x).strip()]
-        expected_joins = [str(x) for x in (expected_checklist.get("physical_join_links") or []) if str(x).strip()]
-        import_snap, import_joins = _score_against_fixed_checklist(
-            pre_elements,
-            expected_snapshot_tables=expected_snaps,
-            expected_join_links=expected_joins,
-        )
-        final_snap, final_joins = _score_against_fixed_checklist(
-            post_elements,
-            expected_snapshot_tables=expected_snaps,
-            expected_join_links=expected_joins,
-        )
+        snapshots, joins, baseline_snap, baseline_joins = _checklist_rules(expected_checklist)
+        import_snap, import_joins, import_truth = _score_against_fixed_checklist(pre_elements, snapshots, joins)
+        final_snap, final_joins, final_truth = _score_against_fixed_checklist(post_elements, snapshots, joins)
+        truth_detail = {"import": import_truth, "final": final_truth}
         snap_added = max(0, final_snap["identified"] - import_snap["identified"])
         joins_added = max(0, final_joins["identified"] - import_joins["identified"])
 
-        baseline = expected_checklist.get("baseline") if isinstance(expected_checklist.get("baseline"), dict) else {}
-        raw_b_snap = baseline.get("snapshot_hits", expected_checklist.get("baseline_snapshot_hits"))
-        raw_b_join = baseline.get("physical_join_hits", expected_checklist.get("baseline_join_hits"))
-        baseline_snap = int(raw_b_snap) if isinstance(raw_b_snap, int) and not isinstance(raw_b_snap, bool) else len(expected_snaps)
-        baseline_joins = int(raw_b_join) if isinstance(raw_b_join, int) and not isinstance(raw_b_join, bool) else len(expected_joins)
-        meets_snap = final_snap["identified"] >= baseline_snap
-        meets_joins = final_joins["identified"] >= baseline_joins
-        meets_baseline = meets_snap and meets_joins
+        if baseline_snap is not None:
+            meets_snap = final_snap["identified"] >= baseline_snap
+        if baseline_joins is not None:
+            meets_joins = final_joins["identified"] >= baseline_joins
+        meets_baseline = (
+            meets_snap is not False and meets_joins is not False
+            and bool(final_snap["total"] + final_joins["total"])
+        )
 
     pre_keys = set(pre_elements.keys())
     post_keys = set(post_elements.keys())
@@ -883,13 +1008,14 @@ def compute_import_and_agent_metrics(
         "checklist": {
             "available": checklist_available,
             "source": "external_file" if checklist_available else "unavailable",
-            "expected_snapshot_count": len(expected_snaps) if checklist_available else None,
-            "expected_join_count": len(expected_joins) if checklist_available else None,
+            "expected_snapshot_count": final_snap["total"] if final_snap is not None else None,
+            "expected_join_count": final_joins["total"] if final_joins is not None else None,
             "baseline_snapshot_hits": baseline_snap,
             "baseline_join_hits": baseline_joins,
             "meets_snapshot_baseline": meets_snap,
             "meets_join_baseline": meets_joins,
             "meets_baseline": meets_baseline,
+            "truth": truth_detail,
         },
     }
 
@@ -1384,6 +1510,26 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             f"| {conv.get('temp_scripts_written', 0)} "
             f"| {notes} |"
         )
+    for case_name, result in (report.get("cases") or {}).items():
+        truth = (result.get("checklist") or {}).get("truth")
+        if not truth:
+            continue
+        lines.extend(["", f"## `{case_name}` 真值核对", ""])
+        for stage, label in (("import", "导入"), ("final", "终态")):
+            for field, category in (("snapshot_columns", "快照列"), ("physical_joins", "物理关联")):
+                section = truth[stage][field]
+                counts = section["counts"]
+                lines.append(
+                    f"- {label}{category}：正确 {counts['correct']}，错误 {counts['incorrect']}，"
+                    f"证据不足 {counts['insufficient_evidence']}，未完成 {counts['incomplete']}。"
+                )
+                errors = [item for item in section["items"] if item["status"] == "incorrect"]
+                if errors:
+                    items = "、".join(f"#{item['item']}（{_TRUTH_ERROR_LABELS[item['reason']]}）" for item in errors)
+                    lines.append(f"  - 错误项：{items}")
+                insufficient = [f"#{item['item']}" for item in section["items"] if item["status"] == "insufficient_evidence"]
+                if insufficient:
+                    lines.append(f"  - 证据不足项：{'、'.join(insufficient)}")
     cards = [
         (case_name, card)
         for case_name, result in (report.get("cases") or {}).items()
