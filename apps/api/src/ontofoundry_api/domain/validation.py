@@ -5,8 +5,10 @@ from __future__ import annotations
 import math
 import re
 import unicodedata
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import date, datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from ontofoundry_api.domain.bindings import resolve_binding
@@ -121,6 +123,92 @@ def physical_value_kind(physical_type: str | None) -> ValueKind | None:
     }:
         return ValueKind.STRING
     return None
+
+
+SNAPSHOT_DATE_VALUE_KINDS = frozenset(
+    {ValueKind.DATE, ValueKind.DATETIME, ValueKind.STRING, ValueKind.INTEGER}
+)
+
+
+def is_valid_snapshot_column_type(
+    physical_type: str | ValueKind | None, *, allow_unknown: bool = True
+) -> bool:
+    """Single source of truth for physical types allowed as snapshot_date_column."""
+    kind = physical_type if isinstance(physical_type, ValueKind) else physical_value_kind(physical_type)
+    return (kind is None and allow_unknown) or kind in SNAPSHOT_DATE_VALUE_KINDS
+
+
+@dataclass(frozen=True)
+class EndpointKey:
+    key_spec: dict[str, Any]
+    source_id: str | None
+    dataset_id: UUID | None
+    columns: tuple[str, ...]
+    property_ids: tuple[UUID, ...]
+    property_names: tuple[str, ...]
+    is_mapping_key: bool
+
+    @property
+    def width(self) -> int:
+        return len(self.columns) or len(self.property_ids)
+
+    def to_candidate(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"key": self.key_spec}
+        if self.property_names:
+            out["properties"] = list(self.property_names)
+        if self.columns:
+            out["columns"] = list(self.columns)
+        return out
+
+
+def endpoint_keys(draft: CoreDraft, index: DraftIndex, type_id: UUID) -> list[EndpointKey]:
+    """Single source of truth for declared endpoint keys: mapping_key, identifier group, unique properties."""
+    if type_id not in index.objects:
+        return []
+    binding = resolve_binding(draft, type_id)
+    out: list[EndpointKey] = []
+    if binding.main is not None and binding.main.key_columns:
+        m = binding.main
+        out.append(EndpointKey({"kind": "mapping_key"}, m.id, m.dataset_id, tuple(m.key_columns), (), (), True))
+    groups: list[list[Any]] = []
+    seen: set[frozenset[UUID]] = set()
+    ident = index.identifier(type_id)
+    if ident:
+        seen.add(frozenset(p.id for p in ident))
+        groups.append(list(ident))
+    for prop in index.effective_properties(type_id):
+        if prop.unique and frozenset({prop.id}) not in seen:
+            seen.add(frozenset({prop.id}))
+            groups.append([prop])
+    for group in groups:
+        fbs = [binding.fields.get(p.name) for p in group]
+        if any(isinstance(fb, ExpressionBinding) for fb in fbs):
+            continue
+        src_id, ds_id, cols = None, None, ()
+        if all(isinstance(fb, ColumnBinding) for fb in fbs) and len({fb.source_id for fb in fbs}) == 1:
+            src_id = fbs[0].source_id
+            src = binding.sources.get(src_id)
+            ds_id = src.dataset_id if src else None
+            c = tuple(fb.column for fb in fbs)
+            cols = c if len(set(c)) == len(c) else ()
+        out.append(EndpointKey(
+            {"kind": "properties", "property_ids": [str(p.id) for p in group]},
+            src_id, ds_id, cols, tuple(p.id for p in group), tuple(p.name for p in group), False,
+        ))
+    return out
+
+
+def compare_ordered_columns(
+    columns: Sequence[str], expected: Sequence[str]
+) -> Literal["exact", "reordered", "mismatch"]:
+    """Single source of truth for ordered column-pair comparison against an endpoint key."""
+    if not columns or not expected or len(columns) != len(expected):
+        return "mismatch"
+    if tuple(columns) == tuple(expected):
+        return "exact"
+    if len(columns) > 1 and len(set(columns)) == len(columns) and set(columns) == set(expected):
+        return "reordered"
+    return "mismatch"
 
 
 def _column(index: DraftIndex, dataset_id: UUID, name: str, *, path: str = "") -> ValueKind | None:
@@ -255,29 +343,62 @@ def _join(draft, index, link, join: DataJoin, *, source_type_id=None, path_prefi
             _require(len(set(columns)) == len(columns), "映射表键列不能重复")
             for column in columns:
                 _column(index, join.dataset_id, column)
+            keys = endpoint_keys(draft, index, type_id)
             bound_cols: list[str] | None = None
             if isinstance(key, MappingKey):
-                main = resolve_binding(draft, type_id).main
-                if main and main.key_columns:
-                    _require(len(columns) == len(main.key_columns), "映射表列数与来源逻辑键宽不符")
-                    bound_cols = list(main.key_columns)
+                mk = next((k for k in keys if k.is_mapping_key), None)
+                if mk is not None:
+                    if len(columns) != len(mk.columns):
+                        raise GraphValidationError(
+                            "映射表列数与来源逻辑键宽不符",
+                            path=f"{path_prefix}/{side}_columns",
+                            code="data_join_key_width_mismatch",
+                            fix=f"请将 {path_prefix}.{side}_columns 调整为与端点逻辑键等宽（{len(mk.columns)} 列：{list(mk.columns)}）",
+                            candidates=[list(mk.columns)],
+                        )
+                    bound_cols = list(mk.columns)
             else:
-                _require(
-                    _unique_key(index, type_id, key.property_ids),
-                    "映射表端点必须引用唯一属性或完整标识",
+                matched = next(
+                    (
+                        k
+                        for k in keys
+                        if not k.is_mapping_key
+                        and len(key.property_ids) == len(k.property_ids)
+                        and len(set(key.property_ids)) == len(key.property_ids)
+                        and set(key.property_ids) == set(k.property_ids)
+                    ),
+                    None,
                 )
-                fields = resolve_binding(draft, type_id).fields
-                fbs = [fields.get(index.properties[pid].name) for pid in key.property_ids]
-                _require(all(not isinstance(fb, ExpressionBinding) for fb in fbs), "计算表达式不能作为关联键")
-                if all(isinstance(fb, ColumnBinding) for fb in fbs):
-                    bound_cols = [fb.column for fb in fbs]
+                if matched is None:
+                    cands = [k.to_candidate() for k in keys[:10]] or None
+                    if _unique_key(index, type_id, key.property_ids):
+                        raise GraphValidationError(
+                            "计算表达式不能作为关联键",
+                            path=f"{path_prefix}/{side}_key",
+                            code="invalid_endpoint_key",
+                            fix=f"请在 {path_prefix}.{side}_key 中改用非表达式绑定的唯一属性、完整标识或 mapping_key",
+                            candidates=cands,
+                        )
+                    raise GraphValidationError(
+                        "映射表端点必须引用唯一属性或完整标识",
+                        path=f"{path_prefix}/{side}_key",
+                        code="invalid_endpoint_key",
+                        fix=f"请在 {path_prefix}.{side}_key 中改用端点的唯一属性、完整标识或 mapping_key",
+                        candidates=cands,
+                    )
+                if matched.columns:
+                    col_by_pid = dict(zip(matched.property_ids, matched.columns, strict=True))
+                    bound_cols = [col_by_pid[pid] for pid in key.property_ids]
+                else:
+                    fields = resolve_binding(draft, type_id).fields
+                    fbs = [fields.get(index.properties[pid].name) for pid in key.property_ids]
+                    if all(isinstance(fb, ColumnBinding) for fb in fbs):
+                        bound_cols = [fb.column for fb in fbs]
             if (
                 source_type_id != link.target_type_id
                 and link.source_type_id != link.target_type_id
                 and bound_cols
-                and len(columns) > 1
-                and columns != bound_cols
-                and set(columns) == set(bound_cols)
+                and compare_ordered_columns(columns, bound_cols) == "reordered"
             ):
                 raise GraphValidationError(
                     f"映射表 {side}_columns {columns} 与端点键绑定列序不一致，期望顺序为 {bound_cols}",
@@ -467,14 +588,7 @@ def _dataset(index, dataset):
     if dataset.snapshot_date_column:
         kind = _column(index, dataset.id, dataset.snapshot_date_column)
         _require(
-            kind is None
-            or kind
-            in {
-                ValueKind.DATE,
-                ValueKind.DATETIME,
-                ValueKind.STRING,
-                ValueKind.INTEGER,
-            },
+            is_valid_snapshot_column_type(kind),
             "快照日期列必须是日期类，或可按日期排序的文本/整数列",
         )
 

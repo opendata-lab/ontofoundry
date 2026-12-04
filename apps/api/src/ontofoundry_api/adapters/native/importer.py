@@ -79,12 +79,15 @@ class NativeAdapter(ImportOnlyAdapter):
                 raise ValueError("仅支持 ontofoundry core-1 单文件，不支持其他模型版本")
             datetime.fromisoformat(value["exported_at"].replace("Z", "+00:00"))
             data = deepcopy(value["draft"])
+            missing_connections: list[tuple[str, str]] = []
             for dataset in data.get("datasets", []):
                 hint = value.get("connection_names", {}).get(dataset["id"])
                 matches = [c for c in ctx.connections if c["name"] == hint]
                 dataset["connection_id"] = matches[0]["id"] if len(matches) == 1 else None
                 if len(matches) == 1:
                     dataset["dialect"] = matches[0]["kind"]
+                elif isinstance(hint, str) and hint.strip():
+                    missing_connections.append((dataset["id"], hint))
             from .legacy import convert_names
 
             model = validate_core_graph(
@@ -101,6 +104,14 @@ class NativeAdapter(ImportOnlyAdapter):
                 message=f"原生模型校验失败：{error}",
             )
             return report.finish(empty)
+        for ds_id, hint in missing_connections:
+            ptr = "/connection_names/" + ds_id.replace("~", "~0").replace("/", "~1")
+            report.add(
+                outcome="dropped", construct="DatasetConnection", source_path=ptr,
+                locator=source.locator(ptr), original=source.original(ptr),
+                message=f"导入声明连接 {hint} 在当前空间中未找到，保留未绑定状态",
+                targets=[UUID(ds_id)], completion=True,
+            )
         pending = []
         for collection in COLLECTIONS:
             for position, element in enumerate(getattr(model, collection)):

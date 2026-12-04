@@ -29,7 +29,10 @@ from ontofoundry_api.db_models import (
 )
 from ontofoundry_api.domain.core import IDENTIFIER_RE, CoreDraft, Strict, ValueKind
 from ontofoundry_api.domain.graph import read_only_index
-from ontofoundry_api.domain.validation import physical_value_kind
+from ontofoundry_api.domain.validation import (
+    is_valid_snapshot_column_type,
+    physical_value_kind,
+)
 from ontofoundry_api.services import draft_writes
 from ontofoundry_api.services.access import (
     authorization_fingerprint,
@@ -54,7 +57,7 @@ from ontofoundry_api.services.material_source import (
 from ontofoundry_api.services.mcp_ontology import read_element_in_content
 from ontofoundry_api.services.metadata_catalog import schema_allowed
 from ontofoundry_api.services.metadata_sync import normalize_schema
-from ontofoundry_api.services.modeling_review import review_items
+from ontofoundry_api.services.modeling_review import preflight_review_items, review_items
 from ontofoundry_api.services.ontology_search import search_elements_in_content
 from ontofoundry_api.services.sessions import session_draft
 
@@ -91,6 +94,7 @@ class _SessionToolInput(Strict):
 
 ReviewKind = Literal[
     "link_join_candidate",
+    "dataset_connection_candidate",
     "snapshot_date_candidate",
     "physical_relationship",
     "relationship_binding",
@@ -103,7 +107,7 @@ class ListChangesInput(_SessionToolInput):
     )
     review_kind: ReviewKind | None = Field(
         default=None,
-        description="仅用于 view=review：按待核对项类别筛选（link_join_candidate / snapshot_date_candidate / physical_relationship / relationship_binding）",
+        description="仅用于 view=review：按待核对项类别筛选（link_join_candidate / dataset_connection_candidate / snapshot_date_candidate / physical_relationship / relationship_binding）",
     )
     page: int = Field(default=1, ge=1, description="仅用于 view=review：从 1 开始的页码")
     element_id: UUID | None = None
@@ -137,7 +141,12 @@ class DescribeTablesInput(_SessionToolInput):
 
 
 class ReadMaterialInput(_SessionToolInput):
-    material_id: str | None = Field(default=None, min_length=1, max_length=64)
+    material_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        description="材料库或对话附件的 ID（不是本地文件路径，附件 ID 必须通过本工具读取）",
+    )
     query: str = Field(default="", max_length=240)
     include_archived: bool = False
     start_line: int | None = Field(default=None, ge=1)
@@ -675,10 +684,11 @@ def _list_review_items(db, ctx, args):
             path="/actor_id" if args.actor_id is not None else "/actor_kind",
         )
     items = []
+    draft = None
     if ctx.mappings_readable:
         draft = read_only_index(CoreDraft.model_validate(session_draft(ctx.session)))
         tables = _workspace_synced_tables(db, ctx.workspace_id)
-        items = review_items(db, ctx.workspace_id, ctx.session.id, draft, tables)
+        items = review_items(db, ctx.workspace_id, ctx.session.id, draft, tables, preflight=False)
     if args.element_id is not None:
         items = [
             item for item in items
@@ -704,6 +714,8 @@ def _list_review_items(db, ctx, args):
     total_pages = (total + page_size - 1) // page_size if total else 0
     start = (args.page - 1) * page_size
     page_slice = items[start : start + page_size]
+    if draft is not None and page_slice:
+        preflight_review_items(db, ctx.workspace_id, draft, page_slice)
     remaining = max(0, total - (start + len(page_slice)))
     envelope: dict[str, Any] = {
         "session_id": ctx.session.id,
@@ -1779,15 +1791,6 @@ _COMMENT_VALUE_SPLIT_RE = re.compile(r"[/／、]")
 _NUMERIC_LITERAL_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
 _BOOL_TRUE_TOKENS = frozenset({"true", "1", "yes", "y", "t", "是", "真"})
 _BOOL_FALSE_TOKENS = frozenset({"false", "0", "no", "n", "f", "否", "假"})
-_SNAPSHOT_ALLOWED_KINDS = frozenset(
-    {
-        None,
-        ValueKind.DATE,
-        ValueKind.DATETIME,
-        ValueKind.STRING,
-        ValueKind.INTEGER,
-    }
-)
 
 
 def _normalize_boolean_value(value: Any) -> bool | None:
@@ -1987,6 +1990,7 @@ def _validate_apply_ops_shape(ops: Sequence[DraftChangeOp]) -> None:
                     code="CLIENT_REF_DUPLICATE",
                     path=f"/ops/{idx}/client_ref",
                     status_code=422,
+                    fix="请为每条新增操作使用唯一的 client_ref",
                 )
             seen_refs.add(op.client_ref)
         target_id = op.target_id
@@ -1998,6 +2002,7 @@ def _validate_apply_ops_shape(ops: Sequence[DraftChangeOp]) -> None:
                     "新增目标 UUID 格式无效",
                     code="VALIDATION_FAILED",
                     path=f"/ops/{idx}/target_id",
+                    fix="请传入合法 UUID 或省略 target_id 由平台生成",
                 ) from exc
         if target_id is not None:
             if target_id in seen_targets:
@@ -2005,6 +2010,7 @@ def _validate_apply_ops_shape(ops: Sequence[DraftChangeOp]) -> None:
                     "同一次写入不能重复作用于同一目标",
                     code="TARGET_DUPLICATE",
                     path=f"/ops/{idx}/target_id",
+                    fix="请将同一目标的多次修改合并为一条 op，或分批提交",
                 )
             seen_targets.add(target_id)
         if op.operation == "patch" and "id" in op.fields and str(op.fields["id"]) != target_id:
@@ -2012,6 +2018,7 @@ def _validate_apply_ops_shape(ops: Sequence[DraftChangeOp]) -> None:
                 "不能修改元素 id",
                 code="VALIDATION_FAILED",
                 path=f"/ops/{idx}/fields/id",
+                fix="请从 fields 中移除 id，或保持与 target_id 一致",
             )
 
 
@@ -2030,7 +2037,16 @@ def _apply_arguments_error(exc: ValidationError) -> ServiceError:
             message = f"缺少必填字段 {key}"
             if key == "fields":
                 message += "，请在 fields 中填写元素定义或要更新的字段"
+                item["fix"] = "请在 fields 中填写元素定义（create）或要更新的字段（patch）"
+            else:
+                item["fix"] = f"请补充必填字段 {key}"
             item["message"] = message
+        elif code in ("enum", "literal_error"):
+            expected = (entry.get("ctx") or {}).get("expected")
+            item["fix"] = f"请改用合法取值：{expected}" if expected else f"请检查字段 {key} 的合法取值"
+            cands = re.findall(r"'([^']+)'", str(expected)) if expected else []
+            if cands:
+                item["candidates"] = cands[:MAX_CANDIDATES]
         elif code == "extra_forbidden":
             message = f"不支持字段 {key}"
             if len(loc) == 3 and loc[0] == "ops":
@@ -2044,13 +2060,20 @@ def _apply_arguments_error(exc: ValidationError) -> ServiceError:
                 }.get(key)
                 if replacement:
                     message += f"，请使用 {replacement}"
+                    item["fix"] = f"请将字段名 {key} 改为 {replacement}"
                 elif key == "fields":
                     message = "删除操作只需指定目标，不能提供 fields"
+                    item["fix"] = "请从 delete 操作中移除 fields"
                 elif key == "evidence":
                     message = "evidence 不能放在 op 顶层，应放在 fields.evidence 数组中（dataset/mapping 不支持 evidence）"
                     item["fix"] = f"请将 evidence 移入 fields.evidence，{_EVIDENCE_ARRAY_FIX}"
+                else:
+                    item["fix"] = f"请移除不支持的字段 {key}"
             elif key == "changes":
                 message += "，请将操作列表放在 ops 中"
+                item["fix"] = "请将字段名 changes 改为 ops"
+            else:
+                item["fix"] = f"请移除不支持的字段 {key}"
             item["message"] = message
         errors.append(item)
     return ServiceError(
@@ -2340,7 +2363,7 @@ def _add_objects_from_tables(
                     path=f"/objects/{obj_idx}/snapshot_date_column",
                     status_code=422,
                 )
-            if physical_value_kind(snap_col.get("type")) not in _SNAPSHOT_ALLOWED_KINDS:
+            if not is_valid_snapshot_column_type(snap_col.get("type")):
                 raise _field_error(
                     f"快照日期列 {spec.snapshot_date_column} 不是日期类、可按日期排序的文本或整数列",
                     code="INVALID_SNAPSHOT_COLUMN",

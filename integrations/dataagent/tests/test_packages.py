@@ -104,10 +104,10 @@ def test_modeling_skill_package_is_pure_markdown_method(packages, tmp_path):
         "auto_timeout",
         "list_changes",
         "人工担保证据",
-        "snapshot_date_column",
+        "快照日期列",
         "显式导入",
         "学生选课",
-        "many_to_many",
+        "多对多",
         "不需要中间表",
     ):
         assert required in combined_text, required
