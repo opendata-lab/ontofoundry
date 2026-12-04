@@ -61,6 +61,7 @@ from ontofoundry_api.services.sessions import session_draft
 # Design §6: keep each read page within 12 KiB (under DataAgent's 16 KiB fold
 # threshold) while always returning a single oversized item in full.
 MODELING_PAGE_BYTES = 12 * 1024
+REVIEW_PAGE_SIZE = 10
 # Structured material views (outline / json_pointer) load the full file into memory
 # and are capped at 5 MiB; larger files must be read via streaming start_line/end_line.
 MAX_STRUCTURED_MATERIAL_BYTES = 5 * 1024 * 1024
@@ -104,6 +105,7 @@ class ListChangesInput(_SessionToolInput):
         default=None,
         description="仅用于 view=review：按待核对项类别筛选（link_join_candidate / snapshot_date_candidate / physical_relationship / relationship_binding）",
     )
+    page: int = Field(default=1, ge=1, description="仅用于 view=review：从 1 开始的页码")
     element_id: UUID | None = None
     actor_kind: Literal["human", "agent", "import"] | None = None
     actor_id: str | None = Field(default=None, min_length=1, max_length=64)
@@ -274,7 +276,7 @@ class TableObjectSpec(Strict):
     evidence: list[dict[str, Any]] = Field(
         default_factory=list,
         max_length=50,
-        description="可选证据列表（material 材料证据或 manual 人工担保证据；人工证据作者与时间由平台写入）",
+        description="可选证据数组（必须是数组，不能传单个对象；元素为 material 材料证据或 manual 人工担保证据，人工证据作者与时间由平台写入）",
     )
 
 
@@ -577,12 +579,18 @@ def _list_changes(
         ctx.auth_fingerprint,
     ]
     if args.view == "review":
-        return _list_review_items(db, ctx, args, settings, cursor_context)
+        return _list_review_items(db, ctx, args)
     if args.review_kind is not None:
         raise _field_error(
             "review_kind 筛选仅用于 review 视图",
             code="INVALID_ARGUMENTS",
             path="/review_kind",
+        )
+    if args.page != 1:
+        raise _field_error(
+            "page 分页仅用于 review 视图，changes 视图请使用 cursor",
+            code="INVALID_ARGUMENTS",
+            path="/page",
         )
     after_id: str | None = None
     if args.cursor is not None:
@@ -659,15 +667,13 @@ def _list_changes(
     }
 
 
-def _list_review_items(db, ctx, args, settings, cursor_context):
+def _list_review_items(db, ctx, args):
     if args.actor_id is not None or args.actor_kind is not None:
         raise _field_error(
             "修改人筛选仅用于 changes 视图",
             code="INVALID_ARGUMENTS",
             path="/actor_id" if args.actor_id is not None else "/actor_kind",
         )
-    cursor_context = [*cursor_context, ctx.session.draft_sha256]
-    offset, _ = _decode_cursor(settings, args.cursor, cursor_context)
     items = []
     if ctx.mappings_readable:
         draft = read_only_index(CoreDraft.model_validate(session_draft(ctx.session)))
@@ -693,27 +699,25 @@ def _list_review_items(db, ctx, args, settings, cursor_context):
     for item in items:
         counts_by_kind[item["kind"]] = counts_by_kind.get(item["kind"], 0) + 1
 
-    def _build_review_envelope(page: list[Any], next_cursor: str | None) -> dict[str, Any]:
-        envelope: dict[str, Any] = {
-            "session_id": ctx.session.id,
-            "workspace_id": ctx.workspace_id,
-            "total": len(items),
-            "remaining": max(0, len(items) - (offset + len(page))),
-            "review_items": page,
-            "next_cursor": next_cursor,
-        }
-        if offset == 0:
-            envelope["counts_by_kind"] = counts_by_kind
-        return envelope
-
-    return _paginate_items(
-        items,
-        offset=offset,
-        limit=args.limit,
-        settings=settings,
-        cursor_context=cursor_context,
-        build_envelope=_build_review_envelope,
-    )
+    total = len(items)
+    page_size = min(args.limit, REVIEW_PAGE_SIZE)
+    total_pages = (total + page_size - 1) // page_size if total else 0
+    start = (args.page - 1) * page_size
+    page_slice = items[start : start + page_size]
+    remaining = max(0, total - (start + len(page_slice)))
+    envelope: dict[str, Any] = {
+        "session_id": ctx.session.id,
+        "workspace_id": ctx.workspace_id,
+        "page": args.page,
+        "page_size": page_size,
+        "total": total,
+        "total_pages": total_pages,
+        "remaining": remaining,
+        "review_items": page_slice,
+    }
+    if args.page == 1:
+        envelope["counts_by_kind"] = counts_by_kind
+    return envelope
 
 
 # --- synced tables (list_tables, describe_tables) ---------------------------
@@ -2011,6 +2015,9 @@ def _validate_apply_ops_shape(ops: Sequence[DraftChangeOp]) -> None:
             )
 
 
+_EVIDENCE_ARRAY_FIX = '请传入证据数组，最小写法：[{"kind": "material", "material_id": "...", "locator": {"line_start": 1, "line_end": 1}, "quote": "..."}] 或 [{"kind": "manual", "note": "..."}]'
+
+
 def _apply_arguments_error(exc: ValidationError) -> ServiceError:
     errors = []
     for entry in exc.errors():
@@ -2018,10 +2025,12 @@ def _apply_arguments_error(exc: ValidationError) -> ServiceError:
         path = "".join("/" + str(part).replace("~", "~0").replace("/", "~1") for part in loc)
         key = loc[-1] if loc else ""
         code, message = entry["type"], entry["msg"]
+        item: dict[str, Any] = {"path": path, "code": code, "message": message}
         if code == "missing":
             message = f"缺少必填字段 {key}"
             if key == "fields":
                 message += "，请在 fields 中填写元素定义或要更新的字段"
+            item["message"] = message
         elif code == "extra_forbidden":
             message = f"不支持字段 {key}"
             if len(loc) == 3 and loc[0] == "ops":
@@ -2037,9 +2046,13 @@ def _apply_arguments_error(exc: ValidationError) -> ServiceError:
                     message += f"，请使用 {replacement}"
                 elif key == "fields":
                     message = "删除操作只需指定目标，不能提供 fields"
+                elif key == "evidence":
+                    message = "evidence 不能放在 op 顶层，应放在 fields.evidence 数组中（dataset/mapping 不支持 evidence）"
+                    item["fix"] = f"请将 evidence 移入 fields.evidence，{_EVIDENCE_ARRAY_FIX}"
             elif key == "changes":
                 message += "，请将操作列表放在 ops 中"
-        errors.append({"path": path, "code": code, "message": message})
+            item["message"] = message
+        errors.append(item)
     return ServiceError(
         "请按字段提示修正草稿写入参数",
         code="OPERATION_SHAPE",
@@ -2062,6 +2075,9 @@ def _add_objects_arguments_error(exc: ValidationError) -> ServiceError:
         if len(parts) >= 3 and parts[0] == "value_types" and parts[2] == "values":
             item["message"] = "values 必须是标量数组（字符串/数字/布尔），不能传入对象数组"
             item["fix"] = '请改为标量数组，例如 ["营业", "闭店"] 或 [1, 2]'
+        elif len(parts) >= 3 and parts[0] in ("objects", "value_types") and parts[2] == "evidence":
+            item["message"] = "evidence 必须是证据对象数组，不能传单个对象"
+            item["fix"] = _EVIDENCE_ARRAY_FIX
         errors.append(item)
     return ServiceError(
         "请按字段提示修正批量展开参数",

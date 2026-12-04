@@ -74,12 +74,23 @@ def _snapshot_candidates(draft: CoreDraft, tables_by_name: dict[str, list[dict]]
         for column in table["columns"]:
             basis = _snapshot_column_basis(column, pk_set)
             if basis is not None:
+                patch_fields: dict[str, Any] = {"snapshot_date_column": column["name"]}
+                if not dataset.connection_id:
+                    patch_fields["connection_id"] = table["connection_id"]
+                if not dataset.schema_name and table["schema_name"]:
+                    patch_fields["schema_name"] = table["schema_name"]
                 columns.append(
                     {
                         "name": column["name"],
                         "physical_type": column["type"],
                         "comment": column.get("comment") or "",
                         "basis": basis,
+                        "apply_op": {
+                            "operation": "patch",
+                            "target_kind": "dataset",
+                            "target_id": str(dataset.id),
+                            "fields": patch_fields,
+                        },
                     }
                 )
         if columns:
@@ -179,9 +190,27 @@ def _link_join_candidates(
             sig = (str(ds_id), tuple(src_cols), tuple(tgt_cols), repr(sk_res), repr(tk_res))
             if sig not in _seen:
                 _seen.add(sig)
+                join_payload = {
+                    "kind": "mapping_table",
+                    "dataset_id": str(ds_id),
+                    "source_columns": list(src_cols),
+                    "target_columns": list(tgt_cols),
+                    "source_key": sk_res,
+                    "target_key": tk_res,
+                }
                 _out.append({
-                    "dataset_id": ds_id, "source_columns": list(src_cols), "target_columns": list(tgt_cols),
-                    "source_key": sk_res, "target_key": tk_res, "basis": basis,
+                    "dataset_id": ds_id,
+                    "source_columns": list(src_cols),
+                    "target_columns": list(tgt_cols),
+                    "source_key": sk_res,
+                    "target_key": tk_res,
+                    "basis": basis,
+                    "apply_op": {
+                        "operation": "patch",
+                        "target_kind": "link_type",
+                        "target_id": str(_link.id),
+                        "fields": {"data_join": join_payload},
+                    },
                 })
 
         if src_keys and tgt_keys:
