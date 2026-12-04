@@ -1404,13 +1404,9 @@ def _norm_object_terms(obj) -> dict[str, str]:
     for raw in (obj.name, obj.display_name, *obj.synonyms):
         if not raw:
             continue
-        norm = unicodedata.normalize("NFKC", raw).strip().casefold()
-        if not norm:
-            continue
-        terms.setdefault(norm, raw)
-        compact = _TERM_SEP_RE.sub("", norm)
-        if compact:
-            terms.setdefault(compact, raw)
+        norm = _TERM_SEP_RE.sub("_", unicodedata.normalize("NFKC", raw).strip().casefold())
+        if norm:
+            terms.setdefault(norm, raw)
     return terms
 
 

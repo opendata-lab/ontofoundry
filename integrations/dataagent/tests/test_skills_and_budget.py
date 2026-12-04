@@ -75,55 +75,49 @@ def test_modeling_skill_guides_review_after_import_or_handoff():
     assert "同一数据集" not in metrics
 
 
-FORBIDDEN_WRITE_PARAM_TOKENS = (
-    "source_key",
-    "target_key",
-    "source_columns",
-    "target_columns",
-    "mapping_table",
-    "mapping_key",
-    "source_property_ids",
-    "target_property_ids",
-    "data_join",
-    "inherited_link_bindings",
-    "display_name",
-    "value_kind",
-    "value_type_id",
-    "owner_type_id",
-    "source_type_id",
-    "target_type_id",
-    "title_property_id",
-    "snapshot_date_column",
-    "key_columns",
-    "binding_mode",
-    "derived_by",
-    "verbalizes",
-    "multiplicity",
-    "rule_kind",
-    "owner_kind",
-    "numerator_id",
-    "denominator_id",
-    "time_field",
-    "target_kind",
-    "client_ref",
-    "many_to_one",
-    "one_to_one",
-    "many_to_many",
-    "simple",
-    "ratio",
-    "expression",
-    "constraint",
-    "derivation",
-    "material_object",
-    "material_link",
-    "string",
-    "integer",
-    "float",
-    "decimal",
-    "boolean",
-    "date",
-    "datetime",
-)
+_WRITE_PARAM_PROSE_ALLOWLIST = frozenset({"description", "source", "sum"})
+
+
+def _generated_write_param_tokens() -> set[str]:
+    """Derive write parameter field names & enum/const literals directly from apply_changes schemas."""
+    import sys
+
+    api_src = str(REPO / "apps/api/src")
+    if api_src not in sys.path:
+        sys.path.insert(0, api_src)
+    from ontofoundry_api.domain.models import ELEMENT_MODELS
+    from ontofoundry_api.services.mcp_modeling import ApplyChangesInput
+    from pydantic import TypeAdapter
+
+    tokens: set[str] = set()
+
+    def collect(node) -> None:
+        if isinstance(node, dict):
+            props = node.get("properties")
+            if isinstance(props, dict):
+                for key, val in props.items():
+                    tokens.add(key)
+                    collect(val)
+            for enum_val in node.get("enum") or ():
+                if isinstance(enum_val, str):
+                    tokens.add(enum_val)
+            if isinstance(node.get("const"), str):
+                tokens.add(node["const"])
+            for key, val in node.items():
+                if key != "properties":
+                    collect(val)
+        elif isinstance(node, list):
+            for entry in node:
+                collect(entry)
+
+    collect(ApplyChangesInput.model_json_schema())
+    for model in ELEMENT_MODELS.values():
+        collect(TypeAdapter(model).json_schema())
+    return {
+        t
+        for t in tokens
+        if len(t) >= 3 and re.fullmatch(r"[a-z][a-z0-9_]*", t) and t not in _WRITE_PARAM_PROSE_ALLOWLIST
+    }
 
 
 def _strip_frontmatter(text: str) -> str:
@@ -134,16 +128,37 @@ def _strip_frontmatter(text: str) -> str:
     return text
 
 
+def _find_write_param_violations(text: str, forbidden: set[str]) -> list[str]:
+    body = _strip_frontmatter(text)
+    # Strip markdown link destinations and the AskUserQuestion UI card JSON snippet.
+    cleaned = re.sub(r"\]\([^)]+\)", "]()", body)
+    cleaned = re.sub(r'`\{"label":"先不执行"[^`]+\}`', "", cleaned)
+    return [
+        token
+        for token in sorted(forbidden)
+        if re.search(rf"(?<![A-Za-z0-9_]){re.escape(token)}(?![A-Za-z0-9_])", cleaned, re.IGNORECASE)
+    ]
+
+
 def test_modeling_skill_forbids_write_param_spellings():
+    forbidden = _generated_write_param_tokens()
+    assert {
+        "dataset_id",
+        "connection_id",
+        "source_key",
+        "target_key",
+        "mapping_table",
+        "snapshot_date_column",
+    } <= forbidden
+    assert {"dataset_id", "connection_id"} <= set(
+        _find_write_param_violations("数据集写入时填写 dataset_id、connection_id", forbidden)
+    )
+
     skill_dir = BASE / "skills/ontology-modeling"
     docs = [skill_dir / "SKILL.md", *sorted((skill_dir / "references").glob("*.md"))]
     for doc in docs:
-        body = _strip_frontmatter(doc.read_text(encoding="utf-8"))
-        # Exclude the AskUserQuestion UI card JSON snippet (not a modeling write parameter).
-        cleaned = re.sub(r'`\{"label":"先不执行"[^`]+\}`', "", body)
-        for token in FORBIDDEN_WRITE_PARAM_TOKENS:
-            pattern = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(token)}(?![A-Za-z0-9_])", re.IGNORECASE)
-            assert not pattern.search(cleaned), f"{doc.name} contains write param spelling: {token}"
+        hits = _find_write_param_violations(doc.read_text(encoding="utf-8"), forbidden)
+        assert not hits, f"{doc.name} contains write param spellings: {hits}"
 
 
 def _rule_clauses(text: str) -> set[str]:

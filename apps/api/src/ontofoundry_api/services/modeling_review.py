@@ -26,13 +26,15 @@ from ontofoundry_api.services.data_join_inference import (
     dedupe_equivalent,
     infer_endpoint_key,
 )
-from ontofoundry_api.services.dataset_sql import dialect_for, parse_query, physical_tables
+from ontofoundry_api.services.draft_writes import _check_datasets_for_write
 from ontofoundry_api.services.errors import ServiceError
-from ontofoundry_api.services.imports import session_import_review_items
-from ontofoundry_api.services.metadata_sync import normalize_schema
+from ontofoundry_api.services.imports import (
+    session_declared_dataset_connections,
+    session_import_review_items,
+)
 
 
-def _match_table(dataset, tables_by_name):
+def _match_table(dataset, tables_by_name, declared_connections: dict[UUID, str] | None = None):
     if dataset.source_kind != "table" or not dataset.table_name:
         return None
     matches = tables_by_name[dataset.table_name]
@@ -43,9 +45,33 @@ def _match_table(dataset, tables_by_name):
             if t["connection_id"] == dataset.connection_id
             and t["schema_name"] == (dataset.schema_name or t["default_schema"])
         ]
-    elif dataset.schema_name:
-        matches = [t for t in matches if t["schema_name"] == dataset.schema_name]
+    else:
+        declared = (declared_connections or {}).get(dataset.id)
+        if declared:
+            matches = [t for t in matches if t["connection_name"] == declared]
+        if dataset.schema_name:
+            matches = [t for t in matches if t["schema_name"] == dataset.schema_name]
     return matches[0] if len(matches) == 1 else None
+
+
+def _preflight_dataset_patch(
+    db: Session,
+    workspace_id: str,
+    before_defs: dict[str, Any],
+    dataset_id: UUID,
+    patch_fields: dict[str, Any],
+) -> str | None:
+    """Dry-run a dataset patch via the write pipeline's exact dataset/column/graph check."""
+    ds_str = str(dataset_id)
+    after_datasets = [
+        {**ds, **patch_fields} if ds["id"] == ds_str else ds
+        for ds in before_defs.get("datasets", [])
+    ]
+    try:
+        _check_datasets_for_write(db, workspace_id, before_defs, {**before_defs, "datasets": after_datasets})
+    except (ServiceError, ValueError) as exc:
+        return str(exc)
+    return None
 
 
 _DATE_COL_NAME_RE = re.compile(
@@ -73,15 +99,22 @@ def _snapshot_column_basis(column: dict[str, Any], pk_set: set[str]) -> str | No
     return None
 
 
-def _snapshot_candidates(draft: CoreDraft, tables_by_name: dict[str, list[dict]]):
+def _snapshot_candidates(
+    db: Session,
+    workspace_id: str,
+    draft: CoreDraft,
+    before_defs: dict[str, Any],
+    tables_by_name: dict[str, list[dict]],
+    declared_connections: dict[UUID, str],
+):
     for dataset in draft.datasets:
         if dataset.snapshot_date_column:
             continue
-        table = _match_table(dataset, tables_by_name)
+        table = _match_table(dataset, tables_by_name, declared_connections)
         if table is None:
             continue
         pk_set = set(table.get("primary_key") or ())
-        columns = []
+        columns, missing = [], []
         for column in table["columns"]:
             basis = _snapshot_column_basis(column, pk_set)
             if basis is not None:
@@ -90,26 +123,33 @@ def _snapshot_candidates(draft: CoreDraft, tables_by_name: dict[str, list[dict]]
                     patch_fields["connection_id"] = table["connection_id"]
                 if not dataset.schema_name and table["schema_name"]:
                     patch_fields["schema_name"] = table["schema_name"]
-                columns.append(
-                    {
-                        "name": column["name"],
-                        "physical_type": column["type"],
-                        "comment": column.get("comment") or "",
-                        "basis": basis,
-                        "apply_op": {
-                            "operation": "patch",
-                            "target_kind": "dataset",
-                            "target_id": str(dataset.id),
-                            "fields": patch_fields,
-                        },
+                err = _preflight_dataset_patch(db, workspace_id, before_defs, dataset.id, patch_fields)
+                col_entry: dict[str, Any] = {
+                    "name": column["name"],
+                    "physical_type": column["type"],
+                    "comment": column.get("comment") or "",
+                    "basis": basis,
+                }
+                if err is None:
+                    col_entry["apply_op"] = {
+                        "operation": "patch",
+                        "target_kind": "dataset",
+                        "target_id": str(dataset.id),
+                        "fields": patch_fields,
                     }
-                )
+                elif err not in missing:
+                    missing.append(err)
+                columns.append(col_entry)
         if columns:
-            yield {
+            item: dict[str, Any] = {
                 "kind": "snapshot_date_candidate",
                 "target_kind": "dataset",
                 "target_id": dataset.id,
-                "message": "数据集未声明快照日期列；同步表结构提供日期候选，需核对行语义",
+                "message": (
+                    "数据集未声明快照日期列；同步表结构提供日期候选，但预检未通过，未附 apply_op"
+                    if missing and not any("apply_op" in c for c in columns)
+                    else "数据集未声明快照日期列；同步表结构提供日期候选，需核对行语义"
+                ),
                 "basis": {
                     "connection_id": table["connection_id"],
                     "schema_name": table["schema_name"],
@@ -118,6 +158,9 @@ def _snapshot_candidates(draft: CoreDraft, tables_by_name: dict[str, list[dict]]
                     "columns": columns,
                 },
             }
+            if missing:
+                item["missing"] = missing
+            yield item
 
 
 def _match_import_key(raw_keys: list[EndpointKey], ds_id: UUID | None, columns: list[str]) -> dict[str, Any] | None:
@@ -252,30 +295,30 @@ def _link_join_candidates(
                     },
                 })
 
-        if src_keys and tgt_keys:
-            # (a) PR #155 import gap evidence (adapters/ossie/review.py): aggregate all declarations before emitting.
-            declared_to: dict[tuple[UUID, tuple[str, ...]], list[tuple[UUID | None, tuple[str, ...]]]] = defaultdict(list)
-            for pr in pr_by_link.get(link.id, ()):
-                ds_map = pr["basis"].get("datasets") or {}
-                frm, to = ds_map.get("from") or {}, ds_map.get("to") or {}
-                record_pair("physical_relationship", pr, frm, to)
-                if frm.get("id") and frm.get("physical_columns") and to.get("physical_columns"):
-                    declared_to[(frm["id"], tuple(frm["physical_columns"]))].append((to.get("id"), tuple(to["physical_columns"])))
-            pr_keys = set(declared_to)
-            for rb in rb_by_link.get(link.id, ()):
-                ds_map = rb["basis"].get("datasets") or {}
-                frm, to = ds_map.get("from") or {}, ds_map.get("to") or {}
-                record_pair("relationship_binding", rb, frm, to)
-                fkey = (frm.get("id"), tuple(frm.get("physical_columns") or ()))
-                if fkey[0] and fkey[1] and to.get("physical_columns") and fkey not in pr_keys:
-                    declared_to[fkey].append((to.get("id"), tuple(to["physical_columns"])))
-            for (_, frm_cols), targets in declared_to.items():
-                uniq = list(dict.fromkeys(targets))
-                if len(uniq) > 1:
-                    import_conflict = True
-                    desc = " / ".join(",".join(cols) for _, cols in uniq)
-                    missing.append(f"导入声明对来源列 {list(frm_cols)} 存在冲突的目标键（{desc}），请人工核对")
+        # (a) PR #155 import gap evidence (adapters/ossie/review.py): collect all declarations & conflicts even if endpoint keys are missing.
+        declared_to: dict[tuple[UUID, tuple[str, ...]], list[tuple[UUID | None, tuple[str, ...]]]] = defaultdict(list)
+        for pr in pr_by_link.get(link.id, ()):
+            ds_map = pr["basis"].get("datasets") or {}
+            frm, to = ds_map.get("from") or {}, ds_map.get("to") or {}
+            record_pair("physical_relationship", pr, frm, to)
+            if frm.get("id") and frm.get("physical_columns") and to.get("physical_columns"):
+                declared_to[(frm["id"], tuple(frm["physical_columns"]))].append((to.get("id"), tuple(to["physical_columns"])))
+        pr_keys = set(declared_to)
+        for rb in rb_by_link.get(link.id, ()):
+            ds_map = rb["basis"].get("datasets") or {}
+            frm, to = ds_map.get("from") or {}, ds_map.get("to") or {}
+            record_pair("relationship_binding", rb, frm, to)
+            fkey = (frm.get("id"), tuple(frm.get("physical_columns") or ()))
+            if fkey[0] and fkey[1] and to.get("physical_columns") and fkey not in pr_keys:
+                declared_to[fkey].append((to.get("id"), tuple(to["physical_columns"])))
+        for (_, frm_cols), targets in declared_to.items():
+            uniq = list(dict.fromkeys(targets))
+            if len(uniq) > 1:
+                import_conflict = True
+                desc = " / ".join(",".join(cols) for _, cols in uniq)
+                missing.append(f"导入声明对来源列 {list(frm_cols)} 存在冲突的目标键（{desc}），请人工核对")
 
+        if src_keys and tgt_keys:
             def resolve_import_tk(to_id: UUID | None, to_cols: list[str] | None, frm_cols: list[str], _tgt_raw=tgt_raw, _link=link) -> dict[str, Any] | None:
                 if to_cols is not None:
                     return _match_import_key(_tgt_raw, to_id, to_cols) if len(to_cols) == len(frm_cols) else None
@@ -364,24 +407,25 @@ def _link_join_candidates(
         }
 
 
-_SYSTEM_SCHEMAS = frozenset(
-    {"information_schema", "pg_catalog", "mysql", "sys", "performance_schema"}
-)
-
-
 def _dataset_connection_candidates(
+    db: Session,
+    workspace_id: str,
     draft: CoreDraft,
+    before_defs: dict[str, Any],
     connections: list[ConnectionRecord],
     tables_by_name: dict[str, list[dict]],
+    declared_connections: dict[UUID, str],
 ):
     for dataset in draft.datasets:
         if dataset.connection_id:
             continue
+        declared_name = declared_connections.get(dataset.id)
+        pool = [c for c in connections if c.name == declared_name] if declared_name else connections
         candidates: list[dict[str, Any]] = []
-        for conn in connections:
-            if dataset.dialect and dialect_for(dataset.dialect) != dialect_for(conn.kind):
-                continue
-            config = conn.config_json
+        missing: list[str] = []
+        if declared_name and not pool:
+            missing.append(f"导入声明的连接「{declared_name}」在当前空间不存在，请先配置该连接或人工核对后绑定")
+        for conn in pool:
             patch_fields: dict[str, Any] = {"connection_id": conn.id}
             matched_table = None
             if dataset.source_kind == "table":
@@ -395,39 +439,10 @@ def _dataset_connection_candidates(
                     matched_table = synced[0]
                     if not dataset.schema_name and matched_table["schema_name"]:
                         patch_fields["schema_name"] = matched_table["schema_name"]
-                resolved_schema = (
-                    normalize_schema(conn, patch_fields.get("schema_name") or dataset.schema_name) or ""
-                )
-                allowed = config.get("schemas") or (
-                    [resolved_schema] if resolved_schema and conn.kind != "postgresql" else None
-                )
-                if resolved_schema.lower() in _SYSTEM_SCHEMAS or (allowed and resolved_schema not in allowed):
-                    continue
-                if matched_table and dataset.snapshot_date_column:
-                    snap = next(
-                        (c for c in matched_table["columns"] if c["name"] == dataset.snapshot_date_column),
-                        None,
-                    )
-                    if not snap or not is_valid_snapshot_column_type(snap.get("type")):
-                        continue
-            else:
-                try:
-                    tree = parse_query(dataset.query_sql, conn.kind)
-                    refs = physical_tables(tree)
-                except ServiceError:
-                    continue
-                default_schema = normalize_schema(conn, None) or ""
-                allowed = config.get("schemas") or (
-                    [default_schema] if default_schema and conn.kind != "postgresql" else None
-                )
-                db_name = config.get("database", "")
-                if any(
-                    (r.catalog and r.catalog != db_name)
-                    or (r.schema or default_schema).lower() in _SYSTEM_SCHEMAS
-                    or (allowed and (r.schema or default_schema) not in allowed)
-                    for r in refs
-                ):
-                    continue
+            err = _preflight_dataset_patch(db, workspace_id, before_defs, dataset.id, patch_fields)
+            if err is not None:
+                missing.append(f"连接 {conn.name} 预检未通过：{err}")
+                continue
             cand: dict[str, Any] = {
                 "connection_id": conn.id,
                 "connection_name": conn.name,
@@ -444,6 +459,14 @@ def _dataset_connection_candidates(
                 cand["schema_name"] = patch_fields.get("schema_name") or dataset.schema_name
             candidates.append(cand)
         label = dataset.display_name or dataset.name
+        basis: dict[str, Any] = {
+            "dataset_id": dataset.id,
+            "source_kind": dataset.source_kind,
+            "schema_name": dataset.schema_name,
+            "table_name": dataset.table_name,
+        }
+        if declared_name:
+            basis["declared_connection_name"] = declared_name
         item: dict[str, Any] = {
             "kind": "dataset_connection_candidate",
             "target_kind": "dataset",
@@ -453,18 +476,17 @@ def _dataset_connection_candidates(
                 if len(candidates) == 1
                 else f"数据集 {label} 未绑定数据连接，存在 {len(candidates)} 个可用连接，请核对后选择"
                 if candidates
-                else f"数据集 {label} 未绑定数据连接，本空间暂无可用连接"
+                else f"数据集 {label} 未绑定数据连接：导入声明的连接「{declared_name}」在当前空间不存在"
+                if declared_name and not pool
+                else f"数据集 {label} 未绑定数据连接，无通过预检的可用连接"
             ),
             "candidates": candidates[:10],
-            "basis": {
-                "dataset_id": dataset.id,
-                "source_kind": dataset.source_kind,
-                "schema_name": dataset.schema_name,
-                "table_name": dataset.table_name,
-            },
+            "basis": basis,
         }
         if len(candidates) == 1:
             item["apply_op"] = candidates[0]["apply_op"]
+        if missing:
+            item["missing"] = missing
         yield item
 
 
@@ -485,10 +507,16 @@ def review_items(
             .order_by(ConnectionRecord.name, ConnectionRecord.id)
         )
     )
+    declared_connections = session_declared_dataset_connections(db, workspace_id, session_id)
+    before_defs = (
+        draft.model_dump(mode="json")
+        if any(not d.connection_id or not d.snapshot_date_column for d in draft.datasets)
+        else {}
+    )
     import_gaps = list(session_import_review_items(db, workspace_id, session_id, draft))
     return [
         *_link_join_candidates(draft, tables_by_name, import_gaps),
         *import_gaps,
-        *_dataset_connection_candidates(draft, connections, tables_by_name),
-        *_snapshot_candidates(draft, tables_by_name),
+        *_dataset_connection_candidates(db, workspace_id, draft, before_defs, connections, tables_by_name, declared_connections),
+        *_snapshot_candidates(db, workspace_id, draft, before_defs, tables_by_name, declared_connections),
     ]

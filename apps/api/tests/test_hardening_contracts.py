@@ -712,3 +712,218 @@ def test_h6_create_object_type_warns_possible_duplicate_without_blocking(mcp_cli
     })["structuredContent"]
     assert batch["ok"] is True, batch
     assert any("可能重复：已有" in n and existing_id in n for n in batch["notices"]), batch
+
+
+# --- fix1 regressions (P1/P2/P3) ---------------------------------------------
+
+
+def test_fix1_declared_connection_missing_never_binds_other_connection(mcp_client):  # noqa: F811
+    """P1: Ossie extension package declares connection '原始账务库'; workspace only has '演练沙盘'
+    with same schema/table. Review must NOT emit apply_op binding '演练沙盘'."""
+    from io import BytesIO
+    from zipfile import ZipFile
+
+    _clear_workspace_connections(mcp_client)
+    _seed_tables(mcp_client, "演练沙盘", "mysql", "demo", [
+        {
+            "name": "t_demo",
+            "primary_key": ["id"],
+            "columns": [
+                {"name": "id", "type": "VARCHAR(32)"},
+                {"name": "as_of", "type": "DATE", "comment": "业务日期"},
+            ],
+        },
+    ])
+    ds_raw = ossie_dataset("t_demo", source="demo.t_demo", primary_key=["id"], fields=[ossie_field("id")])
+    mapping = ossie_ontology_map([ds_raw], concepts=[ossie_mapped_concept("f_demo", "t_demo.id")])
+    mapping["name"] = "m_demo"
+    source = ossie_document(
+        ossie_entity("f_demo", identify_by=["id"], relationships=[ossie_rel("id", "String")]),
+        ontology_mappings=[mapping],
+    )
+    from ontofoundry_api.adapters.ossie.extension import metadata_key
+
+    ext = {
+        "version": "core-1",
+        "dataset_metadata": {metadata_key("m_demo", "t_demo"): {"connection_name": "原始账务库"}},
+    }
+    buf = BytesIO()
+    with ZipFile(buf, "w") as zf:
+        zf.writestr("model.ossie.json", json.dumps(source, ensure_ascii=False))
+        zf.writestr("ontofoundry-extension.json", json.dumps(ext, ensure_ascii=False))
+    resp = mcp_client.post(f"/api/v1/workspaces/{WID}/imports/ossie?name=pkg.zip", content=buf.getvalue())
+    assert resp.status_code == 201, resp.text
+    preview = resp.json()
+    confirmed = confirm_import(mcp_client, WID, preview)
+    assert confirmed.status_code == 200, confirmed.text
+    sid = confirmed.json()["session_id"]
+
+    rev = _call(mcp_client, "list_changes", {"session_id": sid, "view": "review"})["structuredContent"]
+    conn_items = [i for i in rev["review_items"] if i["kind"] == "dataset_connection_candidate"]
+    assert len(conn_items) == 1
+    assert conn_items[0]["candidates"] == []
+    assert "apply_op" not in conn_items[0]
+    assert conn_items[0]["basis"]["declared_connection_name"] == "原始账务库"
+    assert any("原始账务库" in m for m in conn_items[0]["missing"])
+    assert not any(i["kind"] == "snapshot_date_candidate" for i in rev["review_items"])
+
+    # Once '原始账务库' is added to the workspace, only it is offered as apply_op (never '演练沙盘').
+    real_conn_id = _seed_tables(mcp_client, "原始账务库", "mysql", "demo", [
+        {"name": "t_demo", "primary_key": ["id"], "columns": [{"name": "id", "type": "VARCHAR(32)"}]},
+    ])
+    rev2 = _call(mcp_client, "list_changes", {
+        "session_id": sid, "view": "review", "review_kind": "dataset_connection_candidate",
+    })["structuredContent"]
+    [item2] = rev2["review_items"]
+    assert item2["apply_op"]["fields"]["connection_id"] == real_conn_id
+    applied = _call(mcp_client, "apply_changes", {"session_id": sid, "ops": [item2["apply_op"]]})["structuredContent"]
+    assert applied["ok"] is True, applied
+
+
+def test_fix2_preflight_blocks_dialect_mismatch_and_missing_mapped_column_apply_ops(mcp_client):  # noqa: F811
+    """P2: Review preflight must withhold apply_op (and report reason) when binding a connection
+    would fail DIALECT_MISMATCH or JOIN_COLUMN_NOT_FOUND."""
+    _clear_workspace_connections(mcp_client)
+    session = create_session(mcp_client)
+    _seed_tables(mcp_client, "星港Doris库", "doris", "dw_pf", [
+        {
+            "name": "t_pg_declared",
+            "primary_key": ["id"],
+            "columns": [
+                {"name": "id", "type": "VARCHAR(32)"},
+                {"name": "as_of", "type": "DATE"},
+            ],
+        },
+        {
+            "name": "t_missing_id",
+            "primary_key": ["other_col"],
+            "columns": [
+                {"name": "other_col", "type": "VARCHAR(32)"},
+                {"name": "as_of", "type": "DATE"},
+            ],
+        },
+    ])
+    setup = _call(mcp_client, "apply_changes", {
+        "session_id": session["id"],
+        "ops": [
+            {
+                "operation": "create", "target_kind": "dataset", "client_ref": "ds_pg",
+                "fields": {"name": "ds_pf_pg", "source_kind": "table", "dialect": "postgresql", "schema_name": "dw_pf", "table_name": "t_pg_declared"},
+            },
+            {"operation": "create", "target_kind": "object_type", "client_ref": "obj_m", "fields": {"name": "pf_mapped_obj"}},
+            {
+                "operation": "create", "target_kind": "dataset", "client_ref": "ds_miss",
+                "fields": {"name": "ds_pf_miss", "source_kind": "table", "schema_name": "dw_pf", "table_name": "t_missing_id"},
+            },
+            {
+                "operation": "create", "target_kind": "mapping",
+                "fields": {
+                    "type_id": {"client_ref": "obj_m"},
+                    "binding_mode": "independent",
+                    "sources": [{"id": "main", "dataset_id": {"client_ref": "ds_miss"}, "key_columns": ["id"]}],
+                    "fields": {},
+                },
+            },
+        ],
+    })["structuredContent"]
+    assert setup["ok"] is True, setup
+    ids = {w["client_ref"]: w["target_id"] for w in setup["written"] if w.get("client_ref")}
+
+    rev = _call(mcp_client, "list_changes", {"session_id": session["id"], "view": "review"})["structuredContent"]
+    assert _collect_apply_ops(rev["review_items"]) == [], rev["review_items"]
+
+    by_key = {(i["kind"], i["target_id"]): i for i in rev["review_items"]}
+    # 1. Dialect mismatch: neither snapshot nor connection candidate emits apply_op, both explain why.
+    pg_snap = by_key[("snapshot_date_candidate", ids["ds_pg"])]
+    assert all("apply_op" not in c for c in pg_snap["basis"]["columns"])
+    assert any("方言" in m for m in pg_snap["missing"])
+    pg_conn = by_key[("dataset_connection_candidate", ids["ds_pg"])]
+    assert pg_conn["candidates"] == [] and any("方言" in m for m in pg_conn["missing"])
+
+    # 2. Missing mapped column 'id': neither connection nor snapshot candidate emits apply_op, both explain why.
+    miss_conn = by_key[("dataset_connection_candidate", ids["ds_miss"])]
+    assert miss_conn["candidates"] == [] and any("id" in m for m in miss_conn["missing"])
+    miss_snap = by_key[("snapshot_date_candidate", ids["ds_miss"])]
+    assert all("apply_op" not in c for c in miss_snap["basis"]["columns"])
+    assert any("id" in m for m in miss_snap["missing"])
+
+
+def test_fix3_import_conflict_listed_even_when_endpoint_has_no_keys(mcp_client):  # noqa: F811
+    """P2: Conflicting import target declarations must still populate basis.conflict even when the
+    target object has no declared endpoint keys yet."""
+    orders = ossie_dataset(
+        "f3_orders", source="f3_imp.f3_orders", primary_key=["order_id"],
+        fields=[ossie_field("order_id"), ossie_field("customer_ref")],
+    )
+    customers = ossie_dataset(
+        "f3_customers", source="f3_imp.f3_customers", primary_key=[],
+        fields=[ossie_field("customer_id"), ossie_field("legacy_id")],
+    )
+    mapping = ossie_ontology_map([orders, customers], concepts=[
+        ossie_mapped_concept("f3_customer", "f3_customers.customer_id", [
+            ossie_property_mapping("legacy_id", "f3_customers.legacy_id"),
+        ]),
+        ossie_mapped_concept("f3_order", "f3_orders.order_id", [{
+            "relationship": "customer",
+            "object_mapping": {"concept": "f3_customer", "expression": "f3_orders.customer_ref"},
+        }]),
+    ])
+    mapping["semantic_model"]["relationships"] = [
+        {"name": "f3_rel_pk", "from": "f3_orders", "to": "f3_customers", "from_columns": ["customer_ref"], "to_columns": ["customer_id"]},
+        {"name": "f3_rel_legacy", "from": "f3_orders", "to": "f3_customers", "from_columns": ["customer_ref"], "to_columns": ["legacy_id"]},
+    ]
+    source = ossie_document(
+        ossie_entity("f3_customer", relationships=[ossie_rel("customer_id", "String"), ossie_rel("legacy_id", "String")]),
+        ossie_entity("f3_order", identify_by=["order_id"], relationships=[
+            ossie_rel("order_id", "String"),
+            ossie_rel("customer", "f3_customer", source="f3_order", multiplicity="ManyToOne"),
+        ]),
+        ontology_mappings=[mapping],
+    )
+    _seed_tables(mcp_client, "虚构无键冲突源", "mysql", "f3_imp", [
+        {"name": "f3_orders", "primary_key": ["order_id"], "columns": [{"name": "order_id", "type": "VARCHAR(32)"}, {"name": "customer_ref", "type": "VARCHAR(32)"}]},
+        {"name": "f3_customers", "primary_key": ["customer_id"], "columns": [{"name": "customer_id", "type": "VARCHAR(32)"}, {"name": "legacy_id", "type": "VARCHAR(32)"}]},
+    ])
+    preview = preview_import(mcp_client, WID, json.dumps(source).encode(), "ossie", prepare=False)
+    confirmed = confirm_import(mcp_client, WID, preview)
+    assert confirmed.status_code == 200, confirmed.text
+    sid = confirmed.json()["session_id"]
+    draft = mcp_client.get(f"/api/v1/workspaces/{WID}/sessions/{sid}").json()["draft"]
+    link = next(lk for lk in draft["link_types"] if lk["name"] == "customer")
+
+    rev = _call(mcp_client, "list_changes", {
+        "session_id": sid, "view": "review", "review_kind": "link_join_candidate", "element_id": link["id"],
+    })["structuredContent"]
+    [item] = rev["review_items"]
+    assert item["candidates"] == [] and "apply_op" not in item
+    assert item["basis"]["target_keys"] == []
+    conflict = item["basis"]["conflict"]
+    declared_to_cols = [p["to_columns"] for p in conflict["declared_column_pairs"]]
+    assert ["customer_id"] in declared_to_cols and ["legacy_id"] in declared_to_cols, conflict
+    assert conflict["draft_endpoint_keys"]["target_keys"] == []
+    missing_text = " ".join(item["missing"])
+    assert "缺少可用键" in missing_text and "customer_id" in missing_text and "legacy_id" in missing_text
+
+
+def test_fix5_duplicate_notice_preserves_separator_boundary(mcp_client):  # noqa: F811
+    """P3: Unify whitespace/hyphen/underscore into one separator without deleting it, so
+    re_sign vs resign are NOT flagged as duplicates while Fiction-Cargo Bay still matches."""
+    session = create_session(mcp_client)
+    res = _call(mcp_client, "apply_changes", {
+        "session_id": session["id"],
+        "ops": [
+            {"operation": "create", "target_kind": "object_type", "fields": {"name": "re_sign", "display_name": "续签"}},
+            {"operation": "create", "target_kind": "object_type", "fields": {"name": "resign", "display_name": "离职"}},
+        ],
+    })["structuredContent"]
+    assert res["ok"] is True, res
+    assert res["notices"] == [], res
+
+    sep_match = _call(mcp_client, "apply_changes", {
+        "session_id": session["id"],
+        "ops": [
+            {"operation": "create", "target_kind": "object_type", "fields": {"name": "re_sign_copy", "display_name": "续签副本", "synonyms": ["Re-Sign"]}},
+        ],
+    })["structuredContent"]
+    assert sep_match["ok"] is True, sep_match
+    assert any("可能重复：已有" in n and res["written"][0]["target_id"] in n for n in sep_match["notices"]), sep_match

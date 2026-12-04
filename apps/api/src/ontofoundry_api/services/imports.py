@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from copy import deepcopy
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -263,6 +264,33 @@ def session_import_review_items(db, workspace_id, session_id, draft):
         for gap in review_gaps(record.report_json, record.converted_json, record.preview_json, draft):
             gap["basis"].update(import_id=record.id, material_id=record.material_id)
             yield gap
+
+
+def session_declared_dataset_connections(db, workspace_id, session_id) -> dict[UUID, str]:
+    """Map draft dataset UUID -> connection name declared by an import when left unbound."""
+    records = db.scalars(
+        select(ImportRecord)
+        .where(ImportRecord.workspace_id == workspace_id, ImportRecord.session_id == session_id)
+        .order_by(ImportRecord.id)
+    )
+    declared: dict[UUID, str] = {}
+    for record in records:
+        id_map = record.preview_json.get("id_map", {})
+        for issue in record.report_json.get("issues", []):
+            if issue.get("construct") != "DatasetConnection" or issue.get("outcome") != "dropped":
+                continue
+            raw_orig = issue.get("original")
+            if not raw_orig:
+                continue
+            try:
+                conn_name = json.loads(raw_orig)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(conn_name, str) or not conn_name.strip():
+                continue
+            for tid in issue.get("target_element_ids", ()):
+                declared[UUID(id_map.get(tid, tid))] = conn_name.strip()
+    return declared
 
 
 def _import_written_events(db, record) -> list[ChangeEventRecord]:

@@ -178,14 +178,16 @@ def import_datasets(importer, scope, used):
             )
             continue
         try:
-            metadata = importer.extension.data.get("dataset_metadata", {}).get(metadata_key(scope.raw["name"], raw["name"]), {})
+            meta_key = metadata_key(scope.raw["name"], raw["name"])
+            metadata = importer.extension.data.get("dataset_metadata", {}).get(meta_key, {})
+            declared_conn = metadata.get("connection_name") if isinstance(metadata.get("connection_name"), str) and metadata.get("connection_name").strip() else None
             context = getattr(t, "import_context", None)
-            matches = [c for c in (context.connections if context else ()) if c["name"] == metadata.get("connection_name")]
+            matches = [c for c in (context.connections if context else ()) if c["name"] == declared_conn]
             connection = matches[0] if len(matches) == 1 else None
             session_table = None
             if (
                 connection is None
-                and not metadata.get("connection_name")
+                and not declared_conn
                 and context is not None
                 and context.session_tables is not None
             ):
@@ -306,6 +308,13 @@ def import_datasets(importer, scope, used):
                     )
             if t.accept("datasets", model, path, rule="RT-62"):
                 scope.datasets[raw["name"]] = info
+                if declared_conn and connection is None:
+                    ext_ptr = "/ontofoundry-extension.json/dataset_metadata/" + meta_key.replace("~", "~0").replace("/", "~1") + "/connection_name"
+                    t.issue(
+                        ext_ptr, "dropped", "DatasetConnection", "RT-72",
+                        f"导入声明连接 {declared_conn} 在当前空间中未找到，保留未绑定状态",
+                        targets=[model.id], completion=True,
+                    )
                 if label != raw["name"]:
                     t.issue(
                         path + "/name",
