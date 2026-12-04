@@ -35,10 +35,12 @@ if str(REPO_ROOT) not in sys.path:
 from scripts.e2e.dataagent_setup import (
     FORBIDDEN_PORT,
     MODELING_EXPECTED_TOOLS,
+    MODELING_SANDBOX_TOOLS,
     QA_EXPECTED_TOOLS,
     DataAgentEvalClient,
     parse_agent_system_prompt,
     verify_qa_transcript,
+    extract_tool_calls,
     verify_read_material_called,
 )
 from scripts.e2e.doris_readonly_mcp import DorisReadonlyMcpServer
@@ -409,6 +411,7 @@ class FullflowOrchestrator:
             mcp_server_ids=[modeling_mcp_id],
             max_turns=80,
             plan_timeout_action="park",
+            sandbox_tools=MODELING_SANDBOX_TOOLS,
         )
         self.log("setup", f"Synced & published agent_ontofoundry ({self.modeling_agent_id}, rev={pub_modeling['revision']})")
         return {"skills": skill_info, "modeling_mcp": det, "modeling_agent": pub_modeling}
@@ -789,6 +792,11 @@ class FullflowOrchestrator:
                     if len(main_turns) >= 1:
                         step["model_turns"] = main_turns[0]
                     step.setdefault("details", {})["read_material_check"] = read_mat_check
+                    # Shows whether the sandbox_tools restriction held for the modeling agent.
+                    step["details"]["sandbox_tool_calls"] = sorted(
+                        {c["tool_name"] for c in extract_tool_calls(main_raw["messages"])}
+                        & {"bash", "read", "write", "edit", "ls", "find", "grep"}
+                    ) if main_raw else []
                     step["notes"] = (
                         f"{step.get('notes', '')}, read_material_ok={read_mat_check['ok']}"
                         f" (calls={read_mat_check['successful_calls']})"

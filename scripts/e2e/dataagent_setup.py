@@ -35,6 +35,8 @@ MODELING_EXPECTED_TOOLS = frozenset(
         "add_objects_from_tables",
     }
 )
+# Read-only sandbox tools for skill files; modeling reads and writes only via the modeling MCP.
+MODELING_SANDBOX_TOOLS = ["read", "ls", "grep"]
 QA_EXPECTED_TOOLS = frozenset(
     {
         "search_ontology",
@@ -314,6 +316,7 @@ class DataAgentEvalClient:
         mcp_server_ids: list[str],
         max_turns: int,
         plan_timeout_action: str = "park",
+        sandbox_tools: list[str] | None = None,
     ) -> dict[str, Any]:
         draft_before = self.request(f"/api/v1/dataagent/agents/{agent_id}/draft")
         expected_rev = int(draft_before["revision"])
@@ -328,6 +331,8 @@ class DataAgentEvalClient:
                 "mcp_server_ids": mcp_server_ids,
                 "max_turns": max_turns,
                 "plan_timeout_action": plan_timeout_action,
+                # None leaves the stored selection as is; [] restores all sandbox tools.
+                **({"sandbox_tools": sandbox_tools} if sandbox_tools is not None else {}),
             },
         )
         draft = self.request(f"/api/v1/dataagent/agents/{agent_id}/draft")

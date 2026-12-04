@@ -38,6 +38,6 @@ make -C integrations/dataagent zip
 3. 启动两边服务，用 `ONTOFOUNDRY_MODELING_MCP_TOKEN` 验证 `/api/v1/mcp/modeling` 的 `tools/list` 返回 8 个工具。
 4. 管理员在 DataAgent 后台完成配置并发布：
    - 登记 **建模 MCP**（`OntoFoundry Modeling`）：`<ONTOFOUNDRY_BASE_URL>/api/v1/mcp/modeling`，鉴权用 `ONTOFOUNDRY_MODELING_MCP_TOKEN`，核对 8 个工具。
-   - 更新 [建模 Agent](agents/agent_ontofoundry.md)：改为仅挂载 `ontology-modeling` 与建模 MCP，`max_turns=80`，高级设置“计划等待超时后”保持“继续等待用户确认”（关闭超时自动批准）；同步“系统提示词：”后的正文并发布。
+   - 更新 [建模 Agent](agents/agent_ontofoundry.md)：改为仅挂载 `ontology-modeling` 与建模 MCP，`sandbox_tools=["read","ls","grep"]`，`max_turns=80`，高级设置“计划等待超时后”保持“继续等待用户确认”（关闭超时自动批准）；同步“系统提示词：”后的正文并发布。
    - 核对 [问数 Agent](agents/agent_ontofoundry_qa.md)：保留挂载 `semantic-grounding`、问数只读 MCP（`/api/v1/workspaces/<workspace_id>/mcp`）以及 **OpenDataWorks 只读 MCP（`odw_query_readonly`）**，升级时不要去掉。
 5. 按 [迁移说明](迁移说明.md) 对建模 Agent 已有普通话题（`is_agent_preview = 0`）执行一次快照刷新 SQL，然后用一个升级前的旧会话和新建会话分别冒烟验证。更新 `shared/`、`skills/` 或 `agents/` 后须重新打包安装并同步发布。
