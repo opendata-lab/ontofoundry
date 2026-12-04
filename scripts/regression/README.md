@@ -5,7 +5,7 @@
 ## 隐私与隔离约定
 
 - 仓库内**不包含**任何真实内网表名、真实材料内容或访问凭据。
-- 164 表 Doris 模拟的库名清单、外部材料文件与私有核对清单通过环境变量或命令行参数（`--arch164-checklist` / `REGRESSION_ARCH164_CHECKLIST_PATH`）从仓库外传入；仓库内仅保留覆盖合成夹具的虚构清单 `scripts/regression/expected_synthetic_checklist.json`。未提供私有核对清单时，`arch164` 会将快照列与物理关联记为「不可用」；提供私有清单后，命中数需达到清单中的基线阈值方判通过。5 个专项用例默认生成每次运行唯一的虚构临时库 `of_reg_synth_<hex>`（遇同名库立即报错拒绝覆盖，运行结束后仅清理本次新建的库）。
+- 164 表 Doris 模拟的库名清单、外部材料文件与私有核对清单通过环境变量或命令行参数（`--arch164-checklist` / `REGRESSION_ARCH164_CHECKLIST_PATH`）从仓库外传入；仓库内仅保留覆盖合成夹具的虚构清单 `scripts/regression/expected_synthetic_checklist.json`。未提供私有核对清单时，`arch164` 会将快照列与物理关联记为「不可用」；提供私有清单后，按有依据的真值计分。5 个专项用例默认生成每次运行唯一的虚构临时库 `of_reg_synth_<hex>`（遇同名库立即报错拒绝覆盖，运行结束后仅清理本次新建的库）。
 - 原始对话、提案批次、授权明细、诊断原文、进度日志、异常堆栈与服务端日志写入本机仓库外目录（默认 `~/.local/share/ontofoundry-regression/<run_id>/raw`，权限 `0700`）；输出目录仅包含白名单脱敏后的 `report.json` 与 `report.md`，不含真实库名、表名、材料文件名、临时账号或凭据。提问卡的公开报告列出预设问题主题、所选项和原因，问题原文见本地 `*-cards.json`。
 - 禁止使用 `:8900`（脚本会直接拒绝以 `:8900` 作为平台或 DataAgent 端口）。默认在独立端口 `:18060` 启动临时平台 API，并用独立临时 PostgreSQL 容器（`:15432`）和临时只读 Doris 账号，运行后自动清理。
 
@@ -20,7 +20,30 @@
 | `doris_v2_v3_types` | 含 Doris v2/v3 类型（`DATEV2`/`DATETIMEV2`/`DECIMALV3`/`LARGEINT`/`STRING`）的宽表（`dim_release_metric_v3`） | 同步列类型、属性映射数、类型核验/接受问题数 |
 | `beyond_truncation` | 超过旧版 6 KB 表清单截断位置的目标表（`zz_capacity_audit_daily`） | 同步表总数（≥121 或 165）、目标表是否成功找到并建模、快照列 `ds` 识别 |
 
-每个用例在 `config.py` 的 `CASE_QUESTION_REPLIES` 中预设问题主题、可提交的选项和原因。仅在整张卡的每个问题都唯一匹配时提交。遇到未预设的业务取舍、没有匹配选项或上游超时自动处理时，用例记为 `blocked`，脚本尝试停止任务。
+每个用例在 `config.py` 的 `CASE_QUESTION_REPLIES` 中预设问题主题、可提交的选项和原因。优先按问题标题确认主题。没有唯一匹配的选项时，只能使用该用例支持的预设文字答复。整张卡有任一问题无法作答，或由上游超时自动处理时，用例记为 `blocked`，脚本尝试停止任务。
+
+## 私有真值清单与离线检查
+
+`snapshot_tables` 和 `physical_join_links` 的每条记录包含 `item` 和 `evidence`。快照项的 `item` 使用表名或 `库.表`，`accepted` 列出可接受的物理日期列名。关系项的 `item` 使用关系英文标识或 `源对象.关系->目标对象`，`accepted` 列出等价连接写法。每种写法是一条（直接连接）或两条（桥接）物理比较。桥接的比较按源端、目标端排序，左数据集都是桥接表。以下为虚构的直接连接写法。
+
+```json
+{
+  "left_dataset": "demo.receipts",
+  "right_dataset": "demo.stores",
+  "column_pairs": [["tenant_id", "tenant_id"], ["store_ref", "store_id"]]
+}
+```
+
+物理表按 `库.表` 比较，适用于同一个 Doris 连接的验收素材。列对保留顺序，接受其他确有依据的排列时应逐一列在 `accepted`。没有可验证真值的记录省略 `accepted`，说明依据缺口。旧清单中的纯名称条目视为证据不足。证据不足项不进入分母。可选 `baseline.snapshot_hits` 和 `baseline.physical_join_hits` 必须按同一份真值核对后设置，默认要求全部可评分项正确。报告的错误项只列清单序号与错误类型。
+
+已有会话草稿可以调用 `metrics.compute_import_and_agent_metrics`，传入 `mode="simplified"`、导入和最终草稿、私有真值清单，即可离线评分。使用以下命令可另行核对草稿已写入的日期列、外键匹配、外键空值和端点键唯一性，以及每个匹配行的平均和最大匹配数。每个端点分别取限量样本，匹配率是两侧样本间的观测值，空样本或分母为零时指标为空。
+
+```bash
+apps/api/.venv/bin/python -m scripts.regression.sample_draft /path/to/session.json \
+  --schemas demo --user regression_reader --rows 1000 --seconds 60
+```
+
+采样只查询允许的物理表，支持从 `REGRESSION_DORIS_SAMPLE_PASSWORD` 读取密码。采样结果只含草稿顺序号和汇总数值。
 
 ## 前置准备
 

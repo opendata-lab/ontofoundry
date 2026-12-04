@@ -103,15 +103,19 @@ def _match_question_replies(
         header = question.get("header") or ""
         prompt = question.get("question") or ""
         labels = [option.get("label", "") for option in question.get("options") or []]
+        # An explicit header scopes the decision even when the body mentions
+        # another policy topic. Overlapping topics cannot pick an option.
+        applicable = [reply for reply in replies if reply.topic == header.strip()]
+        if not applicable:
+            applicable = [reply for reply in replies if reply.topic in header or reply.topic in prompt]
+        topics = list(dict.fromkeys(reply.topic for reply in applicable))
         matches = [
             (reply, label)
-            for reply in replies
-            if reply.topic in header or reply.topic in prompt
+            for reply in applicable
             for label in labels
-            if _RECOMMENDATION_SUFFIX.sub("", label).strip() == reply.label
+            if len(topics) == 1 and _RECOMMENDATION_SUFFIX.sub("", label).strip() == reply.label
         ]
-        topics = [reply.topic for reply in replies if reply.topic in header or reply.topic in prompt]
-        fallback_topic = "、".join(dict.fromkeys(topics)) or "未预设问题"
+        fallback_topic = "、".join(topics) or "未预设问题"
         if prompt and len(matches) == 1:
             reply, label = matches[0]
             decisions.append({
@@ -138,6 +142,8 @@ def _match_question_replies(
         else:
             if len(matches) > 1:
                 reason = "预设答复匹配到多个选项。"
+            elif len(topics) > 1:
+                reason = "问题涉及多个预设主题，无法唯一确定选项。"
             elif not (allow_free_text and _supports_free_text(question)):
                 reason = "未找到符合预设答复的选项，且卡片不支持自由作答。"
             elif free_reply is None:
@@ -1703,6 +1709,7 @@ class RegressionRunner:
                 "skipped": True,
                 "reason": "Requires REGRESSION_DORIS_SCHEMAS and REGRESSION_MATERIAL_PATH",
             }
+        expected_checklist = self._load_arch164_checklist()
         t0 = time.monotonic()
         ws_id, conn_id = self._create_workspace_and_connection(
             api, runtime, name="固定回归-164表模拟", slug_prefix="reg-arch164"
@@ -1789,7 +1796,6 @@ class RegressionRunner:
             attachments=attachments,
             auto_approve_plan=True,
         )
-        expected_checklist = self._load_arch164_checklist()
         split = compute_import_and_agent_metrics(
             mode=mode,
             import_batch=res.get("_import_batch") if mode == "legacy" else None,

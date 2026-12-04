@@ -857,23 +857,51 @@ def test_event_write_durations_excludes_reads_and_tracks_incomplete(tmp_path: Pa
 
 
 def test_import_vs_agent_delta_zero_agent_submission_and_fixed_checklist():
-    import_batch = {
-        "items": [
-            {"target_kind": "dataset", "target_id": "d1", "after": {"id": "d1", "table_name": "tbl_a", "snapshot_date_column": None}},
-            {"target_kind": "dataset", "target_id": "d2", "after": {"id": "d2", "table_name": "tbl_b", "snapshot_date_column": None}},
-            {"target_kind": "link_type", "target_id": "l1", "after": {"id": "l1", "name": "rel_1", "data_join": {"kind": "direct"}}},
-            {"target_kind": "link_type", "target_id": "l2", "after": {"id": "l2", "name": "rel_2", "data_join": None}},
-        ]
+    fixtures = [
+        {"target_kind": "dataset", "target_id": "d1", "after": {
+            "id": "d1", "table_name": "tbl_a", "snapshot_date_column": None,
+        }},
+        {"target_kind": "dataset", "target_id": "d2", "after": {
+            "id": "d2", "table_name": "tbl_b", "snapshot_date_column": None,
+        }},
+        {"target_kind": "mapping", "target_id": "map1", "after": {
+            "type_id": "obj1", "sources": [{"id": "main", "dataset_id": "d1", "key_columns": ["store_id"]}],
+        }},
+        {"target_kind": "mapping", "target_id": "map2", "after": {
+            "type_id": "obj2", "sources": [{"id": "main", "dataset_id": "d2", "key_columns": ["store_id"]}],
+        }},
+    ]
+    join = {
+        "kind": "mapping_table", "dataset_id": "d1",
+        "source_columns": ["store_id"], "target_columns": ["store_id"],
+        "source_key": {"kind": "mapping_key"}, "target_key": {"kind": "mapping_key"},
     }
+    for i in (1, 2):
+        fixtures.append({"target_kind": "link_type", "target_id": f"l{i}", "after": {
+            "id": f"l{i}", "name": f"rel_{i}", "source_type_id": "obj1", "target_type_id": "obj2",
+            "data_join": join if i == 1 else None,
+        }})
+    import_batch = {"items": fixtures}
+    comparisons = [
+        {"left_dataset": "tbl_a", "right_dataset": target, "column_pairs": [["store_id", "store_id"]]}
+        for target in ("tbl_a", "tbl_b")
+    ]
     # Legacy run where agent hit max_turns and submitted nothing (agent_batch=None).
-    fixed_chk = {"snapshot_tables": ["tbl_a", "tbl_b"], "physical_join_links": ["rel_1", "rel_2"]}
+    fixed_chk = {
+        "snapshot_tables": [
+            {"item": key, "accepted": ["ds"], "evidence": "虚构快照表 DDL。"} for key in ("tbl_a", "tbl_b")
+        ],
+        "physical_join_links": [
+            {"item": key, "accepted": [comparisons], "evidence": "虚构门店键绑定。"} for key in ("rel_1", "rel_2")
+        ],
+    }
     split_zero = compute_import_and_agent_metrics(
         mode="legacy",
         import_batch=import_batch,
         agent_batch=None,
         expected_checklist=fixed_chk,
     )
-    assert split_zero["import_result"]["changes_count"] == 4
+    assert split_zero["import_result"]["changes_count"] == 6
     assert split_zero["import_result"]["snapshot_columns"] == {"identified": 0, "total": 2}
     assert split_zero["import_result"]["physical_joins"] == {"identified": 1, "total": 2}
     assert split_zero["agent_delta"]["submitted"] is False
@@ -882,14 +910,14 @@ def test_import_vs_agent_delta_zero_agent_submission_and_fixed_checklist():
     assert split_zero["agent_delta"]["physical_joins_added"] == 0
 
     # Legacy run where agent updated 1 dataset's snapshot_date_column.
-    agent_batch = {
-        "items": [
-            {"target_kind": "dataset", "target_id": "d1", "after": {"id": "d1", "table_name": "tbl_a", "snapshot_date_column": "ds"}},
-            {"target_kind": "dataset", "target_id": "d2", "after": {"id": "d2", "table_name": "tbl_b", "snapshot_date_column": None}},
-            {"target_kind": "link_type", "target_id": "l1", "after": {"id": "l1", "name": "rel_1", "data_join": {"kind": "direct"}}},
-            {"target_kind": "link_type", "target_id": "l2", "after": {"id": "l2", "name": "rel_2", "data_join": {"kind": "direct"}}},
-        ]
-    }
+    agent_batch = {"items": [
+        {**item, "after": {
+            **item["after"],
+            **({"snapshot_date_column": "ds"} if item["target_id"] == "d1" else {}),
+            **({"data_join": join} if item["target_id"] == "l2" else {}),
+        }}
+        for item in fixtures
+    ]}
     split_done = compute_import_and_agent_metrics(
         mode="legacy",
         import_batch=import_batch,
@@ -932,11 +960,7 @@ def test_import_vs_agent_delta_zero_agent_submission_and_fixed_checklist():
     assert "| 不可用 | 不可用 |" in md_unavail
 
     # With baseline thresholds in checklist, hits below baseline fail meets_baseline and >= baseline pass.
-    chk_thresh = {
-        "snapshot_tables": ["tbl_a", "tbl_b"],
-        "physical_join_links": ["rel_1", "rel_2"],
-        "baseline": {"snapshot_hits": 2, "physical_join_hits": 2},
-    }
+    chk_thresh = {**fixed_chk, "baseline": {"snapshot_hits": 2, "physical_join_hits": 2}}
     split_below = compute_import_and_agent_metrics(
         mode="legacy",
         import_batch=import_batch,
@@ -1265,7 +1289,10 @@ def test_simplified_arch164_delta_counts_in_place_updates_not_total_subtraction(
     ]
     pre_draft = {"datasets": pre_datasets, "object_types": pre_objects}
     post_draft = {"datasets": post_datasets, "object_types": pre_objects}
-    chk = {"snapshot_tables": [f"tbl_{i:03d}" for i in range(41)], "physical_join_links": []}
+    chk = {"snapshot_tables": [
+        {"item": f"tbl_{i:03d}", "accepted": ["ds"], "evidence": "虚构快照表 DDL。"}
+        for i in range(41)
+    ]}
 
     # Unpublished total stays 329 before and after; per-element delta MUST still be 37.
     split = compute_import_and_agent_metrics(
