@@ -1,4 +1,4 @@
-# 全流程端到端测试（前端 + 后端 + DataAgent + 真实 DeepSeek）
+# 全流程端到端测试（前端 + 后端 + DataAgent）
 
 本目录包含一套**手动运行、可重复执行**的端到端验收测试，使用 Playwright（1440×900）操作真实前端界面，后端连接隔离的临时 PostgreSQL、本地 Doris 虚构库以及真实 DataAgent 评估实例（`deepseek-flash`），完整覆盖架构简化设计第 2 节 6 项核心功能。
 
@@ -30,6 +30,7 @@ npm run test:fullflow -w ontofoundry-web
 - `--skip-build`：复用已有 `apps/web/dist`，跳过前端构建。
 - `--api-port 18060` / `--postgres-port 15432` / `--doris-mcp-port 18061`：自定义隔离端口（禁止 `:8900`）。
 - `--doris-sql-container odw-doris-fe-1 --doris-sql-host 127.0.0.1`：使用本地 Doris FE 容器内的 MySQL 客户端创建和清理本轮虚构库。
+- `--dataagent-model qwen3-32k:latest`：先将评估实例的默认供应商及其首个启用模型切到指定模型。浏览器建模使用该默认模型，问数显式选择同一供应商和模型。运行后恢复评估实例原来的默认选择。
 - `--lan-ip <IP>`：指定步骤 8 使用的局域网 IPv4 地址（默认自动探测本机非回环局域网地址）。
 - `--keep-env`：运行结束后保留临时容器与进程以便排查。
 
