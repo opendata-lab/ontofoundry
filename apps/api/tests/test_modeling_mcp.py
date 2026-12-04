@@ -530,16 +530,37 @@ def test_list_changes_review_tracks_import_gaps_and_snapshot_candidates(mcp_clie
     assert link["data_join"] is None
 
     query = {"session_id": sid, "view": "review"}
-    review = {}
-    for page_no in range(1, 5):
+    review_list = []
+    for page_no in range(1, 7):
         page = _call(mcp_client, "list_changes", {**query, "limit": 1, "page": page_no})[
             "structuredContent"
         ]
-        assert page["total"] == 4
-        assert page["page"] == page_no and page["total_pages"] == 4
-        assert page["remaining"] == 4 - page_no
+        assert page["total"] == 6
+        assert page["page"] == page_no and page["total_pages"] == 6
+        assert page["remaining"] == 6 - page_no
         [item] = page["review_items"]
-        review[item["kind"]] = item
+        review_list.append(item)
+    review = {
+        item["kind"]: item
+        for item in review_list
+        if item["kind"] != "dataset_connection_candidate"
+    }
+    conn_cands = {
+        item["target_id"]: item
+        for item in review_list
+        if item["kind"] == "dataset_connection_candidate"
+    }
+    assert set(conn_cands) == {source_ds["id"], target_ds["id"]}
+    target_conn_cand = next(
+        c for c in conn_cands[target_ds["id"]]["candidates"] if c["connection_id"] == conn_id
+    )
+    assert target_conn_cand["table_synced"] is True
+    assert target_conn_cand["apply_op"] == {
+        "operation": "patch",
+        "target_kind": "dataset",
+        "target_id": target_ds["id"],
+        "fields": {"connection_id": conn_id},
+    }
     join_cand = review["link_join_candidate"]
     assert join_cand["target_kind"] == "link_type" and join_cand["target_id"] == link["id"]
     assert join_cand["candidates"], join_cand
@@ -597,7 +618,11 @@ def test_list_changes_review_tracks_import_gaps_and_snapshot_candidates(mcp_clie
         "fields": {"connection_id": conn_id, "snapshot_date_column": "as_of"},
     }
     scoped = _call(mcp_client, "list_changes", {**query, "element_id": target_ds["id"]})
-    assert scoped["structuredContent"]["review_items"] == [physical, binding]
+    assert scoped["structuredContent"]["review_items"] == [
+        physical,
+        binding,
+        conn_cands[target_ds["id"]],
+    ]
     scoped_link = _call(mcp_client, "list_changes", {**query, "element_id": link["id"]})
     assert scoped_link["structuredContent"]["review_items"] == [join_cand, physical, binding]
     other_session = create_session(mcp_client)
@@ -624,6 +649,7 @@ def test_list_changes_review_tracks_import_gaps_and_snapshot_candidates(mcp_clie
                 "operation": "patch", "target_kind": "dataset", "target_id": source_ds["id"],
                 "fields": {"connection_id": conn_id, "snapshot_date_column": "as_of"},
             },
+            target_conn_cand["apply_op"],
         ]
     elif resolution == "mapping_table":
         target_prop = next(p for p in df["properties"] if p["owner_type_id"] == shop["id"] and p["name"] == "code")
@@ -643,13 +669,14 @@ def test_list_changes_review_tracks_import_gaps_and_snapshot_candidates(mcp_clie
                 "operation": "patch", "target_kind": "dataset", "target_id": source_ds["id"],
                 "fields": {"connection_id": conn_id, "snapshot_date_column": "as_of"},
             },
+            target_conn_cand["apply_op"],
         ]
     else:
         order_mapping = next(m for m in df["mappings"] if m["type_id"] == order["id"])
         ops = [
             {"operation": "delete", "target_kind": kind, "target_id": item["id"]}
             for kind, item in (("link_type", link), ("mapping", order_mapping), ("dataset", source_ds))
-        ]
+        ] + [target_conn_cand["apply_op"]]
     written = _call(mcp_client, "apply_changes", {"session_id": sid, "ops": ops})
     assert written["structuredContent"]["ok"], written
     resolved = _call(mcp_client, "list_changes", query)["structuredContent"]

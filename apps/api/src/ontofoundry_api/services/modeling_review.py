@@ -7,20 +7,29 @@ from collections import defaultdict
 from typing import Any
 from uuid import UUID
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from ontofoundry_api.db_models import ConnectionRecord
 from ontofoundry_api.domain.bindings import resolve_binding
 from ontofoundry_api.domain.core import CoreDraft, MappingTableJoin, ValueKind
 from ontofoundry_api.domain.graph import draft_index
-from ontofoundry_api.domain.validation import _join, physical_value_kind
-from ontofoundry_api.services.data_join_inference import (
+from ontofoundry_api.domain.validation import (
     EndpointKey,
-    dedupe_equivalent,
+    _join,
+    compare_ordered_columns,
     endpoint_keys,
+    is_valid_snapshot_column_type,
+    physical_value_kind,
+)
+from ontofoundry_api.services.data_join_inference import (
+    dedupe_equivalent,
     infer_endpoint_key,
 )
+from ontofoundry_api.services.dataset_sql import dialect_for, parse_query, physical_tables
 from ontofoundry_api.services.errors import ServiceError
 from ontofoundry_api.services.imports import session_import_review_items
+from ontofoundry_api.services.metadata_sync import normalize_schema
 
 
 def _match_table(dataset, tables_by_name):
@@ -48,17 +57,19 @@ _DATE_COMMENT_RE = re.compile(r"日期|快照日|分区日|统计日|业务日|y
 
 def _snapshot_column_basis(column: dict[str, Any], pk_set: set[str]) -> str | None:
     """Match write-time snapshot_date_column rules: date/datetime, or key/comment-evidenced string/int."""
-    kind = physical_value_kind(column.get("type"))
+    physical_type = column.get("type")
+    if not is_valid_snapshot_column_type(physical_type, allow_unknown=False):
+        return None
+    kind = physical_value_kind(physical_type)
     if kind in (ValueKind.DATE, ValueKind.DATETIME):
         return "日期类型"
-    if kind in (ValueKind.STRING, ValueKind.INTEGER):
-        name = column["name"]
-        comment = column.get("comment") or ""
-        in_key = name in pk_set or bool(column.get("primary_key"))
-        if in_key and (_DATE_COL_NAME_RE.search(name) or _DATE_COMMENT_RE.search(comment)):
-            return "键列中的文本日期"
-        if _DATE_COMMENT_RE.search(comment):
-            return "注释指明日期"
+    name = column["name"]
+    comment = column.get("comment") or ""
+    in_key = name in pk_set or bool(column.get("primary_key"))
+    if in_key and (_DATE_COL_NAME_RE.search(name) or _DATE_COMMENT_RE.search(comment)):
+        return "键列中的文本日期"
+    if _DATE_COMMENT_RE.search(comment):
+        return "注释指明日期"
     return None
 
 
@@ -113,11 +124,12 @@ def _match_import_key(raw_keys: list[EndpointKey], ds_id: UUID | None, columns: 
     """Resolve an endpoint key strictly from the import projection's declared ordered columns."""
     col_tuple, exact = tuple(columns), []
     for k in raw_keys:
-        if not k.columns or len(k.columns) != len(col_tuple) or (ds_id is not None and k.dataset_id != ds_id):
+        if ds_id is not None and k.dataset_id != ds_id:
             continue
-        if k.columns == col_tuple:
+        rel = compare_ordered_columns(columns, k.columns)
+        if rel == "exact":
             exact.append(k)
-        elif not k.is_mapping_key and len(k.property_ids) > 1 and set(k.columns) == set(col_tuple):
+        elif rel == "reordered" and not k.is_mapping_key and len(k.property_ids) > 1:
             pos = {c: i for i, c in enumerate(k.columns)}
             pids = tuple(k.property_ids[pos[c]] for c in col_tuple)
             names = tuple(k.property_names[pos[c]] for c in col_tuple)
@@ -170,6 +182,33 @@ def _link_join_candidates(
         candidates: list[dict[str, Any]] = []
         seen: set[tuple[Any, ...]] = set()
         import_conflict = False
+        declared_pairs: list[dict[str, Any]] = []
+        seen_pairs: set[tuple[Any, ...]] = set()
+
+        def record_pair(kind: str, gap: dict[str, Any], frm: dict[str, Any], to: dict[str, Any], _pairs=declared_pairs, _seen=seen_pairs) -> None:
+            frm_id, frm_cols = frm.get("id"), list(frm.get("physical_columns") or ())
+            to_id, to_cols = to.get("id"), list(to.get("physical_columns") or ())
+            src_cols = list(frm.get("source_columns") or ())
+            if not (frm_id and frm_cols):
+                return
+            sig = (str(frm_id), tuple(src_cols), tuple(frm_cols), str(to_id) if to_id else None, tuple(to_cols))
+            if sig in _seen:
+                return
+            _seen.add(sig)
+            pair: dict[str, Any] = {
+                "source_kind": kind,
+                "from_dataset_id": frm_id,
+                "from_table": frm.get("table_name"),
+                "from_columns": frm_cols,
+                "to_dataset_id": to_id,
+                "to_table": to.get("table_name"),
+                "to_columns": to_cols,
+            }
+            if src_cols:
+                pair["source_columns"] = src_cols
+            if gap["basis"].get("source_path"):
+                pair["source_path"] = gap["basis"]["source_path"]
+            _pairs.append(pair)
 
         def try_add(ds_id: UUID, src_cols: list[str], tgt_cols: list[str], basis: dict[str, Any], sk=None, tk=None, _link=link, _seen=seen, _out=candidates) -> None:
             if not src_cols or not tgt_cols or (_link.source_type_id == _link.target_type_id and src_cols == tgt_cols):
@@ -219,12 +258,14 @@ def _link_join_candidates(
             for pr in pr_by_link.get(link.id, ()):
                 ds_map = pr["basis"].get("datasets") or {}
                 frm, to = ds_map.get("from") or {}, ds_map.get("to") or {}
+                record_pair("physical_relationship", pr, frm, to)
                 if frm.get("id") and frm.get("physical_columns") and to.get("physical_columns"):
                     declared_to[(frm["id"], tuple(frm["physical_columns"]))].append((to.get("id"), tuple(to["physical_columns"])))
             pr_keys = set(declared_to)
             for rb in rb_by_link.get(link.id, ()):
                 ds_map = rb["basis"].get("datasets") or {}
                 frm, to = ds_map.get("from") or {}, ds_map.get("to") or {}
+                record_pair("relationship_binding", rb, frm, to)
                 fkey = (frm.get("id"), tuple(frm.get("physical_columns") or ()))
                 if fkey[0] and fkey[1] and to.get("physical_columns") and fkey not in pr_keys:
                     declared_to[fkey].append((to.get("id"), tuple(to["physical_columns"])))
@@ -299,6 +340,19 @@ def _link_join_candidates(
         if not candidates and not missing:
             missing.append("源对象已映射数据集中未找到与目标键绑定列同名的列，也无完整导入列对")
         label = link.display_name or link.name
+        basis_payload: dict[str, Any] = {
+            "link_type_id": link.id,
+            "source_keys": [k.to_candidate() for k in src_keys[:5]],
+            "target_keys": [k.to_candidate() for k in tgt_keys[:5]],
+        }
+        if import_conflict and declared_pairs:
+            basis_payload["conflict"] = {
+                "declared_column_pairs": declared_pairs,
+                "draft_endpoint_keys": {
+                    "source_keys": [k.to_candidate() for k in src_keys[:5]],
+                    "target_keys": [k.to_candidate() for k in tgt_keys[:5]],
+                },
+            }
         yield {
             "kind": "link_join_candidate",
             "target_kind": "link_type",
@@ -306,12 +360,112 @@ def _link_join_candidates(
             "message": f"关系 {label} 未配置 data_join，已提供 {len(candidates)} 个候选" if candidates else f"关系 {label} 未配置 data_join，依据不足",
             "candidates": candidates[:5],
             "missing": list(dict.fromkeys(missing)),
+            "basis": basis_payload,
+        }
+
+
+_SYSTEM_SCHEMAS = frozenset(
+    {"information_schema", "pg_catalog", "mysql", "sys", "performance_schema"}
+)
+
+
+def _dataset_connection_candidates(
+    draft: CoreDraft,
+    connections: list[ConnectionRecord],
+    tables_by_name: dict[str, list[dict]],
+):
+    for dataset in draft.datasets:
+        if dataset.connection_id:
+            continue
+        candidates: list[dict[str, Any]] = []
+        for conn in connections:
+            if dataset.dialect and dialect_for(dataset.dialect) != dialect_for(conn.kind):
+                continue
+            config = conn.config_json
+            patch_fields: dict[str, Any] = {"connection_id": conn.id}
+            matched_table = None
+            if dataset.source_kind == "table":
+                synced = [
+                    t
+                    for t in tables_by_name.get(dataset.table_name or "", ())
+                    if t["connection_id"] == conn.id
+                    and (not dataset.schema_name or t["schema_name"] == dataset.schema_name)
+                ]
+                if len(synced) == 1:
+                    matched_table = synced[0]
+                    if not dataset.schema_name and matched_table["schema_name"]:
+                        patch_fields["schema_name"] = matched_table["schema_name"]
+                resolved_schema = (
+                    normalize_schema(conn, patch_fields.get("schema_name") or dataset.schema_name) or ""
+                )
+                allowed = config.get("schemas") or (
+                    [resolved_schema] if resolved_schema and conn.kind != "postgresql" else None
+                )
+                if resolved_schema.lower() in _SYSTEM_SCHEMAS or (allowed and resolved_schema not in allowed):
+                    continue
+                if matched_table and dataset.snapshot_date_column:
+                    snap = next(
+                        (c for c in matched_table["columns"] if c["name"] == dataset.snapshot_date_column),
+                        None,
+                    )
+                    if not snap or not is_valid_snapshot_column_type(snap.get("type")):
+                        continue
+            else:
+                try:
+                    tree = parse_query(dataset.query_sql, conn.kind)
+                    refs = physical_tables(tree)
+                except ServiceError:
+                    continue
+                default_schema = normalize_schema(conn, None) or ""
+                allowed = config.get("schemas") or (
+                    [default_schema] if default_schema and conn.kind != "postgresql" else None
+                )
+                db_name = config.get("database", "")
+                if any(
+                    (r.catalog and r.catalog != db_name)
+                    or (r.schema or default_schema).lower() in _SYSTEM_SCHEMAS
+                    or (allowed and (r.schema or default_schema) not in allowed)
+                    for r in refs
+                ):
+                    continue
+            cand: dict[str, Any] = {
+                "connection_id": conn.id,
+                "connection_name": conn.name,
+                "dialect": conn.kind,
+                "table_synced": matched_table is not None,
+                "apply_op": {
+                    "operation": "patch",
+                    "target_kind": "dataset",
+                    "target_id": str(dataset.id),
+                    "fields": patch_fields,
+                },
+            }
+            if patch_fields.get("schema_name") or dataset.schema_name:
+                cand["schema_name"] = patch_fields.get("schema_name") or dataset.schema_name
+            candidates.append(cand)
+        label = dataset.display_name or dataset.name
+        item: dict[str, Any] = {
+            "kind": "dataset_connection_candidate",
+            "target_kind": "dataset",
+            "target_id": dataset.id,
+            "message": (
+                f"数据集 {label} 未绑定数据连接，仅有唯一可用连接 {candidates[0]['connection_name']}，可直接提交 apply_op"
+                if len(candidates) == 1
+                else f"数据集 {label} 未绑定数据连接，存在 {len(candidates)} 个可用连接，请核对后选择"
+                if candidates
+                else f"数据集 {label} 未绑定数据连接，本空间暂无可用连接"
+            ),
+            "candidates": candidates[:10],
             "basis": {
-                "link_type_id": link.id,
-                "source_keys": [k.to_candidate() for k in src_keys[:5]],
-                "target_keys": [k.to_candidate() for k in tgt_keys[:5]],
+                "dataset_id": dataset.id,
+                "source_kind": dataset.source_kind,
+                "schema_name": dataset.schema_name,
+                "table_name": dataset.table_name,
             },
         }
+        if len(candidates) == 1:
+            item["apply_op"] = candidates[0]["apply_op"]
+        yield item
 
 
 def review_items(
@@ -324,9 +478,17 @@ def review_items(
     tables_by_name: dict[str, list[dict]] = defaultdict(list)
     for table in tables:
         tables_by_name[table["table_name"]].append(table)
+    connections = list(
+        db.scalars(
+            select(ConnectionRecord)
+            .where(ConnectionRecord.workspace_id == workspace_id)
+            .order_by(ConnectionRecord.name, ConnectionRecord.id)
+        )
+    )
     import_gaps = list(session_import_review_items(db, workspace_id, session_id, draft))
     return [
         *_link_join_candidates(draft, tables_by_name, import_gaps),
         *import_gaps,
+        *_dataset_connection_candidates(draft, connections, tables_by_name),
         *_snapshot_candidates(draft, tables_by_name),
     ]

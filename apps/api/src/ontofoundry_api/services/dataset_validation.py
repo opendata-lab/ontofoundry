@@ -47,9 +47,9 @@ def check_dataset(db, workspace_id, dataset, settings=None, *, probe=False):
                 types = TYPE_CODES.get(source.connection.kind, TYPE_CODES["mysql"])
                 result["columns"] = [{"name": name, "physical_type": types.get(description[i][1]) or known.get(name, {}).get("physical_type"), "comment": known.get(name, {}).get("comment", "")} for i, name in enumerate(names)]
         if dataset.snapshot_date_column and result["columns"] is not None:
-            from ontofoundry_api.domain.validation import physical_value_kind
+            from ontofoundry_api.domain.validation import is_valid_snapshot_column_type
             snap = next((c for c in result["columns"] if c["name"] == dataset.snapshot_date_column), None)
-            if not snap or physical_value_kind(snap["physical_type"]) not in {None, "date", "datetime", "string", "integer"}:
+            if not snap or not is_valid_snapshot_column_type(snap["physical_type"]):
                 raise DatasetSourceError("快照日期列不存在，或不是日期类、可按日期排序的文本/整数列", code="COLUMN_NOT_FOUND")
     except ServiceError as exc:
         result["diagnostics"].append({"code": exc.code, "severity": "error", "path": "/connection_id" if exc.code == "CONNECTION_UNBOUND" else "/query_sql" if dataset.source_kind == "query" else "/table_name", "message": exc.message, "details": exc.details})

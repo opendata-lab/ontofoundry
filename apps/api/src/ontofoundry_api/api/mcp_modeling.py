@@ -105,9 +105,9 @@ TOOLS = {
         "默认 view=changes，列出当前草稿相对发布基线的未发布差异（含暂存实例、前后值、"
         "字段差异、最近修改人及撤销依赖），可按 element_id、actor_kind 或 actor_id 筛选。"
         "view=review 返回本会话的 review_items（待核对项），按页码 page（从 1 起，每页最多 10 条）分页，返回 page、total_pages、total、remaining，"
-        "第 1 页附 counts_by_kind（各类计数）；支持 review_kind（link_join_candidate / snapshot_date_candidate / physical_relationship / relationship_binding）"
+        "第 1 页附 counts_by_kind（各类计数）；支持 review_kind（link_join_candidate / dataset_connection_candidate / snapshot_date_candidate / physical_relationship / relationship_binding）"
         "及 element_id 筛选，变更筛选后可直接从 page=1 翻页，无需游标。"
-        "link_join_candidate 的每个候选与 snapshot_date_candidate 的每个候选列均附 apply_op，确认依据后可直接原样放入 apply_changes.ops[] 提交；"
+        "link_join_candidate 的每个候选、dataset_connection_candidate（单一可用连接直接附在顶层 apply_op，多个列在 candidates）与 snapshot_date_candidate 的每个候选列均附 apply_op，确认依据后可直接原样放入 apply_changes.ops[] 提交；"
         "补全后自动消失，写入时重校验。view=changes 仍用 next_cursor 分页续读",
         read_only=True,
         destructive=False,
@@ -126,6 +126,7 @@ TOOLS = {
     ),
     "read_material": ToolSpec(
         "读取材料",
+        "读取本空间材料及对话附件；对话中给出的附件 ID（material_id）是材料库 ID、不是本地文件路径，必须用本工具按 material_id 读取，不要当作文件路径读。"
         "不带 material_id 时按名称搜索本空间材料列表；带 material_id 时按真实 1 起始行号流式分页读取（单行上限 64 KB）；5 MB 以内支持 outline 大纲与 json_pointer 精确读取。material.total_lines 仅在 outline / json_pointer 模式，或按行读取到达文件末尾（未因 end_line 或 12 KB 分页提前停止）时返回",
         read_only=True,
         destructive=False,

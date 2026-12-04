@@ -4,7 +4,9 @@ unpublished changes query, and live pre-publish issue checks (MM-01..MM-03).
 
 from __future__ import annotations
 
+import re
 import threading
+import unicodedata
 from collections import defaultdict
 from contextlib import contextmanager, suppress
 from copy import deepcopy
@@ -92,7 +94,7 @@ from ontofoundry_api.domain.validation import (
     _mapping,
     _names,
     _rule,
-    physical_value_kind,
+    is_valid_snapshot_column_type,
     validate_core_graph,
 )
 from ontofoundry_api.services import change_log, instance_store
@@ -159,6 +161,18 @@ def _clean_pydantic_loc(loc: tuple[Any, ...], data: Any, err_type: str = "") -> 
     return parts
 
 
+def _op_shape_error(
+    op_index: int, path: str, code: str, message: str, fix: str, candidates: list[str] | None = None
+) -> ServiceError:
+    entry: dict[str, Any] = {
+        "path": path, "op_index": op_index, "scope": "op",
+        "code": code.lower(), "message": message, "fix": fix,
+    }
+    if candidates:
+        entry["candidates"] = candidates
+    return ServiceError(message, code=code, status_code=422, details={"op_index": op_index, "errors": [entry]})
+
+
 def _with_op_index(
     exc: ServiceError, op_index: int | None, *, scope: str = "fields", path: str = ""
 ) -> ServiceError:
@@ -188,7 +202,17 @@ def _validate_element(target_kind: str, after: dict[str, Any]) -> dict[str, Any]
             msg = f"指标 kind 无效或缺失，合法 kind 为：{'、'.join(_METRIC_MODELS)}"
             raise ServiceError(
                 msg, code="VALIDATION_FAILED", status_code=422,
-                details={"errors": [{"path": "kind", "message": msg}]},
+                details={
+                    "errors": [
+                        {
+                            "path": "kind",
+                            "code": "invalid_enum",
+                            "message": msg,
+                            "fix": f"请填写合法的指标 kind：{' / '.join(_METRIC_MODELS)}",
+                            "candidates": list(_METRIC_MODELS),
+                        }
+                    ]
+                },
             )
         return model_cls.model_validate(after).model_dump(mode="json")
     return TypeAdapter(ELEMENT_MODELS[ElementKind(target_kind)]).validate_python(after).model_dump(mode="json")
@@ -365,6 +389,9 @@ def _snapshot_elements(snapshot: dict[str, Any]) -> dict[str, tuple[str, dict[st
     }
 
 
+_MATERIAL_EV_FIX = '材料证据最小写法：{"kind": "material", "material_id": "...", "locator": {"line_start": 1, "line_end": 1}, "quote": "..."}（quote 与 locator 同级）'
+
+
 def _prepare_evidence(
     target_id: str,
     before_elem: dict[str, Any] | None,
@@ -403,6 +430,7 @@ def _prepare_evidence(
                                 "path": f"evidence.{ev_idx}.material_id",
                                 "code": "evidence_invalid",
                                 "message": "材料证据缺少有效的 material_id",
+                                "fix": _MATERIAL_EV_FIX,
                             }
                         ]
                     },
@@ -419,6 +447,7 @@ def _prepare_evidence(
                                 "path": f"evidence.{ev_idx}.locator",
                                 "code": "evidence_invalid",
                                 "message": "材料证据缺少有效的 locator",
+                                "fix": _MATERIAL_EV_FIX,
                             }
                         ]
                     },
@@ -436,6 +465,7 @@ def _prepare_evidence(
                                     "path": f"evidence.{ev_idx}.locator.{bound_field}",
                                     "code": "evidence_invalid",
                                     "message": f"材料证据 locator 缺少有效的整数 {bound_field}",
+                                    "fix": _MATERIAL_EV_FIX,
                                 }
                             ]
                         },
@@ -570,19 +600,12 @@ def _check_datasets_for_write(
                     (c for c in synced_cols if c["name"] == dataset.snapshot_date_column),
                     None,
                 )
-                if not snap or physical_value_kind(snap["physical_type"]) not in {
-                    None,
-                    "date",
-                    "datetime",
-                    "string",
-                    "integer",
-                }:
+                if not snap or not is_valid_snapshot_column_type(snap["physical_type"]):
                     msg = "快照日期列不存在，或不是日期类、可按日期排序的文本/整数列"
                     cands = [
                         c["name"]
                         for c in synced_cols
-                        if physical_value_kind(c["physical_type"])
-                        in {None, "date", "datetime", "string", "integer"}
+                        if is_valid_snapshot_column_type(c["physical_type"])
                     ][:MAX_CANDIDATES]
                     raise DatasetSourceError(
                         msg,
@@ -828,7 +851,13 @@ def _validate_container_shapes(kind: str, value: dict[str, Any]) -> bool:
     return needs_join_inference
 
 
-def _element_validation_fix(target_kind: str, path: str) -> dict[str, Any]:
+def _element_validation_fix(
+    target_kind: str,
+    path: str,
+    *,
+    err_type: str = "",
+    err_ctx: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     if target_kind == "link_type":
         if path == "multiplicity":
             return {
@@ -852,6 +881,21 @@ def _element_validation_fix(target_kind: str, path: str) -> dict[str, Any]:
         return {
             "fix": "dataset 与 mapping 不支持 evidence，请从 fields 中删除 evidence（证据只能附在对象、属性、关系、规则、指标、值类型、动作或文档实例的 fields.evidence 数组中）",
         }
+    if path.startswith("evidence/") and path.endswith("/locator/quote"):
+        return {"fix": f"quote 不能放在 locator 内，应与 locator 同级；{_MATERIAL_EV_FIX}"}
+    if err_type == "missing":
+        return {"fix": f"请补充必填字段 {path}" if path else "请补充缺失的必填字段"}
+    if err_type in ("enum", "literal_error"):
+        expected = (err_ctx or {}).get("expected")
+        cands = re.findall(r"'([^']+)'", str(expected)) if expected else []
+        out: dict[str, Any] = {
+            "fix": f"请改用合法取值：{expected}" if expected else f"请检查字段 {path} 的合法枚举取值",
+        }
+        if cands:
+            out["candidates"] = cands[:MAX_CANDIDATES]
+        return out
+    if err_type == "extra_forbidden":
+        return {"fix": f"请删除不支持的字段 {path}" if path else "请删除不支持的字段"}
     return {}
 
 
@@ -915,8 +959,9 @@ def _parse_ops(
                         "新增目标 UUID 格式无效", code="VALIDATION_FAILED", status_code=422
                     ) from exc
                 if tid in existing:
-                    raise ServiceError(
-                        "新增目标已存在", code="TARGET_ALREADY_EXISTS", status_code=422
+                    raise _op_shape_error(
+                        n, "target_id", "TARGET_ALREADY_EXISTS", "新增目标已存在",
+                        "如需修改已有元素请改用 operation='patch'，如需新建请省略 target_id",
                     )
                 targets[n] = tid
             else:
@@ -931,17 +976,16 @@ def _parse_ops(
                     status_code=422,
                 )
             if op.target_id not in existing:
-                raise ServiceError(
-                    f"目标不存在：{op.target_id}",
-                    code="TARGET_NOT_FOUND",
-                    status_code=422,
+                raise _op_shape_error(
+                    n, "target_id", "TARGET_NOT_FOUND", f"目标不存在：{op.target_id}",
+                    "请先调用 search_elements 确认当前草稿中存在的目标 UUID",
                 )
             kind_str, current = existing[op.target_id]
             if kind_str != op.target_kind:
-                raise ServiceError(
+                raise _op_shape_error(
+                    n, "target_kind", "TARGET_KIND_MISMATCH",
                     f"目标类型不符：期望 {kind_str}，实际 {op.target_kind}",
-                    code="TARGET_KIND_MISMATCH",
-                    status_code=422,
+                    f"请将 target_kind 改为 {kind_str}", [kind_str],
                 )
             if op.operation == "patch":
                 if op.fields is None:
@@ -1062,14 +1106,20 @@ def _parse_ops(
         except ValidationError as exc:
             details = []
             for err in exc.errors()[:10]:
-                err_path = "/".join(_clean_pydantic_loc(err["loc"], after, str(err.get("type") or "")))
+                err_type = str(err.get("type") or "")
+                err_path = "/".join(_clean_pydantic_loc(err["loc"], after, err_type))
                 details.append(
                     {
                         "path": err_path,
                         "op_index": n,
                         "scope": "fields",
                         "message": err["msg"],
-                        **_element_validation_fix(op.target_kind, err_path),
+                        **_element_validation_fix(
+                            op.target_kind,
+                            err_path,
+                            err_type=err_type,
+                            err_ctx=err.get("ctx"),
+                        ),
                     }
                 )
             raise ServiceError(
@@ -1346,6 +1396,61 @@ def _validate_instance_structures(
     validate_instances(model, [objects[key] for key in ids if key in objects], links)
 
 
+_TERM_SEP_RE = re.compile(r"[\s_-]+")
+
+
+def _norm_object_terms(obj) -> dict[str, str]:
+    terms: dict[str, str] = {}
+    for raw in (obj.name, obj.display_name, *obj.synonyms):
+        if not raw:
+            continue
+        norm = unicodedata.normalize("NFKC", raw).strip().casefold()
+        if not norm:
+            continue
+        terms.setdefault(norm, raw)
+        compact = _TERM_SEP_RE.sub("", norm)
+        if compact:
+            terms.setdefault(compact, raw)
+    return terms
+
+
+def _object_duplicate_notices(model: OntologyDraft, items: list[ParsedItem]) -> list[str]:
+    """Warn (non-blocking) when a newly created object_type overlaps an existing one's
+    name, display_name, or synonyms."""
+    created_ids = [
+        item.target_id
+        for item in items
+        if item.operation == "create"
+        and item.target_kind == "object_type"
+        and item.after is not None
+    ]
+    if not created_ids:
+        return []
+    created_set = set(created_ids)
+    by_id = {str(obj.id): obj for obj in model.object_types}
+    existing_terms = [
+        (obj, _norm_object_terms(obj))
+        for obj in model.object_types
+        if str(obj.id) not in created_set
+    ]
+    notices: list[str] = []
+    for cid in created_ids:
+        created = by_id.get(cid)
+        if created is None:
+            continue
+        cterms = _norm_object_terms(created)
+        c_label = f"{created.display_name}（{created.name}）" if created.display_name else created.name
+        for other, oterms in existing_terms:
+            overlap = sorted({oterms[k] for k in cterms.keys() & oterms.keys()})
+            if overlap:
+                o_label = f"{other.display_name}（{other.name}）" if other.display_name else other.name
+                notices.append(
+                    f"新建对象 {c_label} 可能重复：已有 {o_label}（UUID: {other.id}，命中：{'、'.join(overlap)}）"
+                )
+        existing_terms.append((created, cterms))
+    return notices
+
+
 def _completeness_issues_for_items(
     model: OntologyDraft,
     candidate: dict[str, Any],
@@ -1373,7 +1478,7 @@ def _completeness_issues_for_items(
         for i in items
         if i.target_kind == "material_link" and i.operation != "delete"
     }
-    notices: list[str] = []
+    notices: list[str] = _object_duplicate_notices(model, items)
     if touched_objects or touched_links:
         objects = {o["id"]: o for o in candidate.get("material_objects", [])}
         surviving = [
@@ -1389,10 +1494,11 @@ def _completeness_issues_for_items(
             for link in surviving
             if {link["source_id"], link["target_id"]} & touched_objects
         }
-        inst_issues, notices = instance_accept_checks(
+        inst_issues, inst_notices = instance_accept_checks(
             model, objects, surviving, touched_objects, relevant_links
         )
         issues.extend(inst_issues)
+        notices.extend(inst_notices)
     return issues, notices
 
 
