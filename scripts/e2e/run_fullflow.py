@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One-command runner for OntoFoundry full-flow E2E test (Frontend + Backend + DataAgent + DeepSeek).
+"""One-command runner for OntoFoundry full-flow E2E test (Frontend + Backend + DataAgent).
 
 Usage:
     apps/api/.venv/bin/python scripts/e2e/run_fullflow.py
@@ -186,6 +186,7 @@ class FullflowOrchestrator:
         self.session_secret = secrets.token_hex(24)
         self.modeling_agent_id = ""
         self.qa_agent_id = ""
+        self.model_selection: tuple[str, str] | None = None
         self.lan_ip = args.lan_ip or detect_lan_ip()
 
     def log(self, phase: str, msg: str) -> None:
@@ -480,6 +481,7 @@ class FullflowOrchestrator:
             qa_agent_id=self.qa_agent_id,
             question=question,
             timeout_seconds=600,
+            model_selection=self.model_selection,
         )
         (self.transcripts_dir / "step7-qa.json").write_text(
             json.dumps(qa_res, ensure_ascii=False, indent=2),
@@ -573,6 +575,7 @@ class FullflowOrchestrator:
             "api_port": self.args.api_port,
             "lan_ip": self.lan_ip,
             "dataagent_url": self.args.dataagent_url,
+            "dataagent_model_selection": self.model_selection,
             "fictional_schema": self.fixture.schema if self.fixture else None,
             "transcripts_summary": transcripts_summary,
             "steps": steps,
@@ -589,6 +592,10 @@ class FullflowOrchestrator:
             f"- 总结论：**{'通过' if overall_passed else '失败'}**（总耗时 `{total_duration_s}s`）",
             f"- 临时平台端口：`:{self.args.api_port}`（局域网 IP：`{self.lan_ip}`）",
             f"- DataAgent 评估实例：`{self.args.dataagent_url}`",
+            *(
+                [f"- DataAgent 模型：`{self.model_selection[1]}`（供应商 `{self.model_selection[0]}`）"]
+                if self.model_selection else []
+            ),
             f"- 虚构 Doris 临时库：`{self.fixture.schema if self.fixture else 'N/A'}`（结束后已清理）",
             f"- 产物目录：`{self.run_dir}`",
             "",
@@ -664,6 +671,10 @@ class FullflowOrchestrator:
             if not doris_health.get("backend_alive"):
                 raise RuntimeError("Doris BE is not alive (`SHOW BACKENDS` Alive != true)")
             self.da.wait_healthy(timeout_seconds=30)
+            if self.args.dataagent_model is not None:
+                provider_id = self.da.require_default_model(self.args.dataagent_model)
+                self.model_selection = (provider_id, self.args.dataagent_model)
+                self.log("setup", f"Using DataAgent model {self.args.dataagent_model} with provider {provider_id}")
             self.modeling_agent_id = self.da.find_agent_id("agent_ontofoundry")
             self.qa_agent_id = self.da.find_agent_id("agent_ontofoundry_qa")
 
@@ -854,7 +865,7 @@ class FullflowOrchestrator:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Run isolated OntoFoundry full-flow E2E test (Frontend + Backend + DataAgent + DeepSeek)."
+        description="Run isolated OntoFoundry full-flow E2E test (Frontend + Backend + DataAgent)."
     )
     parser.add_argument("--api-port", type=int, default=18060, help="Isolated OntoFoundry API+Web port (default 18060)")
     parser.add_argument("--postgres-port", type=int, default=15432, help="Disposable PostgreSQL port (default 15432)")
@@ -862,6 +873,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--postgres-image", default="postgres:17-alpine")
     parser.add_argument("--dataagent-url", default="http://127.0.0.1:8902")
     parser.add_argument("--dataagent-container", default="dataagent-backend-eval")
+    parser.add_argument(
+        "--dataagent-model",
+        help="Use this model for QA and check that browser modeling will use it as the eval default",
+    )
     parser.add_argument("--doris-host", default="127.0.0.1")
     parser.add_argument("--doris-port", type=int, default=9030)
     parser.add_argument("--doris-root-user", default="root")

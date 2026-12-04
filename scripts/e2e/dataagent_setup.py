@@ -352,12 +352,27 @@ class DataAgentEvalClient:
                 return str(p.get("provider_id") or ""), "deepseek-flash"
         return None, "deepseek-flash"
 
+    def require_default_model(self, model: str) -> str:
+        """Return the provider ID only if model is the eval instance's active default."""
+        settings = self.request("/api/v1/nl2sql-admin/settings")
+        provider_id = settings.get("provider_id")
+        for provider in settings.get("providers") or []:
+            if (
+                provider.get("provider_id") == provider_id
+                and provider.get("enabled")
+                and (provider.get("enabled_models") or [])[:1] == [model]
+                and settings.get("model") == model
+            ):
+                return str(provider_id)
+        raise ValueError(f"Set the DataAgent eval default provider and its first enabled model to use {model!r}")
+
     def run_qa_question(
         self,
         *,
         qa_agent_id: str,
         question: str,
         timeout_seconds: int = 600,
+        model_selection: tuple[str, str] | None = None,
     ) -> dict[str, Any]:
         """Create a fresh QA topic, ask one question, wait for completion, and return transcript."""
         started = time.monotonic()
@@ -367,7 +382,7 @@ class DataAgentEvalClient:
             body={"title": "fullflow-e2e-qa", "agent_id": qa_agent_id},
         )
         topic_id = str(topic.get("topic_id") or topic.get("id"))
-        provider_id, model = self.pick_deepseek_provider()
+        provider_id, model = model_selection or self.pick_deepseek_provider()
         deliver_body: dict[str, Any] = {
             "topic_id": topic_id,
             "content": question,
