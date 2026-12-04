@@ -8,13 +8,15 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
 import subprocess
 import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from http.cookies import SimpleCookie
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -37,6 +39,8 @@ MODELING_EXPECTED_TOOLS = frozenset(
 )
 # Read-only sandbox tools for skill files; modeling reads and writes only via the modeling MCP.
 MODELING_SANDBOX_TOOLS = ["read", "ls", "grep"]
+# Platform routes that require a DataAgent login; everything else uses Widget identity.
+ADMIN_ROUTE_PREFIXES = ("/api/v1/dataagent/", "/api/v1/nl2sql-admin/")
 QA_EXPECTED_TOOLS = frozenset(
     {
         "search_ontology",
@@ -74,6 +78,9 @@ class DataAgentEvalClient:
     website_id: str = "ontofoundry"
     user_id: str = "admin"
     skills_dir_in_container: str = "/app/.claude/skills"
+    # Admin routes reject Widget identity headers; they need a DataAgent login session.
+    admin_username: str = "of-e2e-admin"
+    _admin_token: str | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.base_url = self.base_url.rstrip("/")
@@ -92,12 +99,15 @@ class DataAgentEvalClient:
         timeout: int = 30,
     ) -> Any:
         payload = json.dumps(body).encode("utf-8") if body is not None else None
-        headers = {
-            "Content-Type": "application/json",
-            "X-DataAgent-Client": "widget",
-            "X-DataAgent-Website-Id": self.website_id,
-            "X-DataAgent-User-Id": user_id or self.user_id,
-        }
+        headers = {"Content-Type": "application/json"}
+        if path.startswith(ADMIN_ROUTE_PREFIXES):
+            headers["Authorization"] = f"Bearer {self._admin_session_token()}"
+        else:
+            headers.update({
+                "X-DataAgent-Client": "widget",
+                "X-DataAgent-Website-Id": self.website_id,
+                "X-DataAgent-User-Id": user_id or self.user_id,
+            })
         req = urllib.request.Request(
             self.base_url + path,
             data=payload,
@@ -111,6 +121,32 @@ class DataAgentEvalClient:
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")[:800]
             raise RuntimeError(f"DataAgent HTTP {exc.code} {method or 'GET'} {path}: {detail}") from None
+
+    def _admin_session_token(self) -> str:
+        """Create or reset a throwaway local admin in the eval container, then log in."""
+        if self._admin_token:
+            return self._admin_token
+        password = secrets.token_urlsafe(24)
+        subprocess.run(
+            ["docker", "exec", self.container_name, "python", "-m", "core.accounts", "create-user",
+             "--username", self.admin_username, "--password", password, "--admin"],
+            check=True, capture_output=True, timeout=60,
+        )
+        req = urllib.request.Request(
+            self.base_url + "/api/v1/nl2sql/auth/login",
+            data=json.dumps({"username": self.admin_username, "password": password}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            cookie = SimpleCookie()
+            for header in resp.headers.get_all("Set-Cookie") or []:
+                cookie.load(header)
+        token = next((m.value for m in cookie.values() if m.value), "")
+        if not token:
+            raise RuntimeError("DataAgent admin login returned no session cookie")
+        self._admin_token = token
+        return token
 
     def wait_healthy(self, timeout_seconds: int = 60) -> None:
         deadline = time.monotonic() + timeout_seconds
