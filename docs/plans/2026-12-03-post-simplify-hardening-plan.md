@@ -12,7 +12,7 @@
 | H2 | 导入交接补全 | 导入声明冲突时智能体看不到对照；导入后未绑连接的数据集要智能体自己拼批量写入（出现过内联 Python 拼 41 条） | 核心 |
 | H3 | 技能守护 | 同一规则曾写进 4 个技能文件；技能里混入参数拼法 | 核心 |
 | H4 | 验收计分改为真值核对 | 只查 `snapshot_date_column`、`data_join` 是否存在，写错列、复合键反序也计为命中 | 核心 |
-| H5 | DataAgent 按 `allowed_tools` 收敛沙箱工具 | 建模 Agent 看到 17 个工具，其中 7 个沙箱工具固定下发；模型用 `bash` 跑内联脚本、把附件 ID 当文件路径用 `read` | 核心（opendataagent 仓库） |
+| H5 | DataAgent 按 `sandbox_tools` 收敛沙箱工具 | 建模 Agent 看到 17 个工具，其中 7 个沙箱工具固定下发；模型用 `bash` 跑内联脚本、把附件 ID 当文件路径用 `read` | 核心（opendataagent 仓库） |
 | H6 | 新建对象时提示可能重复 | 技能要求“复用已有定义”，但同名、同义词是否已存在是确定的事，靠模型自查不可靠 | 核心 |
 
 ### H1 规则同源与契约测试
@@ -40,10 +40,10 @@
 - 增加只读抽样检查：对草稿中的 `data_join` 与 `snapshot_date_column` 连只读 Doris 查匹配率、端点键唯一性和一对多膨胀。
 - 用反例（错列、复合键反序、答卡误选、加粗金额）验证判定器。
 
-### H5 DataAgent 按 `allowed_tools` 收敛沙箱工具（opendataagent 仓库）
+### H5 DataAgent 按 `sandbox_tools` 收敛沙箱工具（opendataagent 仓库）
 
-- 现状：智能体配置已有 `allowed_tools` 字段，建模 Agent 也有取值，但运行时 `dataagent-runtime-pi/src/kernel/cell.ts` 不读它，`bash`、`read`、`write`、`edit`、`ls`、`find`、`grep` 总是全部下发。
-- 改动：运行时按 `allowed_tools` 过滤沙箱工具；未配置时保持现状（全部下发），不影响其他 Agent。建模 Agent 配置为只读技能所需的 `read`、`ls`、`grep`。
+- 原状：智能体配置里的 `allowed_tools` 是 Claude SDK 时代遗留的字段（例如 `["Read","LS","Glob","Grep"]`），Pi 运行时 `dataagent-runtime-pi/src/kernel/cell.ts` 从不读它，`bash`、`read`、`write`、`edit`、`ls`、`find`、`grep` 总是全部下发。复用这个字段会让现有智能体静默丢工具，所以没有复用。
+- 结果（DataAgent [#103](https://github.com/opendata-lab/opendataagent/pull/103)、[#105](https://github.com/opendata-lab/opendataagent/pull/105)，随 [v0.4.0](https://github.com/opendata-lab/opendataagent/releases/tag/v0.4.0) 发布）：新增字段 `sandbox_tools`（列 `da_agent_profile.sandbox_tools_json`），取值限于上述 7 个工具名，空表示全部，其他 Agent 不受影响；挂载了技能时运行时始终保留 `read`；旧列 `allowed_tools_json` 由迁移删除。智能体配置页新增“沙箱工具”分组可勾选。建模 Agent 配置为只读技能所需的 `read`、`ls`、`grep`，见 [agent_ontofoundry.md](../../integrations/dataagent/agents/agent_ontofoundry.md)。
 - 这超出“平台只引用 DataAgent、不修改它”的惯例，用户 2026-12-03 同意，以独立 PR 提交并在说明里写清原因。
 
 ### H6 新建对象时提示可能重复

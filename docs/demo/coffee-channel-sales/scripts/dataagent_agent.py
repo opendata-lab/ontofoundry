@@ -49,7 +49,6 @@ def agent() -> dict:
         "name": NAME,
         "description": "通过 OntoFoundry 本体 MCP 查询咖啡渠道销售数据：客户、订单、订单明细、商品。",
         "system_prompt": system_prompt(),
-        "allowed_tools": ["Bash", "Read"],
         "mcp_server_ids": [MCP_SERVER],
         "skill_folders": [],
         "max_turns": 60,
