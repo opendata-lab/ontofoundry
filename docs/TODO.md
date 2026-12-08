@@ -88,14 +88,9 @@
 
 现状：有表的实体、属性、映射由 `entities.json` 加 `expand_tables.py` 生成（场景 B 中占 91% 的提案）；查询数据集、指标、规则、特殊关系仍手写提案 JSON，只占 9% 的提案，却占约 30% 的输出，修错和反查 client_ref 又用了 10 个回合。要做：把这部分改为命令或紧凑写法生成，提交前用工作包里的契约、上下文、表清单和材料清单做本地预检（同源，不复制规则）；示例改为按需的 `--help`。先做小步（扩展 `expand_tables.py`、`prepare_result.py` 提交前预检），在场景 B 上对比后再决定是否统一成完整命令行。来源：用户 2026-11-18；可行性评估见 `~/.agents/handoffs/2026-11-18-gemini-modeling-cli/`（不入库），依据 `docs/design/2026-11-18-large-material-modeling.md` §5.1 的运行数据。2026-11-19～20 内网复测（同设计 §7）：模型服务每回合 63–109 秒，40 分钟单轮只够约 22–38 回合，而抽取在本地需约 35 回合；压低回合数是内网能一轮跑完的前提。
 
-## 基于 Apache Gravitino 2.0 的企业统一语义层与新版 Ossie 适配
+## 以 Apache Gravitino 为语义底座
 
-已出台架构设计与分期计划（待评审确认决定表 `GS-01`–`GS-12` 后按期开工）：
-- 设计：[基于 Apache Gravitino 2.0 的企业统一语义层与新版 Ossie 适配架构设计](design/2026-12-08-gravitino-unified-semantic-layer.md)
-- 计划：[基于 Apache Gravitino 2.0 的企业统一语义层与新版 Ossie 适配实施计划](plans/2026-12-08-gravitino-unified-semantic-layer-plan.md)
-- 历史待办：[Ossie 上游结构跟进](plans/2026-10-20-ossie-upstream-alignment-todo.md)
-
-来源：2026-12-08 调研 Apache Gravitino `v2.0.0`（2026-12-07 发布）新增业务语义层与 Apache Ossie 整合方式后，确定采用“双平面分层共生”架构跟进（第一期对齐新版 Ossie 三文档并兼容 Gravitino 2.0，第二期打通元数据输入同步与发布推送，第三期收敛 DataAgent 统一语义消费）。
+用户 2026-12-07 决定：表结构、材料和已发布语义交给 Apache Gravitino 2.0，OntoFoundry 只做界面和建模流程；Gravitino 为必需组件，不迁移已有空间。设计：[以 Apache Gravitino 为语义底座](design/2026-12-08-gravitino-unified-semantic-layer.md)；计划：[实施计划](plans/2026-12-08-gravitino-unified-semantic-layer-plan.md)。原 [Ossie 上游结构跟进](plans/2026-10-20-ossie-upstream-alignment-todo.md) 由此取代。
 
 ## 本体 MCP
 

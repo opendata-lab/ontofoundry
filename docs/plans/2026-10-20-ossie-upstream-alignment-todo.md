@@ -1,6 +1,6 @@
 # Ossie 上游结构跟进（待办）
 
-状态：已升级启动（2026-12-08）。原暂缓记录（2026-10-20）已并入企业统一语义层架构跟进，作为第一期优先落地；设计见[基于 Apache Gravitino 2.0 的企业统一语义层与新版 Ossie 适配架构设计](../design/2026-12-08-gravitino-unified-semantic-layer.md)，分期计划见[实施计划](2026-12-08-gravitino-unified-semantic-layer-plan.md)。下方保留 2026-10-20 调研记录供历史对照。
+状态：已取代（2026-12-08）。Ossie 0.3 三文档适配并入[以 Apache Gravitino 为语义底座](../design/2026-12-08-gravitino-unified-semantic-layer.md)（GV-05：只支持 0.3，去掉 0.2）。下方保留 2026-10-20 调研记录。
 
 ## 背景
 
