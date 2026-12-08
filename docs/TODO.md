@@ -90,7 +90,7 @@
 
 ## 基于 Apache Gravitino 2.0 的企业统一语义层与新版 Ossie 适配
 
-已出台架构设计与分期计划（待评审确认决定表 `GS-01`–`GS-09` 后按期开工）：
+已出台架构设计与分期计划（待评审确认决定表 `GS-01`–`GS-12` 后按期开工）：
 - 设计：[基于 Apache Gravitino 2.0 的企业统一语义层与新版 Ossie 适配架构设计](design/2026-12-08-gravitino-unified-semantic-layer.md)
 - 计划：[基于 Apache Gravitino 2.0 的企业统一语义层与新版 Ossie 适配实施计划](plans/2026-12-08-gravitino-unified-semantic-layer-plan.md)
 - 历史待办：[Ossie 上游结构跟进](plans/2026-10-20-ossie-upstream-alignment-todo.md)

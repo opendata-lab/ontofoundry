@@ -1,12 +1,12 @@
 # 基于 Apache Gravitino 2.0 的企业统一语义层与新版 Ossie 适配实施计划
 
-日期：2026-12-08。状态：待评审确认决定表（`GS-01`–`GS-09`）后分期启动。设计见[基于 Apache Gravitino 2.0 的企业统一语义层与新版 Ossie 适配架构设计](../design/2026-12-08-gravitino-unified-semantic-layer.md)。适用基线：`v0.7.0`（`94cff45`）。
+日期：2026-12-08。状态：待评审确认决定表（`GS-01`–`GS-12`）后分期启动。设计见[基于 Apache Gravitino 2.0 的企业统一语义层与新版 Ossie 适配架构设计](../design/2026-12-08-gravitino-unified-semantic-layer.md)。适用基线：`v0.7.0`（`94cff45`）。
 
 ---
 
 ## 1. 分期总览与依赖关系
 
-按“先协议互通、再双向集成、最后消费收敛”三期推进。每一期独立可验收、独立交付，且始终保证 Standalone 独立部署模式零退化：
+采用**应用级整合 + 薄 REST 客户端**（零修改 Gravitino Java 源码，官方 `apache/gravitino:2.0.0` 容器随 Compose/K8s 编排，后端以 `httpx` 异步客户端对接 Gravitino 全套 OpenAPI），按“先协议互通、再底座整合与职责瘦身、最后消费收敛”三期推进：
 
 | 阶段 | 目标 | 外部依赖 | 预计工作量 | 交付产出 |
 |---|---|---|---|---|
@@ -37,7 +37,7 @@
 4. **实现三文档导出与 `gravitino-2.0` 兼容 Profile**
    - 扩展 `adapters/ossie/exporter.py`、`export_mappings.py`、`export_metrics.py` 与导出 API/前端导出弹窗，支持选择导出格式（`ossie-0.3` / `gravitino-2.0` / `ossie-0.2`）与序列化格式（`yaml` / `json`）：
      - `ossie-0.3`：产出三文档 ZIP + `ontofoundry-extension.json`，全部通过 `0.3.0.dev0` 官方 Schema 校验；
-     - `gravitino-2.0`：Ontology/Mapping 按 `0.3.0.dev0` 输出，Semantic Model 按 Gravitino `2.0.0` 接受的 `0.2.0.dev0` 结构输出（`custom_extensions` + 三段式 `source`），附带导入顺序说明；
+     - `gravitino-2.0`：Ontology/Mapping 按 `0.3.0.dev0` 输出（严格符合二元关系两层 `link_mappings` 深度校验），Semantic Model 按 Gravitino `2.0.0` 接受的 `0.2.0.dev0` 结构输出（`custom_extensions` + 三段式 `source`），附带导入顺序说明；
      - `ossie-0.2`：为内嵌 `semantic_model` 补齐 `version` 字段。
 5. **契约、文档与验收测试**
    - 同步更新 `contracts/` JSON Schema、Pydantic 模型、前端导出选项类型及界面（遵循 `styles/tokens.css` 与视觉检查规范，1440×900 截图对比与 `npm run test:visual`）。
@@ -55,20 +55,22 @@
 
 ---
 
-## 3. 第二期（P2）：Apache Gravitino 2.0 双向集成
+## 3. 第二期（P2）：Apache Gravitino 2.0 应用级整合与职责瘦身
 
-**前提**：P1 合入主干；评审确认决定表中的 `GS-05`、`GS-06`、`GS-07`。
+**前提**：P1 合入主干；评审确认决定表中的 `GS-05`–`GS-07` 与瘦身决定 `GS-10`–`GS-12`。
 
 ### 3.1 实施步骤
 
-1. **新增独立 Gravitino 集成客户端模块**
-   - 在后端新增 `apps/api/src/ontofoundry_api/integrations/gravitino/`，封装 Gravitino 2.0 REST API（Metalake/Catalog/Schema/Table、Domains、Glossary、KB Articles、Ontology、Semantic Model、OntologyMapping）、OAuth2/Bearer 鉴权、超时重试与错误映射（映射为 `ServiceError` 子类）。
+1. **新增薄异步 REST 集成客户端（应用级整合）**
+   - 在后端新增 `apps/api/src/ontofoundry_api/integrations/gravitino/`，基于 `httpx` 直接对接 Gravitino 2.0 全部标准 OpenAPI REST（Metalake/Catalog/Schema/Table、Domains、Glossary `terms`、KB Articles `kb-articles`、Ontology、Semantic Model、OntologyMapping），支持逐请求透传 OAuth2/Bearer 凭据、超时重试与 `ServiceError` 映射；不 Fork Gravitino 源码，也不受限于 `client-python` 缺少 Glossary/KB 的缺口。
+   - 在 `compose.yaml` 中新增可选/标配（按 `GS-10` 拍板）的 `apache/gravitino:2.0.0` 服务编排（实测单容器约 482 MB 内存，JVM 堆可按 `-Xms512m -Xmx768m` 配置）。
 2. **新增集成配置与同步回执表（Alembic 迁移）**
    - 新增 `gravitino_workspace_bindings` 与 `gravitino_sync_records` 表及对应 Alembic 迁移脚本，不修改 `CoreDraft` 业务语义结构。
-   - 在空间设置页新增可选的「Gravitino 集成」配置表单与连通性测试按钮（Standalone 空间默认折叠/未启用）。
-3. **输入侧：物理表结构与业务知识同步**
-   - 实现从 Gravitino 指定 Catalog/Schema 同步表、视图、列与注释到现有表登记模型，保留三段式 `catalog.schema.table` 与表结构变更影响分析。
-   - 实现从 Gravitino 按 Domain 同步已发布的 Glossary Terms 与 KB Articles 为只读参考材料（带来源标识与更新时间），供建模 Agent 在对话中直接通过 `read_material` 引用。
+   - 在空间设置页新增「Gravitino 集成」配置表单与连通性测试按钮。
+3. **输入侧与职责瘦身（按 `GS-10`–`GS-12` 执行）**
+   - **物理表元数据**：通过 Gravitino REST API 直接读取/同步授权范围内的 Catalog → Schema → Table/View → Columns 与注释，保留三段式 `catalog.schema.table` 与表结构变更影响分析；若 `GS-10` / `GS-11` 拍板走标配瘦身路线，逐步下线 OntoFoundry 重复的多库直连连接池、密码托管与平台内直连查数路径。
+   - **Domains / Glossary / KB Articles**：存储全部交给 Gravitino 2.0，OntoFoundry 不自建术语/知识库表；在 OntoFoundry 前端（React + Ant Design 5）提供薄透传浏览与维护视图补齐 Gravitino 2.0 无 UI 的缺口。
+   - **建模材料上传瘦身（按 `GS-12`）**：砍掉独立 `material_store` 本地文档库；建模对话保留薄上传入口，将上传的 Markdown 直接写入 Gravitino `kb-articles`，建模 Agent 通过工具读取 Gravitino KB 正文并在证据中记录 `(kb_article_name, revision, line_range)`。
 4. **输出侧：发布版本推送与破坏性影响预检**
    - 基于 P1 的 `gravitino-2.0` Profile 编译器，实现版本页「同步到 Gravitino」操作（及按 `GS-06` 决定的发布后可选异步触发）：
      - 推送前调用 `GET /ontologies/{o}/mappings` 做外部映射影响预检；
@@ -76,14 +78,14 @@
      - 遇到 `409`（破坏外部映射或 Revision 冲突）时阻断覆盖，将受影响的外部 Mapping 标识与两步迁移建议展示在版本同步面板中；
      - 记录每次同步的回执状态、目标 Revision 与时间，支持安全重试。
 5. **验收与局域网验证**
-   - 编写基于受控 Mock 的全量单元测试 + 基于真实 Gravitino `v2.0.0` 容器的端到端集成测试，并按仓库约定执行前端视觉回归与局域网 IP 访问验证。
+   - 编写基于受控 Mock 的全量单元测试 + 基于真实 Podman/Docker `apache/gravitino:2.0.0` 容器的端到端集成测试，并按仓库约定执行前端视觉回归（1440×900 截图与 `npm run test:visual`）与局域网 IP 访问验证。
 
 ### 3.2 第二期验收标准
 
 | 场景 | 预期结果 |
 |---|---|
-| 空间未绑定 Gravitino（Standalone 模式） | 全部建模、发布、离线安装包与测试行为与 `v0.7.0` 完全一致，无额外配置门槛 |
-| 空间绑定 Gravitino 同步虚构 `sales_lake.mart` 表与 Glossary/KB | 表清单自动出现三段式来源表；材料库生成只读术语与知识库材料，建模 Agent 对话可直接读取并产出带依据的草稿 |
+| 随 Compose 启停 Gravitino 2.0 + OntoFoundry（或按 `GS-10` 兼容未绑定模式） | Gravitino 2.0 容器稳定运行（内存 < 1 GB），OntoFoundry 正常识别 Metalake 与 Catalog |
+| 在 OntoFoundry 中浏览 Gravitino 表、Domains、Glossary 与 KB Articles | 直接读取虚构 `sales_lake.mart` 三段式表与术语/知识库；建模对话上传的 Markdown 直接落入 Gravitino `kb-articles`，证据准确记录文章版本与行号 |
 | 发布 `v1` 后推送至 Gravitino 2.0 | 自动创建 `StarportSales` Ontology、Semantic Model 与 Mapping，版本页展示同步成功与对应 Revision |
 | 外部团队「星港客服」引用了 `Customer` 后，销售侧改名为 `Client` 并尝试推送 | 预检/推送返回清晰 `409` 阻断提示并列出 `support_mapping`，OntoFoundry 本地已发布版本不受影响 |
 

@@ -36,22 +36,33 @@
 | **Semantic Models** | 遵循 Apache Ossie 核心规范（datasets/fields/relationships/metrics/aiContext）；保留最多 100 个 Revision 及乐观锁 `expectedRevision`；提供延迟发布（deferred publication）扩展点 | `catalog.schema` 级；校验 `source` 表/视图存在性 | 2.0 正式（无 UI，无公开审批 API） |
 | **Ontologies & Mappings** | `Ontology` 为共享业务词表，`OntologyMapping` 为绑定特定 Semantic Model 的映射；支持跨团队引用完整性保护（修改/删除本体破坏外部映射时返回 `409`） | Ontology 在 Metalake 级；Mapping 挂在 Semantic Model 下（1 模型对 1 本体至多 1 映射） | **Experimental**（无 UI、无版本历史、无草稿） |
 
-### 2.2 Gravitino 2.0.0 整合 Apache Ossie 的具体做法（关键参考）
+### 2.2 Gravitino 2.0.0 整合 Apache Ossie 与底层存储实测（关键参考）
 
-1. **三文档分离与归属分层**：
+已在本地 Podman 实机启动 `apache/gravitino:2.0.0` + `apache/gravitino-mcp-server:2.0.0` + `postgres:16-alpine` 并完成全套语义层灌数与 Ossie 导入导出实测（三容器总内存仅约 **573 MB**，其中 Gravitino Server 约 482 MB、MCP Server 约 84 MB、PostgreSQL 约 7 MB），核实结果如下：
+
+1. **技术栈与接口完备度**：
+   - 服务端为 **Java 17 + Gradle + Jetty + Jersey + MyBatis**（为深度复用 Iceberg/Hive/Spark/Trino/Ranger 等 JVM 湖仓 SDK 与多 Catalog ClassLoader 隔离）；
+   - `web-v2` 为 **Next.js 14 + React 18 + Ant Design 5**，仅包含 Catalogs、Compliance（Tags/Policies）、Jobs、Access 四个模块，**未实现 Domains / Glossary / KB Articles / Semantic Models / Ontologies / Mappings 页面**；
+   - `docs/open-api/` 提供全套标准 REST OpenAPI 规范；官方 `client-python`（`v2.0.0`）已覆盖 Catalog / Domain / Semantic Model / Ontology，但**尚未封装 Glossary（`terms`）与 KB Articles（`kb-articles`）**。
+2. **内部元数据库表结构（`schema-2.0.0`）**：
+   - **完整关系化拆表**：物理目录（`metalake_meta` / `catalog_meta` / `schema_meta` / `table_meta` / `table_column_version_info`）、业务域（`domain_meta` / `domain_rel` / `domain_member_rel`，物理表经 `backing_tag` 走 `tag_relation_meta` 自动继承）、业务术语（`glossary_term_meta` / `glossary_term_revision_*` / `glossary_term_synonym` 含规范化 `synonym_key` 索引 / `glossary_term_rel` / `glossary_term_binding`）、知识库文章（`kb_article_meta` / `kb_article_relation_meta`）；
+   - **混合块存储（Semantic Model）**：`semantic_model_version_info` 将 `datasets`/`relationships`/`metrics`/`ai_context`/`custom_extensions` 按块存为 JSON CLOB，同时抽了 `semantic_model_metric_meta`（稳定 `metric_id` 供术语绑定）与 `semantic_model_source_rel`（反查物理表依赖）；
+   - **整文档 JSON 存储（Ontology & Mapping）**：`ontology_version_info.definition` 与 `ontology_mapping_version_info.definition` 直接将整份 Ossie 定义存为单条 `MEDIUMTEXT` JSON，未拆对象/属性/关系表；仅在 `ontology_mapping_meta` 冗余索引 `ontology_id` 以支持反查与 `409` 删除拦截。
+3. **三文档分离与归属分层**：
    - `Ontology` 放在 Metalake 级（全湖共享、独立鉴权对象 `ONTOLOGY`），不含物理表名；
    - `SemanticModel` 放在 `catalog.schema` 级，承载数据集、关系与指标；
-   - `OntologyMapping` 作为 `SemanticModel` 的子对象，用稳定 ID 引用 Ontology（导出时回填当前名称，避免改名断链）。
-2. **上游 Pin 与版本错位现实（重要！）**：
+   - `OntologyMapping` 作为 `SemanticModel` 的子对象，用稳定 ID 引用 Ontology（导出时回填当前名称，避免改名断链）；
+   - 实测校验：`0.3.0.dev0` 的 `link_mappings` 严格校验关系元数深度——二元关系必须两层嵌套（第 1 层 `object_mapping` 映射主体，第 2 层 `children[]` 声明 `relationship` 与客体映射）。
+4. **上游 Pin 与版本错位现实（重要！）**：
    - **Ontology & Mapping** 固定在上游 `3719487`（2026-11-20，`0.3.0.dev0`），支持 YAML/JSON 导入导出；Ontology 的平台扩展写入 `annotations.gravitino_properties`，Mapping 的平台扩展写入 `nonportable_extensions` 的 `GRAVITINO_PROPERTIES` 条目；
    - **Semantic Model** 在 `v2.0.0` 中仍停留在 `1ea545c`（2026-10-04，`0.2.0.dev0`），扩展字段名为 `custom_extensions`（尚未升级为 `0.3.0.dev0` 的 `nonportable_extensions`）；
    - 两者均把导入文档的 `version` 存入 `ossie-version` 属性，**导入时只校验非空字符串，不硬拒绝临近开发版本**。
-3. **存储与更新模式**：
-   - 内部把文档转存为结构化实体（而非原样存 YAML），但修改接口 `alter_ontology` 仅支持 `rename`、`updateComment`、`setProperty`、`removeProperty` 和**整份覆盖的 `replaceDefinition`**；
+5. **存储与更新模式**：
+   - 修改接口 `alter_ontology` 仅支持 `rename`、`updateComment`、`setProperty`、`removeProperty` 和**整份覆盖的 `replaceDefinition`**；
    - 显式拒绝导入旧版内嵌 `ontology_mappings`（因内嵌模型不指定目标 `catalog.schema` 且上游已弃用）。
-4. **MCP Server 现状**：
-   - `v2.0.0` 已内置 `domain`、`glossary`、`kb_article`、`semantic_model`、`ontology` 等 MCP 工具，支持按对象类型 Tag 过滤及调用审计；
-   - 工具形态偏**元数据 CRUD**（包含直接 `create`/`alter`/`drop`），缺少面向问数 Agent 的跨空间语义全文检索、实体 1–2 跳子图聚合、实体实例查询与“发现口径争议 → 回流审阅”的反馈机制。
+6. **MCP Server 现状**：
+   - 实测 `apache/gravitino-mcp-server:2.0.0` 共暴露 **102 个工具**（覆盖 `domain`、`glossary`、`kb_article`、`semantic_model`、`ontology` 等），支持按对象类型 Tag 过滤及调用审计；
+   - 工具形态偏**元数据 CRUD**（包含直接 `create`/`alter`/`drop`，且 `--include-tool-tags` 无法产生纯只读工具集），缺少面向问数 Agent 的跨空间语义全文检索、实体 1–2 跳子图聚合、实体实例查询与“发现口径争议 → 回流审阅”的反馈机制。
 
 ### 2.3 Gravitino 2.0.0 明确不做的范围（与 OntoFoundry 互补边界）
 
@@ -115,10 +126,26 @@ flowchart TB
     DA -.->|"5. submit_feedback 口径纠偏回流"| OF_CORE
 ```
 
-### 3.2 两条部署模式（零破坏现有用户）
+### 3.2 整合方式选型：应用级整合 + 薄 REST 客户端
 
-1. **Standalone 独立模式（默认）**：不依赖 Gravitino，沿用现有 MySQL / PostgreSQL / Doris 只读连接、本地/SSO 登录、离线单包部署和 MCP 网关；同时获得全新的 Apache Ossie `0.3.0.dev0` 三文档（JSON/YAML）导入导出能力。
-2. **Gravitino 企业模式（可选开启）**：空间绑定 Gravitino Metalake 后，打通“Catalog/Glossary/KB 输入同步 → OntoFoundry 建模审阅发布 → Ossie 三文档推送 Gravitino → 统一语义网关给 DataAgent 消费”的完整企业链路。
+| 整合方式 | 做法 | 评估 | 结论 |
+|---|---|---|---|
+| **代码级整合** | Fork Gravitino 源码改造或尝试合库开发 | Java 17 (Gradle/Jetty/MyBatis) 与 Python 3.13 (FastAPI) 异构；Gravitino 演进极快（1.3 → 2.0 逾 1,300 commits），Fork 维护与跟进升级成本不可控 | **否决** |
+| **纯官方 Python SDK** | 直接依赖 `apache-gravitino` Python 包封装全部交互 | `v2.0.0` `client-python` 缺少 Business Glossary 与 KB Articles 封装；同步客户端与 FastAPI 异步栈及逐请求 OAuth Token 透传不契合 | **不单靠** |
+| **应用级整合 + 薄 REST 客户端** | 官方 `apache/gravitino:2.0.0` 镜像零修改源码随 Compose/K8s 编排部署；OntoFoundry 后端通过 `integrations/gravitino/` 薄 `httpx` 异步客户端直调 Gravitino OpenAPI REST | 零侵入上游源码、随时平滑升级镜像；一套薄客户端覆盖全部 8 类接口（含 Glossary / KB / Ossie YAML）；天然支持逐请求透传调用者 OAuth/Bearer 凭据；前端统一收口在 OntoFoundry（React + Ant Design 5） | **采用** |
+
+### 3.3 职责大减法：基于 Gravitino 2.0 的产品瘦身路线
+
+鉴于实测单容器 `apache/gravitino:2.0.0` 仅占约 **482 MB** 内存（可直接编排进 `compose.yaml`），且 Gravitino 2.0 已完整实现物理 Catalog、Domains、Business Glossary、KB Articles 的关系化存储与治理，OntoFoundry 可以借此做彻底的**职责瘦身**，不再重复造轮子：
+
+| 能力模块 | 传统自建方式 | 瘦身后分工（以 Gravitino 2.0 为标配底座） | 需确认的取舍 |
+|---|---|---|---|
+| **业务术语（Glossary）& 业务域（Domains）** | 零散存在对象/指标 `synonyms` 或待自建 | **全交 Gravitino 存储与治理**；OntoFoundry 仅提供薄前端浏览/维护透传界面，不自建存储表 | 已明确不自建 |
+| **数据源连接 & 表结构同步** | 自建多库连接池、密码托管、方言表扫描器与表管理页 | **交由 Gravitino Catalog 统一托管**；OntoFoundry 不再重复维护库表连接与同步器（见 `GS-10`） | `GS-10`（是否收敛/淘汰 Standalone 直连模式）<br/>`GS-11`（指标预览与直查实例归属下游查询平台） |
+| **文档库 & 建模材料上传** | 自建 `material_store` 本地文件存储与独立文档管理页 | **存储层交给 Gravitino KB Articles，保留极薄上传入口**：因 Gravitino 2.0 无 KB 上传 UI，建模对话保留“上传 Markdown → 直写 Gravitino `kb-articles`”入口，证据改为引用 `(kb_article_name, revision, line_range)`；外部 Ossie 文件保持一次性导入弹窗（见 `GS-12`） | `GS-12`（砍本地文档库，上传直写 Gravitino KB） |
+| **OntoFoundry 核心聚焦** | 全栈大而全 | 专注 Gravitino 明确不做的 3 件事：**① AI + 可视化本体建模工作台**（图谱、会话草稿、修改清单、级联撤销、三方合并）；**② Ossie 编译器与 Gravitino 发布同步**；**③ 面向 DataAgent 的统一语义 MCP 网关与反馈闭环** | 核心护城河不变 |
+
+> 在 `GS-10` 评审拍板前，设计同时保留 **Gravitino 标配瘦身模式（推荐目标）** 与 **Standalone 过渡兼容** 的演进路径：P1（新版 Ossie 三文档适配）完全独立无前置阻塞；P2 按 `GS-10`–`GS-12` 决定执行对应瘦身或双模式交付。
 
 ---
 
@@ -283,6 +310,9 @@ Gravitino `v2.0.0` 原生 MCP 面向元数据管理，存在四个面向问数 A
 | **GS-07** | Gravitino `409` 破坏性变更拦截策略 | 销售团队删除了被客服团队 `support_mapping` 引用的 `Customer` 概念 | **推荐**：同步预检和服务端推送遇到外部 Mapping 依赖时**严格阻断**，清晰列出受影响的外部 Mapping 标识与两步迁移指引，**绝不提供自动强删外部团队 Mapping 的开关** | 待评审 |
 | **GS-08** | Ossie `0.3.0.dev0` 与 Gravitino `2.0.0` Semantic Model (`0.2.0.dev0`) 版本错位处理 | 同一份「星港销售」发布版本，既要给标准 Ossie `0.3` 工具用，又要一键导入 Gravitino `2.0.0` | **推荐**：适配器默认提供标准 `ossie-0.3` 三文档导出，同时内置 `gravitino-2.0` 兼容 Profile（Ontology/Mapping 用 `0.3.0.dev0`，Semantic Model 用 `0.2.0.dev0` `custom_extensions` + 三段式 `source`）；向 Gravitino 2.0 推送时自动使用该 Profile | 待评审 |
 | **GS-09** | DataAgent 问数消费入口形态 | DataAgent 既要查 OntoFoundry 的本体/指标/动作/文档事实，又要看 Gravitino 里的 Glossary 术语和 KB Articles | **推荐**：分两步走——P2 阶段允许双 MCP 并存做试点联调；P3 阶段收敛为 **OntoFoundry 统一语义 MCP 网关（`/api/v1/mcp`）作为 DataAgent 唯一语义入口**，由网关聚合 Gravitino 只读术语/KB 并透传权限，严禁问数 Agent 持有 Gravitino 写权限 | 待评审 |
+| **GS-10** | 部署底座与数据源连接/表同步瘦身 | 空间「星港销售」需接入 3 张业务表：方案 A 随 `compose.yaml` 标配 Gravitino 2.0（实测 ~482 MB 内存），表/列统一从 Gravitino Catalog 读取，逐步砍掉 OntoFoundry 自建的多库连接与表同步；方案 B 长期双轨维护 Standalone 直连库 + Gravitino 同步两套表来源 | **推荐（若目标均带 Gravitino）**：选择方案 A，把 Gravitino 2.0 作为默认标配底座并收敛掉 OntoFoundry 重复的连接池与表扫描器；若仍有无湖仓单包离线交付诉求，则先走方案 B 过渡 | 待评审 |
+| **GS-11** | 砍掉直连业务库后，“指标在线预览 / 数据库实例直查”的归属 | 业务人员在「星港销售」建好“净销售额”指标后想试跑一条 SQL 看结果，或通过 `resolve_entity` 查业务库里的客户行 | **推荐**：OntoFoundry 专注纯语义建模与供给，**在线试跑 SQL 与实例取数统一交由 DataAgent 下游查询平台执行**（不让 OntoFoundry 托管业务库密码与直连查询）；如确需保留平台内试跑，再评估通过 Gravitino Credential Vending 按需取只读凭据 | 待评审 |
+| **GS-12** | 业务术语、知识库与建模文档上传瘦身 | 业务方拿到《2026 渠道返利政策.md》想在建模对话中喂给 AI 抽取本体；同时企业已有大量口径说明与业务术语 | **推荐**：**业务术语（Glossary）与知识库（KB Articles）存储完全交给 Gravitino 2.0**；OntoFoundry 砍掉自建的本地 `material_store` 文档库与独立文档管理表，但因 Gravitino 2.0 暂无 KB Web UI，**在建模对话保留极薄上传入口，将上传的 Markdown 直接写入 Gravitino `kb-articles`**，证据改为引用 `(kb_article_name, revision, line_range)`；外部 Ossie 导入保持一次性弹窗，不进 KB | 待评审 |
 
 ---
 
@@ -293,7 +323,7 @@ Gravitino `v2.0.0` 原生 MCP 面向元数据管理，存在四个面向问数 A
 - **不以 Gravitino 替换 OntoFoundry 的 `core-1` 内部存储与建模管线**：保留元素级稳定 UUID、独立会话草稿、未发布修改清单与级联撤销、三方合并和本地完整性检查。
 - **不在 OntoFoundry 内实现湖仓表治理功能**：不做 Iceberg 压缩/快照清理、不做 Catalog DDL 变更、不做行列级 SQL 改写执行引擎。
 - **不做通用双向自动合并同步（Gravitino 改了 Ontology 自动合回 OntoFoundry）**：在启用 Gravitino 推送的空间内，明确 **OntoFoundry 为本 Ontology 的唯一写入源（Authoring Source of Truth）**；若有人在 Gravitino 侧手工绕过修改，同步时通过比对上次同步摘要/Revision 检测漂移并提示管理员显式“重新导入或覆盖”，不自动静默覆盖。
-- **不强制所有部署依赖 Gravitino**：Standalone 模式保持现有轻量部署（FastAPI + React + PostgreSQL）和离线安装包流程，零额外依赖。
+- **不 Fork 或修改 Gravitino Java 服务端源码**：坚持应用级整合，通过标准 REST API 与官方容器镜像对接；仅在未来确有强拦截外部直写诉求时再单独评估官方 `PublicationPolicy` Java 插件扩展点。
 
 ### 9.2 主要风险与缓解
 
