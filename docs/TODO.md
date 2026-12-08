@@ -90,7 +90,7 @@
 
 ## 以 Apache Gravitino 为语义底座
 
-用户 2026-12-07 决定：表结构、材料和已发布语义交给 Apache Gravitino 2.0，OntoFoundry 只做界面和建模流程；Gravitino 为必需组件，不迁移已有空间。设计：[以 Apache Gravitino 为语义底座](design/2026-12-08-gravitino-unified-semantic-layer.md)；计划：[实施计划](plans/2026-12-08-gravitino-unified-semantic-layer-plan.md)。原 [Ossie 上游结构跟进](plans/2026-10-20-ossie-upstream-alignment-todo.md) 由此取代。
+用户 2026-12-07 决定：表结构、材料和已发布语义交给 Apache Gravitino 2.0，OntoFoundry 只做界面和建模流程；Gravitino 为必需组件，不迁移已有空间。用户 2026-12-08 确认 GV-04～GV-11：平台不连业务库，看表走 Gravitino；术语和文章在 OntoFoundry 查看和编辑；去掉 SQL 数据集；保留核心模型加 Ossie 0.3 转换器。设计：[以 Apache Gravitino 为语义底座](design/2026-12-08-gravitino-unified-semantic-layer.md)；计划：[实施计划](plans/2026-12-08-gravitino-unified-semantic-layer-plan.md)。原 [Ossie 上游结构跟进](plans/2026-10-20-ossie-upstream-alignment-todo.md) 由此取代。
 
 ## 本体 MCP
 

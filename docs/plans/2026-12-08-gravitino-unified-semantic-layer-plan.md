@@ -1,13 +1,13 @@
 # 以 Apache Gravitino 为语义底座：实施计划
 
-日期：2026-12-08。设计见[以 Apache Gravitino 为语义底座](../design/2026-12-08-gravitino-unified-semantic-layer.md)。开工前提：GV-04～GV-11 已确认。
+日期：2026-12-08。设计见[以 Apache Gravitino 为语义底座](../design/2026-12-08-gravitino-unified-semantic-layer.md)。GV-01～GV-11 已全部确认。
 
 按依赖顺序分四个 PR。每个 PR 合并后主干都能部署：前两个 PR 先接上 Gravitino 读取，再删旧代码。
 
 | PR | 内容 | 依赖 |
 |---|---|---|
 | 1 | 部署与客户端 | — |
-| 2 | 表和材料改从 Gravitino 读写，删除连接、表同步、材料库、按业务库取数 | 1 |
+| 2 | 表和材料改从 Gravitino 读写，表页、术语与文章页，删除连接、表同步、材料库、按业务库取数、SQL 数据集 | 1 |
 | 3 | Ossie 0.3 编译器（导入、导出共用），删除 0.2 | — |
 | 4 | 发布推送 | 1、3 |
 
@@ -23,15 +23,16 @@ PR 3 可以和 PR 1、2 并行开发，但要在 PR 2 定下数据集来源和�
 - 新增 `apps/api/src/ontofoundry_api/integrations/gravitino/client.py`：基于 `httpx` 的薄客户端，只实现用到的接口：
   - 列 Catalog、Schema、表；读表；
   - 知识库文章的建、读、搜；
+  - 术语的建、读、改、删、检索、修订和绑定；Domain 的建和读；
   - 本体、语义模型、映射的导入、读取、替换。
   Gravitino 返回的错误码映射为 `ServiceError` 子类，`OntologyInUseException` 单独成类并带上映射名和路径。
 - 部署配置：Gravitino 地址和服务账号。
-- 空间设置增加 Metalake、Catalog 范围、语义模型所在的 `catalog.schema` 和材料 Domain（Alembic 迁移）。不配置时，建模页提示先配置。
+- 空间设置增加 Metalake、Catalog 范围、语义模型所在的 `catalog.schema` 和本空间 Domain（Alembic 迁移；保存时 Domain 不存在则创建）。不配置时，建模页提示先配置。
 - 测试：客户端用录制的响应做单测；另加一个集成测试，起真实的 `apache/gravitino:2.0.0` 和临时 Postgres，在 CI 中可选执行。
 
 ## PR 2：表和材料走 Gravitino，删除旧数据链路
 
-- 数据集来源改为 `catalog_name` + `schema_name` + `table_name`，去掉 `connection_id`。核心模型、契约 JSON Schema、Pydantic 和前端类型同步修改。
+- 数据集来源改为 `catalog_name` + `schema_name` + `table_name`，去掉 `connection_id` 和 `source_kind: query`（GV-09）。核心模型、契约 JSON Schema、Pydantic 和前端类型同步修改；建模 MCP 写入 SQL 来源时报错，提示先落成表。
 - `list_tables`、`describe_tables`、写入检查（列是否存在、类型）改读 Gravitino 表接口，按空间做短时缓存。
 - 表结构变化影响改为对比 Gravitino 当前表结构与已发布版本引用的列，删除元数据快照表。
 - 材料：
@@ -39,12 +40,15 @@ PR 3 可以和 PR 1、2 并行开发，但要在 PR 2 定下数据集来源和�
   - 列表和检索带 `domain` 过滤（检索参数 `q`）；按名读取时先检查文章属于本空间 Domain；
   - 证据定位增加 `revision_token`，文章改过后，证据旁提示“原文已更新”；
   - 正文超过 1 MiB 时拒绝上传，提示拆分；
-  - 材料页改为列出本空间的知识库文章。
+  - `read_material` 同时能列出和读取本空间术语（按名称、同义词匹配），证据记录术语名和 `version`。
+- 界面（设计 §9）：
+  - 「表」页：Catalog → Schema → 表 → 列，含类型、注释、主键、统计、引用它的数据集、列上绑定的术语，以及「在 Gravitino 中打开」链接（先核实 2.0.0 Web 界面的跳转路径）；
+  - 「术语与文章」页替换「材料」页：术语的列表、详情、新建、编辑、状态、上下位和相关术语、绑定到表或列、修订历史、删除；文章的列表、检索、正文、新建、上传、编辑、删除。
 - 删除：
   - 连接管理（后端与页面）、连接池、表同步、本地材料库；
   - 表数据预览、指标试跑；
   - `instance_plan.py`、`source_rows.py`，以及 `get_object` / `resolve_entity` 和实例邻域（`instance_query.py:242-261`）的取数分支；
-  - 数据集 SQL 探测与预览（`dataset_validation.py:25-75`）；
+  - SQL 数据集及其探测与预览（`dataset_validation.py:25-75`）；
   - 证据校验（`materials_lookup.py`）、原生包导出（`exports.py:163`）、导入记录（`imports.py:215`）改为读取知识库文章，删除材料外键（`db_models.py:231,339`）；
   - 相应表的 Alembic 迁移（按 GV-03 不迁移数据）。
 - 同步更新：
@@ -58,7 +62,6 @@ PR 3 可以和 PR 1、2 并行开发，但要在 PR 2 定下数据集来源和�
 - 核心模型与 Ossie 0.3 的双向转换：
   - 导出用设计 §4.1 的对应关系，沿用现有转换规则（`exporter.py`、`export_metrics.py`）；字段 `datatype` 由列类型推导，快照列输出为时间维度（设计 §12）。中文显示名和 UUID 写进 `annotations.gravitino_properties` / `nonportable_extensions`；动作、文档实例、表达不了的规则写进转换报告。
   - 导入读三文档（JSON 或 YAML，ZIP 或多文件），按 `ontology_ref`、`semantic_model_ref` 解析，缺依赖的写进报告。
-- SQL 数据集不进语义模型，写进转换报告（GV-09）。
 - 语义模型按 Gravitino 2.0.0 接受的写法输出 `custom_extensions`，本体和映射用 `nonportable_extensions`（设计 §2）。
 - 输出两种序列化：
   - 交换文件用 Ossie YAML；
@@ -78,7 +81,8 @@ PR 3 可以和 PR 1、2 并行开发，但要在 PR 2 定下数据集来源和�
 - 第 3 步收到外部映射的 409 时，改写“旧版 ∪ 新版”，并记录被阻挡的删除。
 - 新增 `gravitino_sync_state`（每个空间一行）。问数 MCP 改读最近一个已同步版本（GV-10）。
 - 读回时，Gravitino 中的本体与上次推送摘要不一致：暂停推送，版本页提示外部修改，空间管理员确认后覆盖（GV-08）。
-- 发布预览列出“推送到 Gravitino 时会丢失的语义”和未推送的 SQL 数据集。
+- 发布预览列出“推送到 Gravitino 时会丢失的语义”。
+- 术语与指标的绑定（设计 §9.2）：已同步版本上可绑定；验证替换语义模型后绑定是否保留，不保留则推送后按指标名重新绑定。
 - 测试（集成测试，真实 Gravitino）：
   - 首次推送；
   - 增加概念；
@@ -86,10 +90,11 @@ PR 3 可以和 PR 1、2 并行开发，但要在 PR 2 定下数据集来源和�
   - 标识方式变更；
   - 删除外部映射引用的关系：本体停在“旧版 ∪ 新版”，记录被阻挡的删除；
   - 写入成功但响应丢失后重试：读回后跳过，不重复写；
-  - V7 推送期间发布 V8：只推 V8。
+  - V7 推送期间发布 V8：只推 V8；
+  - 已绑定术语的指标在重新推送后仍带着术语。
 
 ## 验收
 
-1. 全新安装的离线包能起来，空间设置里能选中 Gravitino Catalog。
-2. 用全流程脚本 `scripts/e2e/run_fullflow.py` 跑一遍（改成从 Gravitino 读表、材料写进知识库）。建模结束后发布，Gravitino 里能看到本体、语义模型和映射；问数仍然能答对。
+1. 全新安装的离线包能起来，空间设置里能选中 Gravitino Catalog；「表」页能看到表和列，能跳到 Gravitino。
+2. 在「术语与文章」页录入术语「净销售额」并绑定到列，再用全流程脚本 `scripts/e2e/run_fullflow.py` 跑一遍（改成从 Gravitino 读表、材料写进知识库），建模 Agent 能读到该术语。建模结束后发布，Gravitino 里能看到本体、语义模型和映射；问数仍然能答对。
 3. 在 Gravitino 中建一个引用本空间本体的外部映射，再发布一个删除该概念的版本：版本页显示被阻挡的删除和外部映射名，问数不受影响。
