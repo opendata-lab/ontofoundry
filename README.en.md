@@ -120,13 +120,17 @@ make web-dev     # Second terminal, Frontend :5174
 
 #### Offline / Air-Gapped Package
 
-Download a package and its `.sha256` from [GitHub Releases](https://github.com/opendata-lab/ontofoundry/releases), or build locally with `./scripts/create-offline-package.sh`. The commands below use `ontofoundry-offline-latest.tar.gz` from [`latest`](https://github.com/opendata-lab/ontofoundry/releases/tag/latest) (newest main build); versioned releases name it `ontofoundry-offline.tar.gz`:
+Download `ontofoundry-offline.tar.gz` and its `.sha256` from the latest stable `v*` release on [GitHub Releases](https://github.com/opendata-lab/ontofoundry/releases/latest), or build locally with `./scripts/create-offline-package.sh`:
 
 ```sh
-shasum -a 256 -c ontofoundry-offline-latest.tar.gz.sha256
-tar -xzf ontofoundry-offline-latest.tar.gz && cd offline
+shasum -a 256 -c ontofoundry-offline.tar.gz.sha256
+tar -xzf ontofoundry-offline.tar.gz && cd offline
 cp .env.example .env && ./install.sh
 ```
+
+Release channels:
+- **Stable (recommended)**: `v*` releases (GitHub `Latest`, asset `ontofoundry-offline.tar.gz`) and Docker image tags `X.Y.Z`, `X.Y`, and `latest`.
+- **Main pre-release (testing)**: [`nightly`](https://github.com/opendata-lab/ontofoundry/releases/tag/nightly) pre-release (rolling build from `main`, asset `ontofoundry-offline-nightly.tar.gz`) and Docker image tag `main`.
 
 #### Production Guardrails
 

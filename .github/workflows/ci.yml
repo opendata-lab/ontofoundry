@@ -110,14 +110,13 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ${{ secrets.DOCKER_USERNAME }}/${{ matrix.image.name }}
-          # latest 跟随 main；正式版本标签不覆盖这个滚动入口。
-          flavor: latest=false
+          # Stable v* semver tags receive latest (plus X.Y.Z and X.Y); main pushes only publish main and sha tags.
+          flavor: latest=auto
           tags: |
             type=ref,event=branch
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha,format=short
-            type=raw,value=latest,enable={{is_default_branch}}
 
       - uses: docker/login-action@v3
         if: steps.gate.outputs.publish == 'true'
@@ -219,23 +218,27 @@ jobs:
           cd "$RUNNER_TEMP"
           sha256sum ontofoundry-offline.tar.gz > ontofoundry-offline.tar.gz.sha256
 
-      # Release 附件不占 Actions artifact 额度；新包先发布到长期下载入口。
-      - name: Publish latest package
+      # Release assets do not count against Actions artifact quota; publish the rolling main pre-release first.
+      - name: Publish nightly package
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
           DOCKER_NAMESPACE: ${{ secrets.DOCKER_USERNAME }}
-        run: ./scripts/publish-latest-release.sh "$RUNNER_TEMP/ontofoundry-offline.tar.gz"
+        run: ./scripts/publish-nightly-release.sh "$RUNNER_TEMP/ontofoundry-offline.tar.gz"
 
       - name: Publish the release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
-            || gh release create "$GITHUB_REF_NAME" \
-                 --title "$GITHUB_REF_NAME" \
-                 --generate-notes
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release edit "$GITHUB_REF_NAME" --latest
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              --title "$GITHUB_REF_NAME" \
+              --generate-notes \
+              --latest
+          fi
           gh release upload "$GITHUB_REF_NAME" \
             "$RUNNER_TEMP/ontofoundry-offline.tar.gz" \
             "$RUNNER_TEMP/ontofoundry-offline.tar.gz.sha256" --clobber

@@ -120,13 +120,17 @@ make web-dev     # 另开终端，前端 :5174
 
 #### 离线安装包（无外网环境）
 
-从 [GitHub Releases](https://github.com/opendata-lab/ontofoundry/releases) 下载安装包及对应的 `.sha256`，或本地执行 `./scripts/create-offline-package.sh` 打包后安装。以下以 [`latest`](https://github.com/opendata-lab/ontofoundry/releases/tag/latest)（main 最新构建）的 `ontofoundry-offline-latest.tar.gz` 为例，固定版本的包名为 `ontofoundry-offline.tar.gz`：
+从 [GitHub Releases](https://github.com/opendata-lab/ontofoundry/releases/latest) 的最新稳定版（`Latest`，`v*`）下载 `ontofoundry-offline.tar.gz` 及对应的 `.sha256`，或本地执行 `./scripts/create-offline-package.sh` 打包后安装：
 
 ```sh
-shasum -a 256 -c ontofoundry-offline-latest.tar.gz.sha256
-tar -xzf ontofoundry-offline-latest.tar.gz && cd offline
+shasum -a 256 -c ontofoundry-offline.tar.gz.sha256
+tar -xzf ontofoundry-offline.tar.gz && cd offline
 cp .env.example .env && ./install.sh
 ```
+
+发布渠道：
+- **稳定版（推荐）**：`v*` Release（GitHub `Latest`，离线包 `ontofoundry-offline.tar.gz`）与 Docker 镜像标签 `X.Y.Z`、`X.Y`、`latest`。
+- **主干预发布（测试用）**：[`nightly`](https://github.com/opendata-lab/ontofoundry/releases/tag/nightly) Pre-release（基于 `main` 滚动构建，离线包 `ontofoundry-offline-nightly.tar.gz`）与 Docker 镜像标签 `main`。
 
 #### 生产部署要点
 
