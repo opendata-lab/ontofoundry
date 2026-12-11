@@ -88,7 +88,9 @@
 
 现状：有表的实体、属性、映射由 `entities.json` 加 `expand_tables.py` 生成（场景 B 中占 91% 的提案）；查询数据集、指标、规则、特殊关系仍手写提案 JSON，只占 9% 的提案，却占约 30% 的输出，修错和反查 client_ref 又用了 10 个回合。要做：把这部分改为命令或紧凑写法生成，提交前用工作包里的契约、上下文、表清单和材料清单做本地预检（同源，不复制规则）；示例改为按需的 `--help`。先做小步（扩展 `expand_tables.py`、`prepare_result.py` 提交前预检），在场景 B 上对比后再决定是否统一成完整命令行。来源：用户 2026-11-18；可行性评估见 `~/.agents/handoffs/2026-11-18-gemini-modeling-cli/`（不入库），依据 `docs/design/2026-11-18-large-material-modeling.md` §5.1 的运行数据。2026-11-19～20 内网复测（同设计 §7）：模型服务每回合 63–109 秒，40 分钟单轮只够约 22–38 回合，而抽取在本地需约 35 回合；压低回合数是内网能一轮跑完的前提。
 
-已有的专项待办：[Ossie 上游结构跟进](plans/2026-10-20-ossie-upstream-alignment-todo.md)。
+## 以 Apache Gravitino 为语义底座
+
+用户 2026-12-07 决定：表结构、材料和已发布语义交给 Apache Gravitino 2.0，OntoFoundry 只做界面和建模流程；Gravitino 为必需组件，不迁移已有空间。用户 2026-12-08 确认 GV-04～GV-11：平台不连业务库，看表走 Gravitino；术语和文章在 OntoFoundry 查看和编辑；去掉 SQL 数据集；保留核心模型加 Ossie 0.3 转换器。设计：[以 Apache Gravitino 为语义底座](design/2026-12-08-gravitino-unified-semantic-layer.md)；计划：[实施计划](plans/2026-12-08-gravitino-unified-semantic-layer-plan.md)。原 [Ossie 上游结构跟进](plans/2026-10-20-ossie-upstream-alignment-todo.md) 由此取代。
 
 ## 本体 MCP
 
