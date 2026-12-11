@@ -130,7 +130,8 @@ def _create_legacy_sqlite_schema(conn) -> None:
         );
         CREATE TABLE workspaces (
             id VARCHAR(36) PRIMARY KEY,
-            slug VARCHAR(120) NOT NULL
+            slug VARCHAR(120) NOT NULL,
+            name VARCHAR(120) NOT NULL
         );
         CREATE TABLE materials (
             id VARCHAR(36) PRIMARY KEY,
@@ -320,7 +321,7 @@ def _seed_base_rows(conn) -> None:
         conn,
         """
         INSERT INTO users (id, username) VALUES ('u-1', 'fictional_user');
-        INSERT INTO workspaces (id, slug) VALUES ('ws-1', 'fictional-space');
+        INSERT INTO workspaces (id, slug, name) VALUES ('ws-1', 'fictional-space', '虚构空间');
         INSERT INTO materials (id, workspace_id) VALUES ('mat-1', 'ws-1');
         """,
     )
@@ -444,6 +445,10 @@ def test_cleanup_migration_refuses_pending_proposal_batches_and_preserves_state(
         assert "待审提案批次" in message
         assert "拒绝升级" in message
         assert "sess-active" in message
+        assert "空间「虚构空间」会话「虚构活跃会话」" in message
+        assert "创建人 fictional_user" in message
+        assert "1 条待审" in message
+        assert "虚构废弃会话" not in message
 
         inspector = sa.inspect(conn)
         tables = set(inspector.get_table_names())
@@ -644,6 +649,7 @@ def test_postgres_cleanup_migration_guard_and_upgrade(postgres_cutover_database)
     combined = blocked.stdout + blocked.stderr
     assert "待审提案批次" in combined
     assert "pg-sess" in combined
+    assert "空间「虚构升级空间」会话「虚构升级会话」" in combined
 
     with engine.begin() as conn:
         assert (

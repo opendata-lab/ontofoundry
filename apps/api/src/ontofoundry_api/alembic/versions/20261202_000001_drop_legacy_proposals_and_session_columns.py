@@ -52,28 +52,40 @@ def _assert_no_pending_proposal_batches(bind) -> None:
     rows = bind.execute(
         sa.text(
             """
-            SELECT pi.workspace_id, pi.session_id, pi.batch_id, COUNT(*) AS pending_count
+            SELECT w.name AS workspace_name, ms.id AS session_id, ms.title AS session_title,
+                   u.username AS creator, COUNT(DISTINCT pi.batch_id) AS batch_count,
+                   COUNT(*) AS pending_count
             FROM proposal_items pi
             JOIN modeling_sessions ms
               ON ms.workspace_id = pi.workspace_id AND ms.id = pi.session_id
+            LEFT JOIN workspaces w ON w.id = pi.workspace_id
+            LEFT JOIN users u ON u.id = ms.created_by
             WHERE pi.status = 'pending'
               AND ms.abandoned_at IS NULL
-            GROUP BY pi.workspace_id, pi.session_id, pi.batch_id
-            ORDER BY pi.workspace_id, pi.session_id, pi.batch_id
+            GROUP BY w.name, ms.id, ms.title, u.username
+            ORDER BY w.name, ms.title, ms.id
             """
         )
     ).mappings().all()
     if not rows:
         return
-    batch_count = len(rows)
+    batch_count = sum(int(row["batch_count"]) for row in rows)
     item_count = sum(int(row["pending_count"]) for row in rows)
-    sessions = sorted({str(row["session_id"]) for row in rows})
-    preview = ", ".join(sessions[:5])
-    suffix = f" 等 {len(sessions)} 个会话" if len(sessions) > 5 else ""
+    lines = [
+        f"  - 空间「{row['workspace_name'] or '?'}」会话「{row['session_title'] or '?'}」"
+        f"（创建人 {row['creator'] or '?'}，{row['pending_count']} 条待审，会话 id {row['session_id']}）"
+        for row in rows[:20]
+    ]
+    if len(rows) > 20:
+        lines.append(f"  - 另有 {len(rows) - 20} 个会话未列出")
     raise RuntimeError(
-        f"存在 {batch_count} 个待审提案批次（共 {item_count} 条待审提案，涉及会话：{preview}{suffix}），"
-        "已拒绝升级。请先在旧版本中接受或拒绝所有待审提案（并建议发布已接受的修改），"
-        "确认无待审批次后再重新执行升级。"
+        f"存在 {batch_count} 个待审提案批次（共 {item_count} 条待审提案），已拒绝升级。"
+        "新版本不再有提案审批，升级会删除所有提案。涉及的会话：\n"
+        + "\n".join(lines)
+        + "\n处理方式二选一，之后重新执行升级：\n"
+        "  1. 需要保留的：用旧版本打开这些会话，接受或拒绝全部待审提案，并发布已接受的修改；\n"
+        "  2. 都不需要的：在数据库执行 "
+        "UPDATE proposal_items SET status = 'rejected' WHERE status = 'pending'。"
     )
 
 
