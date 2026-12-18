@@ -65,10 +65,11 @@ export const SemanticView = memo(function SemanticView({
   const resources = useMemo(() => semanticResources(graph, model), [graph, model]);
   const canvas = useMemo(() => semanticCanvas(graph, resources), [graph, resources]);
   const selection = resources.find((r) => r.id === selected);
-  const graphSelection: SelectedGraphItem | undefined =
-    selection?.kind === "relation"
-      ? { category: "edge", item: canvas.edges.find((e) => (e.link_type_id ?? e.id) === selection.id)! }
-      : (selection?.selection ?? null);
+  // Inheritance has no standalone resource in the explorer.
+  const inheritance = canvas.edges.find((edge) => edge.kind === "extends" && edge.id === selected);
+  const graphSelection: SelectedGraphItem = inheritance
+    ? { category: "edge", item: inheritance }
+    : (selection?.selection ?? null);
   useEffect(() => {
     const escape = (event: KeyboardEvent) => {
       if (!active || event.key !== "Escape" || document.querySelector(".ant-modal-wrap")) return;
@@ -99,6 +100,7 @@ export const SemanticView = memo(function SemanticView({
   };
   const graphSelect = (item: SelectedGraphItem) => {
     if (!item) return setSelected(null);
+    if (item.category === "edge" && item.item.kind === "extends") return setSelected(item.item.id);
     const id = item.category === "edge" ? (item.item.link_type_id ?? item.item.id) : item.item.id;
     const resource = resources.find((r) => r.id === id);
     if (resource) {
@@ -303,7 +305,7 @@ export const SemanticView = memo(function SemanticView({
           <>
             <OntologyGraph
               graph={canvas}
-              query=""
+              query={query}
               selection={graphSelection}
               viewportKey={collapsed}
               semantic

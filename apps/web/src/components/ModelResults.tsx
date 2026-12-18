@@ -202,7 +202,9 @@ export function ModelResults({
     (r) => !normalized || [r.name, r.technical, r.description].join(" ").toLowerCase().includes(normalized),
   );
   const count = (k: TargetKind) => (draft ? rowsOf(draft, k).length : 0);
-  const graph = draft ? (session?.graph?.nodes.length ? (session.graph as TypeGraph) : draftGraph(draft)) : null;
+  const graph = useMemo(() => draft
+    ? (session?.graph?.nodes.length ? (session.graph as TypeGraph) : draftGraph(draft))
+    : null, [draft, session?.graph]);
   const canPublish = !!session && !session.abandoned_at && (unpublishedCount > 0 || session.base_diff.length > 0) && !running && !busy;
   const publish = (
     <span className="inline-flex shrink-0 items-center gap-2">

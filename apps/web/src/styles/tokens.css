@@ -87,7 +87,25 @@
   --z-modal: 400;
   --z-toast: 500;
   --z-tooltip: 600;
-  --color-graph-edge: #9ca5ae;
+  --color-graph-edge: #6294db;
+  --graph-inheritance: #8795a9;
+  --graph-dot: #d3deec;
+  --graph-shadow: 0 2px 6px rgb(25 45 75 / 9%);
+  --graph-card-width: 224px;
+  --graph-card-height: 64px;
+  --graph-label-character: 8px;
+  --graph-label-height: 24px;
+  --graph-edge-radius: 8px;
+  --graph-node-gap: 32px;
+  --graph-component-gap: 48px;
+  --graph-map-width: 120px;
+  --graph-map-height: 76px;
+  --graph-stroke: 1.5px;
+  --graph-dense-stroke: 1px;
+  --graph-dense-link: #b6ccec;
+  --graph-active-stroke: 2px;
+  --graph-marker: 12px;
+  --graph-dot-size: 1px;
   --color-rule-label: #716096;
   --color-rule-label-soft: #f2edf9;
   --color-step-wash: #e7f8ff;
@@ -228,6 +246,7 @@
   --color-graph-edge: var(--color-graph-edge);
   --color-shadow: var(--color-shadow);
   --shadow-panel: var(--shadow-panel);
+  --shadow-graph: var(--graph-shadow);
 
   --text-xs: var(--text-xs);
   --text-sm: var(--text-sm);
@@ -239,6 +258,16 @@
   --radius-xs: var(--radius-xs);
   --radius-sm: var(--radius-sm);
   --radius-md: var(--radius-md);
+}
+
+/* Counter the canvas transform until the single line fills the card. */
+.graph-overview {
+  --graph-scale: clamp(1, calc(0.75 / var(--graph-zoom)), 2.5);
+
+  & .graph-overview-name {
+    width: calc(100% / var(--graph-scale));
+    transform: scale(var(--graph-scale));
+  }
 }
 
 /* Application geometry has no Ant Design counterpart. Control overrides use
