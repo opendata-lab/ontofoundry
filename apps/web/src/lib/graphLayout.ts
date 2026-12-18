@@ -1,383 +1,367 @@
-// Deterministic geometry for the ontology canvas: a fixed force layout plus the
-// floating-edge maths React Flow does not provide. Pure functions so the same
-// model always draws the same picture and can be tested without a DOM.
-export type LayoutNode = { id: string };
-export type LayoutEdge = { id: string; source: string; target: string };
+/// <reference types="vite/client" />
+import type { ELK, ElkNode, ElkPort } from "elkjs/lib/elk.bundled.js";
+import type { GraphEdge } from "../api/types";
+import tokens from "../styles/tokens.css?raw";
+
+// ELK and React Flow need numbers before the first render. Read the same
+// literal metrics as CSS, including in DOM-free layout tests.
+const metrics = new Map(Array.from(tokens.matchAll(/--([\w-]+):\s*([\d.]+)(?:px|ms);/g),
+  ([, name, value]) => [name, Number(value)] as const));
+export function metric(name: string) {
+  const value = metrics.get(name);
+  if (value === undefined) throw new Error(`Missing numeric token --${name}`);
+  return value;
+}
+
+export const NODE_WIDTH = metric("graph-card-width");
+export const NODE_HEIGHT = metric("graph-card-height");
+const ASPECT = 16 / 9;
+export const LABEL_CHARS = 24;
+const LABEL_HEIGHT = metric("graph-label-height");
+const GAP = metric("graph-component-gap");
+const RADIUS = metric("graph-edge-radius");
+
 export type Point = { x: number; y: number };
-export type Rect = { x: number; y: number; width: number; height: number };
+type Box = Point & { width: number; height: number };
+type LayoutEdge = Pick<GraphEdge, "id" | "source" | "target" | "kind"> &
+  Partial<Pick<GraphEdge, "label" | "multiplicity">>;
+export type Route = {
+  from: Point;
+  to: Point;
+  points: Point[];
+  label?: Point;
+  loop: boolean;
+};
+type Layout = {
+  positions: Map<string, Point>;
+  routes: Map<string, Route>;
+  components: Map<string, Box>;
+  bounds: Box;
+};
 
-export const NODE_WIDTH = 176;
-export const NODE_HEIGHT = 46;
-const IDEAL_DISTANCE = 250;
-// The simulation only fixes relative placement; this is the density the canvas
-// is finally scaled to, so a five-node chain and a fifty-node web read alike.
-const TARGET_EDGE_LENGTH = 250;
-const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5));
-const MARGIN = 60;
-const PARALLEL_GAP = 40;
-
-function center(rect: Rect): Point {
-  return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+function compare(a: string, b: string) {
+  return a < b ? -1 : a > b ? 1 : 0;
 }
 
-// Sunflower seeding: spread out, deterministic and free of the rotational
-// symmetry that leaves a ring layout stuck in its initial shape.
-function seed(count: number, index: number): Point {
-  const radius = IDEAL_DISTANCE * 0.62 * Math.sqrt(index + 0.5);
-  const angle = index * GOLDEN_ANGLE;
-  return {
-    x: Math.cos(angle) * radius * (count > 1 ? 1 : 0),
-    y: Math.sin(angle) * radius * (count > 1 ? 1 : 0),
-  };
+export function compactView(zoom: number, compact: boolean) {
+  return zoom < (compact ? 0.58 : 0.52);
 }
 
-function simulate(count: number, links: [number, number][]) {
-  const x = new Float64Array(count);
-  const y = new Float64Array(count);
-  for (let i = 0; i < count; i++) {
-    const start = seed(count, i);
-    x[i] = start.x;
-    y[i] = start.y;
-  }
-  if (count < 2) return { x, y };
-  const dx = new Float64Array(count);
-  const dy = new Float64Array(count);
-  const steps = Math.max(90, Math.min(320, Math.round(9000 / count)));
-  let temperature = IDEAL_DISTANCE * 0.85;
-  const cooling = temperature / (steps + 1);
-  for (let step = 0; step < steps; step++) {
-    dx.fill(0);
-    dy.fill(0);
-    for (let i = 0; i < count; i++) {
-      for (let j = i + 1; j < count; j++) {
-        let ox = x[i] - x[j];
-        let oy = y[i] - y[j];
-        let distance = Math.hypot(ox, oy);
-        if (distance < 0.5) {
-          // Deterministic nudge so coincident nodes still separate.
-          ox = ((i % 5) + 1) * 0.2;
-          oy = ((j % 7) + 1) * 0.2;
-          distance = Math.hypot(ox, oy);
-        }
-        const force = (IDEAL_DISTANCE * IDEAL_DISTANCE) / distance;
-        dx[i] += (ox / distance) * force;
-        dy[i] += (oy / distance) * force;
-        dx[j] -= (ox / distance) * force;
-        dy[j] -= (oy / distance) * force;
-      }
-    }
-    for (const [a, b] of links) {
-      const ox = x[a] - x[b];
-      const oy = y[a] - y[b];
-      const distance = Math.max(Math.hypot(ox, oy), 0.5);
-      const force = (distance * distance) / IDEAL_DISTANCE;
-      dx[a] -= (ox / distance) * force;
-      dy[a] -= (oy / distance) * force;
-      dx[b] += (ox / distance) * force;
-      dy[b] += (oy / distance) * force;
-    }
-    for (let i = 0; i < count; i++) {
-      dx[i] -= x[i] * 0.035;
-      dy[i] -= y[i] * 0.045;
-      const length = Math.max(Math.hypot(dx[i], dy[i]), 0.001);
-      const move = Math.min(length, temperature);
-      x[i] += (dx[i] / length) * move;
-      y[i] += (dy[i] / length) * move;
-    }
-    temperature -= cooling;
-  }
-  return { x, y };
+export function denseGraph(nodes: number, links: number) {
+  return nodes > 30 || links > 40;
 }
 
-// Pull overlapping cards apart along their shallowest axis; screens are wide, so
-// horizontal room is cheaper than vertical room.
-function separate(points: Point[]) {
-  const gapX = NODE_WIDTH + 52;
-  const gapY = NODE_HEIGHT + 46;
-  // Every card is the same size now, so this converges quickly; the ceiling is
-  // only there so a pathological model cannot hang the canvas.
-  for (let pass = 0; pass < 200; pass++) {
-    let moved = false;
-    for (let i = 0; i < points.length; i++) {
-      for (let j = i + 1; j < points.length; j++) {
-        const dx = points[j].x - points[i].x;
-        const dy = points[j].y - points[i].y;
-        const overlapX = gapX - Math.abs(dx);
-        const overlapY = gapY - Math.abs(dy);
-        if (overlapX <= 0 || overlapY <= 0) continue;
-        moved = true;
-        if (overlapX < overlapY) {
-          const shift = (overlapX / 2 + 1) * (dx < 0 ? -1 : 1);
-          points[i].x -= shift;
-          points[j].x += shift;
-        } else {
-          const shift = (overlapY / 2 + 1) * (dy < 0 ? -1 : 1);
-          points[i].y -= shift;
-          points[j].y += shift;
-        }
-      }
-    }
-    if (!moved) break;
-  }
+// Reserve the same monospace advance, padding and optional cardinality in
+// ELK, the HTML chip and the camera. Full-width glyphs need a whole em.
+export function labelWidth({ label, multiplicity }: Pick<LayoutEdge, "label" | "multiplicity">) {
+  const advance = metric("graph-label-character");
+  const text = Array.from(label ?? "").reduce((w, c) =>
+    w + (c.charCodeAt(0) < 128 ? advance : metric("text-xs")), 0);
+  return metric("space-lg") + Math.min(text, LABEL_CHARS * advance) +
+    (multiplicity ? metric("space-xs") + 5 * advance : 0);
 }
 
-// Turn the drawing so its longest axis lies flat: canvases are landscape, and a
-// diagonal cloud wastes the room a horizontal one fills.
-function alignToCanvas(points: Point[]) {
-  if (points.length < 3) return;
-  let cx = 0;
-  let cy = 0;
-  for (const point of points) {
-    cx += point.x / points.length;
-    cy += point.y / points.length;
-  }
-  let xx = 0;
-  let yy = 0;
-  let xy = 0;
-  for (const point of points) {
-    xx += (point.x - cx) ** 2;
-    yy += (point.y - cy) ** 2;
-    xy += (point.x - cx) * (point.y - cy);
-  }
-  const angle = 0.5 * Math.atan2(2 * xy, xx - yy);
-  const cos = Math.cos(-angle);
-  const sin = Math.sin(-angle);
-  for (const point of points) {
-    const dx = point.x - cx;
-    const dy = point.y - cy;
-    point.x = cx + dx * cos - dy * sin;
-    point.y = cy + dx * sin + dy * cos;
-  }
+let engine: ELK | undefined;
+async function getElk() {
+  const { default: Elk } = await import("elkjs/lib/elk.bundled.js");
+  return engine ??= new Elk({ algorithms: ["layered"] });
 }
 
-// Force layouts stretch with node count, which then forces the canvas to zoom
-// out until labels are unreadable. Rescale so the median relation keeps a fixed
-// on-screen length instead.
-function densityScale(points: Point[], links: [number, number][]) {
-  if (links.length < 1) return 1;
-  const lengths = links
-    .map(([a, b]) =>
-      Math.hypot(points[a].x - points[b].x, points[a].y - points[b].y),
-    )
-    .sort((one, two) => one - two);
-  const median = lengths[Math.floor(lengths.length / 2)];
-  if (!median) return 1;
-  return Math.min(2.5, Math.max(0.35, TARGET_EDGE_LENGTH / median));
+function connectedComponents(ids: string[], edges: LayoutEdge[]) {
+  const neighbors = new Map(ids.map((id) => [id, new Set<string>()]));
+  for (const { source, target } of edges) {
+    neighbors.get(source)!.add(target);
+    neighbors.get(target)!.add(source);
+  }
+  const parts: string[][] = [];
+  for (const id of ids) {
+    if (!neighbors.has(id)) continue;
+    const part = new Set([id]);
+    for (const node of part) {
+      for (const next of neighbors.get(node)!) part.add(next);
+      neighbors.delete(node);
+    }
+    parts.push([...part].sort());
+  }
+  return parts;
 }
 
-/** Groups of node indices that are reachable from each other. */
-function components(count: number, links: [number, number][]): number[][] {
-  const parent = [...Array(count)].map((_, index) => index);
-  const find = (index: number): number => {
-    while (parent[index] !== index) {
-      parent[index] = parent[parent[index]];
-      index = parent[index];
-    }
-    return index;
-  };
-  for (const [a, b] of links) {
-    const rootA = find(a);
-    const rootB = find(b);
-    if (rootA !== rootB) parent[rootA] = rootB;
+// Rank inheritance first. In dense graphs, respect inheritance depth across
+// trees too, so cross-links don't stack entire trees one below the other.
+function rankEdges(edges: LayoutEdge[], dense: boolean) {
+  const children = new Map<string, string[]>();
+  const parents = new Map(edges.filter((e) => e.kind === "extends").map((e) => [e.source, e.target]));
+  function depth(id: string, seen = new Set<string>()): number {
+    const parent = parents.get(id);
+    return parent && !seen.has(id) ? 1 + depth(parent, seen.add(id)) : 0;
   }
-  const grouped = new Map<number, number[]>();
-  for (let index = 0; index < count; index++) {
-    const root = find(index);
-    grouped.set(root, [...(grouped.get(root) ?? []), index]);
+  function reaches(id: string, goal: string, seen = new Set<string>()): boolean {
+    if (seen.has(id)) return false;
+    seen.add(id);
+    return id === goal || !!children.get(id)?.some((next) => reaches(next, goal, seen));
   }
-  // Biggest first so the main model sits at the top left of the canvas.
-  return [...grouped.values()].sort(
-    (one, two) => two.length - one.length || one[0] - two[0],
-  );
+  return edges.map((edge) => {
+    const { source, target, kind } = edge;
+    const reverse = kind === "extends" || (source !== target &&
+      (reaches(target, source) || (dense && depth(source) > depth(target))));
+    const [a, b] = reverse ? [target, source] : [source, target];
+    if (a !== b) children.set(a, [...(children.get(a) ?? []), b]);
+    return { edge, a, b, reverse };
+  });
 }
 
-/** Shelf packing: parts sit side by side and wrap into a landscape block. */
-function packComponents(
-  boxes: { indices: number[]; width: number; height: number }[],
-  points: Point[],
-) {
-  const gap = 120;
-  // Count the gap as part of each part's footprint, then aim for a block
-  // wider than it is tall.
-  const area = boxes.reduce(
-    (sum, box) => sum + (box.width + gap) * (box.height + gap),
-    0,
-  );
-  const target = Math.max(boxes[0]?.width ?? 0, Math.sqrt(area * 1.9));
-  let cursorX = 0;
-  let cursorY = 0;
-  let rowHeight = 0;
-  for (const box of boxes) {
-    if (cursorX > 0 && cursorX + box.width > target) {
-      cursorX = 0;
-      cursorY += rowHeight + gap;
-      rowHeight = 0;
-    }
-    for (const index of box.indices) {
-      points[index] = {
-        x: points[index].x + cursorX,
-        y: points[index].y + cursorY,
-      };
-    }
-    cursorX += box.width + gap;
-    rowHeight = Math.max(rowHeight, box.height);
-  }
-}
-
-/**
- * Centre positions for every node, from one force simulation per connected
- * part of the model.
- */
-export function layoutGraph(
-  nodes: LayoutNode[],
-  edges: LayoutEdge[],
-): Map<string, Point> {
-  const nodeIndex = new Map(nodes.map((node, index) => [node.id, index]));
-  const links: [number, number][] = [];
-  for (const edge of edges) {
-    const a = nodeIndex.get(edge.source);
-    const b = nodeIndex.get(edge.target);
-    if (a === undefined || b === undefined || a === b) continue;
-    links.push([a, b]);
-  }
-  // Unconnected parts of a model repel each other without any edge pulling them
-  // back, which leaves the canvas mostly empty. Lay each part out on its own,
-  // then pack the parts.
-  const points = nodes.map(() => ({ x: 0, y: 0 }));
-  const groups = components(nodes.length, links);
-  const boxes: { indices: number[]; width: number; height: number }[] = [];
-  for (const indices of groups) {
-    const local = new Map(indices.map((index, position) => [index, position]));
-    const inner: [number, number][] = links
-      .filter(([a]) => local.has(a))
-      .map(([a, b]) => [local.get(a)!, local.get(b)!]);
-    const { x, y } = simulate(indices.length, inner);
-    const laid = indices.map((_, position) => ({
-      x: x[position],
-      y: y[position],
-    }));
-    alignToCanvas(laid);
-    // Widen before collision removal: the canvas is landscape, so should the graph.
-    for (const point of laid) {
-      point.x *= 1.18;
-      point.y *= 0.82;
-    }
-    const scale = densityScale(laid, inner);
-    for (const point of laid) {
-      point.x *= scale;
-      point.y *= scale;
-    }
-    separate(laid);
-    let minX = Infinity;
-    let minY = Infinity;
-    let maxX = -Infinity;
-    let maxY = -Infinity;
-    for (const point of laid) {
-      minX = Math.min(minX, point.x);
-      minY = Math.min(minY, point.y);
-      maxX = Math.max(maxX, point.x);
-      maxY = Math.max(maxY, point.y);
-    }
-    indices.forEach((index, position) => {
-      points[index] = {
-        x: laid[position].x - minX,
-        y: laid[position].y - minY,
-      };
-    });
-    boxes.push({
-      indices,
-      width: maxX - minX + NODE_WIDTH,
-      height: maxY - minY + NODE_HEIGHT,
-    });
-  }
-  packComponents(boxes, points);
+async function layoutComponent(ids: string[], edges: LayoutEdge[]) {
+  const key = JSON.stringify(ids);
   const positions = new Map<string, Point>();
-  nodes.forEach((node, index) => positions.set(node.id, points[index]));
-
-  let minX = Infinity;
-  let minY = Infinity;
-  for (const point of positions.values()) {
-    minX = Math.min(minX, point.x);
-    minY = Math.min(minY, point.y);
+  const routes = new Map<string, Route>();
+  if (!edges.length) {
+    positions.set(ids[0], { x: NODE_WIDTH / 2, y: NODE_HEIGHT / 2 });
+    return { key, positions, routes, width: NODE_WIDTH, height: NODE_HEIGHT };
   }
-  if (!positions.size) return positions;
-  for (const [id, point] of positions)
-    positions.set(id, {
-      x: Math.round(point.x - minX + MARGIN),
-      y: Math.round(point.y - minY + MARGIN),
-    });
-  return positions;
+
+  const dense = denseGraph(ids.length, edges.filter((e) => e.kind === "link_type").length);
+  const ranked = rankEdges(edges, dense);
+  const ports = new Map(ids.map((id) => [id, new Map<string, ElkPort>()]));
+  const loopWidth = Math.max(0, ...edges.filter((e) => e.source === e.target).map(labelWidth));
+  function port(id: string, side: string, name: string) {
+    const group = ports.get(id)!;
+    const key = JSON.stringify([id, side, name]);
+    group.set(key, { id: key, width: 0, height: 0, layoutOptions: { "elk.port.side": side } });
+    return key;
+  }
+  // Children use a single parent port. Independent relationship ports let
+  // ELK order a fan around the center without tangling parallel links.
+  const links = ranked.map(({ edge, a, b }, i) => {
+    const loop = a === b;
+    const inherits = edge.kind === "extends";
+    return {
+      id: String(i),
+      sources: [port(a, loop ? "EAST" : "SOUTH", inherits ? "tree" : "out" + i)],
+      targets: [port(b, loop ? "EAST" : "NORTH", "in" + i)],
+      labels: inherits ? [] : [{
+        text: edge.label ?? "", width: loop ? loopWidth : labelWidth(edge), height: LABEL_HEIGHT,
+        layoutOptions: { "elk.edgeLabels.inline": "true" },
+      }],
+    };
+  });
+  const children = ids.map((id, i) => {
+    const list = [...ports.get(id)!.values()];
+    const side = (p: ElkPort) => p.layoutOptions!["elk.port.side"];
+    const loops = list.filter((p) => side(p) === "EAST");
+    // Nest loops on the right, with a straight section tall enough for a chip.
+    if (loops.length) for (const p of list) {
+      const siblings = list.filter((q) => side(q) === side(p));
+      const index = siblings.indexOf(p);
+      const inset = (NODE_HEIGHT - LABEL_HEIGHT) / 2 - RADIUS;
+      const offset = inset * (1 - Math.floor(index / 2) * 2 / loops.length);
+      p.x = side(p) === "EAST" ? NODE_WIDTH : Math.round(NODE_WIDTH * (index + 1) / (siblings.length + 1));
+      p.y = side(p) === "EAST" ? (index % 2 ? NODE_HEIGHT - offset : offset) : side(p) === "NORTH" ? 0 : NODE_HEIGHT;
+    }
+    return {
+      id: "n" + i, width: NODE_WIDTH, height: NODE_HEIGHT, ports: list,
+      layoutOptions: { "elk.portConstraints": loops.length ? "FIXED_POS" : "FIXED_SIDE" },
+    };
+  });
+  const elk = await getElk();
+  const result: ElkNode = await elk.layout({
+    id: "root", children, edges: links,
+    layoutOptions: {
+      "elk.algorithm": "layered", "elk.direction": "DOWN", "elk.edgeRouting": "ORTHOGONAL",
+      "elk.padding": "[top=0,left=0,bottom=0,right=0]",
+      "elk.layered.nodePlacement.strategy": "NETWORK_SIMPLEX",
+      "elk.spacing.nodeNode": String(dense ? metric("space-xl") : metric("graph-node-gap")),
+      "elk.spacing.nodeSelfLoop": String(loopWidth / 2 + metric("space-xl")),
+      "elk.spacing.edgeNode": String(metric("space-sm")),
+      "elk.spacing.edgeEdge": String(metric("space-xs")),
+      "elk.layered.spacing.nodeNodeBetweenLayers": String(dense ? metric("graph-node-gap") : GAP),
+      "elk.layered.spacing.edgeNodeBetweenLayers": String(dense ? metric("space-sm") : metric("space-lg")),
+      "elk.layered.spacing.edgeEdgeBetweenLayers": String(dense ? metric("space-xs") : metric("space-sm")),
+    },
+  });
+  for (const node of result.children!) {
+    positions.set(ids[Number(node.id.slice(1))], { x: node.x! + NODE_WIDTH / 2, y: node.y! + NODE_HEIGHT / 2 });
+  }
+  for (const line of result.edges!) {
+    const { edge, reverse } = ranked[Number(line.id)];
+    // A flat binary edge has exactly one section. Restore semantic direction
+    // before drawing so the arrow always points to the original target.
+    const section = line.sections![0];
+    const points = [section.startPoint, ...(section.bendPoints ?? []), section.endPoint];
+    if (reverse) points.reverse();
+    const from = positions.get(edge.source)!;
+    const to = positions.get(edge.target)!;
+    const chip = line.labels?.[0];
+    const loop = edge.source === edge.target;
+    const label = chip && (loop ? { x: points[1].x, y: from.y }
+      : { x: chip.x! + chip.width! / 2, y: chip.y! + LABEL_HEIGHT / 2 });
+    routes.set(edge.id, { from, to, points, label, loop });
+  }
+  placeLabels(edges, positions, routes, result.width!, result.height!);
+  return { key, positions, routes, width: result.width!, height: result.height! };
 }
 
-/**
- * Perpendicular offset per edge so relations sharing two nodes fan out instead
- * of stacking into one unreadable line. Direction is canonical, so A→B and B→A
- * bend to opposite sides.
- */
-export function parallelOffsets(edges: LayoutEdge[]): Map<string, number> {
-  const groups = new Map<string, LayoutEdge[]>();
+function distance(a: Point, b: Point) {
+  return Math.abs(a.x - b.x) + Math.abs(a.y - b.y);
+}
+
+// ELK reserves inline slots even for crossing, parallel and inverse links.
+// Keep a slot if it falls on the preferred straight run (aligning adjacent
+// chips), or when moving to a longer run would obscure another element.
+function placeLabels(edges: LayoutEdge[], cards: Map<string, Point>, routes: Map<string, Route>,
+  width: number, height: number) {
+  const obstacles: (Box & { owner?: string })[] = [...cards.values()].map((p) =>
+    ({ ...p, width: NODE_WIDTH, height: NODE_HEIGHT }));
+  const chips = new Map<string, Box>();
   for (const edge of edges) {
-    const key = [edge.source, edge.target].sort().join(" ");
-    groups.set(key, [...(groups.get(key) ?? []), edge]);
+    const { points, label } = routes.get(edge.id)!;
+    if (label) chips.set(edge.id, { ...label, width: labelWidth(edge), height: LABEL_HEIGHT });
+    for (const [i, b] of points.slice(1).entries()) {
+      const a = points[i];
+      obstacles.push({ owner: edge.id, x: (a.x + b.x) / 2, y: (a.y + b.y) / 2,
+        width: Math.abs(a.x - b.x), height: Math.abs(a.y - b.y) });
+    }
   }
-  const offsets = new Map<string, number>();
-  for (const [key, group] of groups) {
-    const first = key.split(" ")[0];
-    const ordered = [...group].sort((a, b) => a.id.localeCompare(b.id));
-    ordered.forEach((edge, index) => {
-      const slot = index - (ordered.length - 1) / 2;
-      const direction = edge.source === first ? 1 : -1;
-      offsets.set(edge.id, slot * PARALLEL_GAP * direction);
-    });
+  for (const [id, chip] of chips) {
+    const route = routes.get(id)!;
+    if (route.loop) continue;
+    const segments = obstacles.filter((b) => b.owner === id);
+    const total = segments.reduce((sum, s) => sum + s.width + s.height, 0);
+    let traveled = 0;
+    let best = -Infinity;
+    for (const { x, y, width: w, height: h } of segments) {
+      const length = w + h;
+      const score = length - Math.abs(traveled + length / 2 - total / 2);
+      traveled += length;
+      if (score <= best || length < (w ? chip.width : chip.height) + 2 * RADIUS) continue;
+      if (w ? chip.y === y && Math.abs(x - chip.x) <= (w - chip.width) / 2 - RADIUS
+        : chip.x === x && Math.abs(y - chip.y) <= (h - chip.height) / 2 - RADIUS) {
+        best = score;
+        route.label = { x: chip.x, y: chip.y };
+        continue;
+      }
+      const overlaps = (b: Box) => Math.abs(x - b.x) < (chip.width + b.width) / 2 + RADIUS &&
+        Math.abs(y - b.y) < (chip.height + b.height) / 2 + RADIUS;
+      if (Math.min(x, width - x) < chip.width / 2 || Math.min(y, height - y) < chip.height / 2 ||
+        obstacles.some((b) => b.owner !== id && overlaps(b)) ||
+        [...chips.values()].some((b) => b !== chip && overlaps(b))) continue;
+      best = score;
+      route.label = { x, y };
+    }
+    Object.assign(chip, route.label);
   }
-  return offsets;
 }
 
-/** Point where a line towards `toward` leaves the card, so edges float around the border. */
-export function borderPoint(rect: Rect, toward: Point, padding = 5): Point {
-  const middle = center(rect);
-  const dx = toward.x - middle.x;
-  const dy = toward.y - middle.y;
-  if (!dx && !dy) return middle;
-  const halfWidth = rect.width / 2 + padding;
-  const halfHeight = rect.height / 2 + padding;
-  const scale = Math.min(
-    Math.abs(dx) < 1e-6 ? Infinity : halfWidth / Math.abs(dx),
-    Math.abs(dy) < 1e-6 ? Infinity : halfHeight / Math.abs(dy),
-  );
-  return { x: middle.x + dx * scale, y: middle.y + dy * scale };
+// Place new boxes in the first free space on a shelf. Unchanged components
+// can keep their exact coordinates across edits, including an early-id insert.
+function freeSpace(width: number, height: number, limit: number, boxes: Box[]) {
+  const rows = [0, ...boxes.map((b) => b.y + b.height + GAP)].sort((a, b) => a - b);
+  const ordered = [...boxes].sort((a, b) => a.x - b.x);
+  for (const y of rows) {
+    let x = 0;
+    for (const b of ordered) {
+      if (y + height + GAP <= b.y || b.y + b.height + GAP <= y) continue;
+      if (x + width + GAP <= b.x) break;
+      x = b.x + b.width + GAP;
+    }
+    if (x + width <= limit) return { x, y, width, height };
+  }
+  throw new Error("No free row for component");
 }
 
-/** Quadratic path between two cards, bent by `offset`, plus its label anchor. */
-export function edgeGeometry(source: Rect, target: Rect, offset = 0) {
-  const from = center(source);
-  const to = center(target);
-  const dx = to.x - from.x;
-  const dy = to.y - from.y;
-  const length = Math.max(Math.hypot(dx, dy), 1);
-  const control = {
-    x: (from.x + to.x) / 2 + (-dy / length) * offset,
-    y: (from.y + to.y) / 2 + (dx / length) * offset,
-  };
-  const start = borderPoint(source, control);
-  const end = borderPoint(target, control);
+export async function layoutGraph(
+  nodes: { id: string }[],
+  input: LayoutEdge[],
+  previous?: Layout,
+): Promise<Layout> {
+  const ids = new Set(nodes.map((n) => n.id).sort());
+  const edges = input.filter((e) => ids.has(e.source) && ids.has(e.target))
+    .sort((a, b) => compare(a.kind, b.kind) || compare(a.id, b.id));
+  const parts = await Promise.all(connectedComponents([...ids], edges).map((part) =>
+    layoutComponent(part, edges.filter((e) => part.includes(e.source)))));
+  parts.sort((a, b) => b.positions.size - a.positions.size || compare(a.key, b.key));
+
+  const components = new Map<string, Box>();
+  const positions = new Map<string, Point>();
+  const routes = new Map<string, Route>();
+  const area = parts.reduce((sum, p) => sum + (p.width + GAP) * (p.height + GAP), 0);
+  const limit = Math.max(...parts.map((p) => p.width), Math.sqrt(area * ASPECT), 2 * NODE_WIDTH + GAP);
+  const reserved = new Map<string, Box>();
+  for (const { key, width, height } of parts) {
+    const old = previous?.components.get(key);
+    if (old?.width === width && old.height === height) reserved.set(key, old);
+  }
+  for (const { key, width, height, positions: local, routes: lines } of parts) {
+    const box = reserved.get(key) ?? freeSpace(width, height, limit, [...reserved.values()]);
+    reserved.set(key, box);
+    components.set(key, box);
+    const shift = (p: Point) => ({ x: p.x + box.x, y: p.y + box.y });
+    for (const [id, point] of local) positions.set(id, shift(point));
+    for (const [id, { from, to, points, label, loop }] of lines) {
+      routes.set(id, { from: shift(from), to: shift(to), points: points.map(shift), label: label && shift(label), loop });
+    }
+  }
+  // Stable coordinates can leave the first row empty after removal.
+  // Fit the occupied rectangle, excluding any vacated leading space.
+  const boxes = [...components.values()];
+  const x = boxes.length ? Math.min(...boxes.map((b) => b.x)) : 0;
+  const y = boxes.length ? Math.min(...boxes.map((b) => b.y)) : 0;
+  const width = Math.max(0, ...boxes.map((b) => b.x + b.width - x));
+  const height = Math.max(0, ...boxes.map((b) => b.y + b.height - y));
+  return { positions, routes, components, bounds: { x, y, width, height } };
+}
+
+export function edgeGeometry(route: Route, from = route.from, to = route.to) {
+  let { points, label } = route;
+  const dx = from.x - route.from.x;
+  const dy = from.y - route.from.y;
+  if (route.loop && (dx || dy)) {
+    points = points.map(({ x, y }) => ({ x: x + dx, y: y + dy }));
+    if (label) label = { x: label.x + dx, y: label.y + dy };
+  } else if (!route.loop && (dx || dy || to.x !== route.to.x || to.y !== route.to.y)) {
+    // Dragging invalidates the stored route. Keep the original port offsets
+    // and connect the moving cards with a live orthogonal step.
+    const vertical = Math.abs(from.y - to.y) >= NODE_HEIGHT + GAP;
+    const axis = vertical ? "y" : "x";
+    const sign = to[axis] >= from[axis] ? 1 : -1;
+    const anchor = (p: Point, end: Point, original: Point, direction: number) => vertical
+      ? { x: p.x + (end.x - original.x), y: p.y + direction * NODE_HEIGHT / 2 }
+      : { x: p.x + direction * NODE_WIDTH / 2, y: p.y + (end.x - original.x) * NODE_HEIGHT / NODE_WIDTH };
+    const a = anchor(from, points[0], route.from, sign);
+    const b = anchor(to, points.at(-1)!, route.to, -sign);
+    const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+    points = [a, { ...a, [axis]: mid[axis] }, { ...b, [axis]: mid[axis] }, b];
+    if (label) label = mid;
+  }
+  let path = `M ${points[0].x},${points[0].y}`;
+  for (let i = 1; i < points.length - 1; i++) {
+    const a = points[i - 1], p = points[i], b = points[i + 1];
+    const r = Math.min(RADIUS, distance(a, p) / 2, distance(p, b) / 2);
+    const sx = Math.sign(p.x - a.x), sy = Math.sign(p.y - a.y);
+    const tx = Math.sign(b.x - p.x), ty = Math.sign(b.y - p.y);
+    const turn = sx * ty - sy * tx;
+    if (!turn) {
+      path += ` L ${p.x},${p.y}`;
+      continue;
+    }
+    path += ` L ${p.x - sx * r},${p.y - sy * r} A ${r} ${r} 0 0 ${turn > 0 ? 1 : 0} ${p.x + tx * r},${p.y + ty * r}`;
+  }
+  const last = points.at(-1)!;
+  return { path: path + ` L ${last.x},${last.y}`, label };
+}
+
+// The built-in fitView measures nodes only. Use the packed extent including
+// loop labels, and keep the drawing clear of the overlay controls.
+export function graphViewport(bounds: Box, width: number, height: number, semantic: boolean) {
+  const gap = metric("space-xl");
+  const top = semantic ? gap * 2 : gap;
+  const bottom = metric("graph-map-height") + gap * 1.5;
+  const zoom = Math.max(0.01, Math.min(1,
+    (width - 2 * gap) / bounds.width, (height - top - bottom) / bounds.height,
+  ));
   return {
-    path: `M ${start.x},${start.y} Q ${control.x},${control.y} ${end.x},${end.y}`,
-    labelX: start.x * 0.25 + control.x * 0.5 + end.x * 0.25,
-    labelY: start.y * 0.25 + control.y * 0.5 + end.y * 0.25,
-  };
-}
-
-/** Loop drawn above a card for a relation whose two ends are the same type. */
-export function selfLoopGeometry(rect: Rect, index = 0) {
-  const reach = 46 + index * 18;
-  const start = { x: rect.x + rect.width, y: rect.y + rect.height * 0.35 };
-  const end = { x: rect.x + rect.width * 0.62, y: rect.y };
-  const first = { x: start.x + reach, y: start.y - reach * 0.7 };
-  const second = { x: end.x + reach * 0.5, y: end.y - reach * 1.5 };
-  return {
-    path: `M ${start.x},${start.y} C ${first.x},${first.y} ${second.x},${second.y} ${end.x},${end.y}`,
-    labelX: (start.x + 3 * first.x + 3 * second.x + end.x) / 8,
-    labelY: (start.y + 3 * first.y + 3 * second.y + end.y) / 8,
+    zoom,
+    x: width / 2 - (bounds.x + bounds.width / 2) * zoom,
+    y: Math.min(height / 2, height - bottom - bounds.height * zoom / 2) -
+      (bounds.y + bounds.height / 2) * zoom,
   };
 }

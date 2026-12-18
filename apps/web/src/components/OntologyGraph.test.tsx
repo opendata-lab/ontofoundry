@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import type { ComponentType } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Draft, GraphNode, TypeGraph } from "../api/types";
@@ -15,7 +15,21 @@ vi.mock("@xyflow/react", async (original) => ({
     nodes,
     edges,
     nodeTypes,
+    onMove,
+    onEdgeMouseEnter,
+    onEdgeMouseLeave,
+    onNodeMouseEnter,
+    onNodeMouseLeave,
+    onNodeClick,
+    onNodeDoubleClick,
   }: {
+    onMove: (event: unknown, viewport: { zoom: number }) => void;
+    onEdgeMouseEnter: (event: unknown, edge: unknown) => void;
+    onEdgeMouseLeave: () => void;
+    onNodeMouseEnter: (event: unknown, node: { id: string }) => void;
+    onNodeMouseLeave: () => void;
+    onNodeClick: (event: unknown, node: { data: { item: GraphNode } }) => void;
+    onNodeDoubleClick: (event: unknown, node: { data: { item: GraphNode } }) => void;
     nodes: {
       id: string;
       hidden?: boolean;
@@ -38,11 +52,18 @@ vi.mock("@xyflow/react", async (original) => ({
     };
   }) => (
     <div>
+      <button onClick={(event) => onMove(event, { zoom: 0.25 })}>缩到全景</button>
+      <button onClick={(event) => onMove(event, { zoom: 1 })}>恢复原大</button>
       {nodes
         .filter((n) => !n.hidden)
         .map((n) => {
           const View = nodeTypes.ontology;
-          return <View key={n.id} data={n.data} selected={!!n.selected} />;
+          return (
+            <div key={n.id} onMouseEnter={(e) => onNodeMouseEnter(e, n)} onMouseLeave={onNodeMouseLeave}
+              onClick={(e) => onNodeClick(e, n)} onDoubleClick={(e) => onNodeDoubleClick(e, n)}>
+              <View data={n.data} selected={!!n.selected} />
+            </div>
+          );
         })}
       {edges
         .filter((e) => !e.hidden)
@@ -51,6 +72,8 @@ vi.mock("@xyflow/react", async (original) => ({
             key={e.id}
             data-testid={`edge:${e.id}`}
             data-emphasis={e.data.emphasis}
+            onMouseEnter={(event) => onEdgeMouseEnter(event, e)}
+            onMouseLeave={onEdgeMouseLeave}
             data-selected={String(e.selected ?? false)}
           >
             {e.source} → {e.target}
@@ -111,10 +134,23 @@ const card = (label: string) =>
   screen.getByText(label, { selector: "strong" }).closest("div");
 
 describe("ontology canvas", () => {
-  it("draws every object type as a card and every relation as an edge between them", () => {
+  it("keeps stale layouts off the canvas when the draft changes during loading", async () => {
+    const initial = graphOf(example("08-rules"));
+    const next = graphOf(example("06-inheritance"));
+    const view = render(<OntologyGraph graph={initial} query="" onSelect={vi.fn()} />);
+    expect(screen.getByRole("status", { name: "正在布局图谱…" })).toBeInTheDocument();
+    expect(screen.queryByText("缩到全景")).not.toBeInTheDocument();
+    view.rerender(<OntologyGraph graph={next} query="" onSelect={vi.fn()} />);
+    await screen.findByText("缩到全景", {}, { timeout: 4000 });
+    expect(screen.queryByText("退款")).not.toBeInTheDocument();
+    expect(card(nodeOf(next, "person").label)).toBeInTheDocument();
+  });
+
+  it("draws every object type as a card and every relation as an edge between them", async () => {
     const draft = example("08-rules");
     const graph = graphOf(draft);
     render(<OntologyGraph graph={graph} query="" onSelect={() => undefined} />);
+    await screen.findByText("缩到全景");
     for (const name of ["订单", "员工", "客户", "退款"]) expect(card(name)).toBeInTheDocument();
     const belongs = linkOf(draft, "customer");
     expect(screen.getByTestId(`edge:${belongs.id}`)).toHaveTextContent(
@@ -123,19 +159,21 @@ describe("ontology canvas", () => {
     expect(screen.getAllByTestId(/^edge:/)).toHaveLength(2);
   });
 
-  it("draws inheritance as an edge from the child to its parent", () => {
+  it("draws inheritance as an edge from the child to its parent", async () => {
     const draft = example("06-inheritance");
     const graph = graphOf(draft);
     render(<OntologyGraph graph={graph} query="" onSelect={() => undefined} />);
+    await screen.findByText("缩到全景");
     const person = draft.object_types.find((o) => o.name === "person")!;
     expect(screen.getByTestId(`edge:extends:${person.id}`)).toHaveTextContent(
       `${person.id} → ${person.extends}`,
     );
   });
 
-  it("highlights the cards matching the search and dims the rest", () => {
+  it("highlights the cards matching the search and dims the rest", async () => {
     const graph = graphOf(example("08-rules"));
     render(<OntologyGraph graph={graph} query="refund" onSelect={() => undefined} />);
+    await screen.findByText("缩到全景");
     expect(card("退款")).toHaveClass("border-accent");
     expect(card("退款")).not.toHaveClass("opacity-20");
     expect(card("订单")).toHaveClass("opacity-20");
@@ -143,7 +181,48 @@ describe("ontology canvas", () => {
 });
 
 describe("controlled semantic selection", () => {
-  it("dims unrelated nodes and edges and clears emphasis when the selection clears", () => {
+  it("keeps the name in overview and previews only a hovered edge and its endpoints", async () => {
+    const draft = example("08-rules");
+    const graph = graphOf(draft);
+    const onSelect = vi.fn();
+    render(<OntologyGraph graph={graph} query="" onSelect={onSelect} />);
+    await screen.findByText("缩到全景");
+    fireEvent.click(screen.getByText("缩到全景"));
+    expect(screen.queryByText("customer")).not.toBeInTheDocument();
+    const edge = screen.getByTestId(`edge:${linkOf(draft, "customer").id}`);
+    fireEvent.mouseEnter(edge);
+    expect(edge).toHaveAttribute("data-emphasis", "match");
+    expect(card("客户")).toHaveClass("border-accent");
+    expect(card("订单")).toHaveClass("border-accent");
+    expect(card("员工")).toHaveClass("opacity-20");
+    fireEvent.mouseLeave(edge);
+    expect(edge).toHaveAttribute("data-emphasis", "normal");
+    expect(onSelect).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText("恢复原大"));
+    expect(screen.getByText("customer")).toBeInTheDocument();
+  });
+
+  it("previews neighbours on hover and preserves single-click selection and double-click details", async () => {
+    const graph = graphOf(example("08-rules"));
+    const onSelect = vi.fn();
+    const onOpen = vi.fn();
+    render(<OntologyGraph graph={graph} query="" selection={null} semantic onSelect={onSelect} onOpen={onOpen} />);
+    await screen.findByText("缩到全景");
+    const customer = card("客户")!;
+    fireEvent.mouseEnter(customer);
+    expect(card("订单")).not.toHaveClass("opacity-20");
+    expect(card("员工")).toHaveClass("opacity-20");
+    fireEvent.mouseLeave(customer);
+    expect(card("员工")).not.toHaveClass("opacity-20");
+    expect(onSelect).not.toHaveBeenCalled();
+    fireEvent.click(customer);
+    expect(onSelect).toHaveBeenCalledWith({ category: "node", item: nodeOf(graph, "customer") });
+    expect(onOpen).not.toHaveBeenCalled();
+    fireEvent.doubleClick(customer);
+    expect(onOpen).toHaveBeenCalledWith({ category: "node", item: nodeOf(graph, "customer") });
+  });
+
+  it("dims unrelated nodes and edges and clears emphasis when the selection clears", async () => {
     const draft = example("08-rules");
     const graph = graphOf(draft);
     const customer = nodeOf(graph, "customer");
@@ -158,6 +237,7 @@ describe("controlled semantic selection", () => {
         onSelect={() => undefined}
       />,
     );
+    await screen.findByText("缩到全景");
     expect(card("客户")).toHaveClass("border-accent");
     expect(card("订单")).not.toHaveClass("opacity-20");
     expect(card("员工")).toHaveClass("opacity-20");
