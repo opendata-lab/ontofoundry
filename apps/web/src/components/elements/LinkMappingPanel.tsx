@@ -180,7 +180,7 @@ export function LinkJoinEditor({
           ]}
         />
       )}
-      {problem && <Alert type="warning" showIcon message={problem} />}
+      {problem && <Alert type="warning" showIcon title={problem} />}
     </Form>
   );
 }
@@ -267,7 +267,7 @@ export function LinkMappingPanel(props: PanelProps<LinkType>) {
     <Alert
       type="info"
       showIcon
-      message="端点包含虚拟父对象：这条关系的数据绑定在各具体子对象的「关系」页分别配置，关系本身可不绑定。"
+      title="端点包含虚拟父对象：这条关系的数据绑定在各具体子对象的「关系」页分别配置，关系本身可不绑定。"
     />
   ) : null;
   if (!editing)

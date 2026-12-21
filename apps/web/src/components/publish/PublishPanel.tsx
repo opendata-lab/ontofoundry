@@ -1,4 +1,4 @@
-import { Alert, Button, Collapse, Descriptions, Drawer, Empty, Form, Input, List, Modal, Segmented, Spin, Tabs, Tag, Tooltip, Typography } from "antd";
+import { Alert, Button, Collapse, Descriptions, Drawer, Empty, Form, Input, Modal, Segmented, Spin, Tabs, Tag, Tooltip, Typography } from "antd";
 import { ArrowRight } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { ApiError, publishApi } from "../../api/client";
@@ -556,12 +556,12 @@ export function PublishPanel({
           </div>
         </div>
       </section>
-      {notice && <Alert type="info" showIcon message={notice} role="status" />}
+      {notice && <Alert type="info" showIcon title={notice} role="status" />}
       {error && (
         <Alert
           type="error"
           showIcon
-          message={error}
+          title={error}
           action={
             <Button size="small" onClick={() => void load()}>
               重试
@@ -596,7 +596,7 @@ export function PublishPanel({
                 }}
               />
             ) : !preview ? (
-              !error && <Spin tip="正在计算合并结果…"><div className="p-6" /></Spin>
+              !error && <Spin description="正在计算合并结果…"><div className="p-6" /></Spin>
             ) : total ? (
               <div className="flex flex-col gap-3">
                 <div className="flex flex-wrap items-center gap-3">
@@ -705,9 +705,8 @@ export function PublishPanel({
             ),
             children: (
               <div className="flex flex-col gap-3">
-                <List
-                  size="small"
-                  dataSource={[
+                <ul className="m-0 list-none divide-y divide-rule-soft p-0">
+                  {[
                     {
                       key: "conflicts",
                       state: (conflicts ? "warn" : preview ? "pass" : "idle") as "pass" | "fail" | "warn" | "idle",
@@ -721,24 +720,20 @@ export function PublishPanel({
                       detail: preview ? `${errors.length} 个错误 · ${warnings.length} 个警告` : "等待合并结果",
                       extra:
                         errors.length + warnings.length > 0 ? (
-                          <List
-                            size="small"
-                            split={false}
-                            className="pl-6"
-                            dataSource={[
+                          <ul className="m-0 list-none pl-6">
+                            {[
                               ...errors.map((issue, i) => ({ key: "e" + i, message: issue.message, kind: "error" as const })),
                               ...warnings.map((issue, i) => ({ key: "w" + i, message: issue.message, kind: "warning" as const })),
-                            ]}
-                            renderItem={(issue) => (
-                              <List.Item
+                            ].map((issue) => (
+                              <li
                                 key={issue.key}
                                 role={issue.kind === "error" ? "alert" : undefined}
                                 className="py-1 text-sm"
                               >
                                 <Text type={issue.kind === "error" ? "danger" : "secondary"}>{issue.message}</Text>
-                              </List.Item>
-                            )}
-                          />
+                              </li>
+                            ))}
+                          </ul>
                         ) : undefined,
                     },
                     {
@@ -754,9 +749,8 @@ export function PublishPanel({
                         </Button>
                       ),
                     },
-                  ]}
-                  renderItem={(item) => (
-                    <List.Item key={item.key} className="block">
+                  ].map((item) => (
+                    <li key={item.key} className="block py-2">
                       <span className="flex flex-wrap items-center gap-2">
                         <StatusMark state={CHECK_STATE[item.state]} label={item.title} />
                         <Text type="secondary" className="text-xs">
@@ -764,9 +758,9 @@ export function PublishPanel({
                         </Text>
                       </span>
                       {item.extra}
-                    </List.Item>
-                  )}
-                />
+                    </li>
+                  ))}
+                </ul>
                 <Button className="self-start" disabled={!preview} onClick={() => setShowModel(true)}>
                   查看本次将发布的模型 JSON
                 </Button>
@@ -794,7 +788,7 @@ export function PublishPanel({
               <Alert
                 type="warning"
                 showIcon
-                message={`校验通过，但有 ${warnings.length} 个警告`}
+                title={`校验通过，但有 ${warnings.length} 个警告`}
                 description={
                   <ul className="m-0 pl-5">
                     {warnings.map((issue, i) => (
@@ -804,7 +798,7 @@ export function PublishPanel({
                 }
               />
             ) : (
-              <Alert type="success" showIcon message="校验通过 · 0 错误 0 警告" />
+              <Alert type="success" showIcon title="校验通过 · 0 错误 0 警告" />
             )}
             <Form layout="vertical" component="div">
               <Form.Item label="版本说明" className="mb-0">
@@ -822,7 +816,7 @@ export function PublishPanel({
           </div>
         )}
       </Modal>
-      <Drawer open={showModel} width="var(--review-dialog-width)" title="本次将发布的模型" onClose={() => setShowModel(false)} destroyOnHidden>
+      <Drawer open={showModel} size="var(--review-dialog-width)" title="本次将发布的模型" onClose={() => setShowModel(false)} destroyOnHidden>
         <pre className="m-0 font-mono text-xs leading-base whitespace-pre-wrap">{JSON.stringify(preview?.merged_model, null, 2)}</pre>
       </Drawer>
       {inspected && <ElementModal request={inspected} onChange={setInspected} onClose={() => setInspected(null)} />}

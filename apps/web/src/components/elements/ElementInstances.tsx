@@ -66,7 +66,7 @@ function InstanceDetail({ draft, row, related, busy, error, snapshotDate, onClos
       <section className="flex flex-col gap-3 border-t border-rule pt-4">
         <SectionTitle title="关联实例" />
         {busy && <Text type="secondary">正在读取关联实例…</Text>}
-        {error && <Alert type="error" showIcon message={error} />}
+        {error && <Alert type="error" showIcon title={error} />}
         {!busy && !error && related && !related.length && <Text type="secondary">没有关联实例</Text>}
         {[...groups].map(([label, items]) => (
           <div key={label} className="flex min-w-0 flex-col gap-2">
@@ -277,8 +277,8 @@ function ObjectInstances({ draft, type, canEdit, sessionId, canBrowseDatabase, i
         </div>
       </PanelToolbar>
       {needDatabase && snapshotted && <Text type="secondary" className="text-xs">日期仅筛选数据库实例{dates.length ? ` · 当前数据日期：${dates.join("、")}` : ""}</Text>}
-      {error && <Alert type="error" showIcon message={`数据库实例读取失败：${error}`} action={<Button size="small" onClick={() => setRefresh((value) => value + 1)}>重试</Button>} />}
-      {result?.truncated && <Alert type="warning" showIcon message="数据库结果已达到浏览上限，请缩小搜索范围。" />}
+      {error && <Alert type="error" showIcon title={`数据库实例读取失败：${error}`} action={<Button size="small" onClick={() => setRefresh((value) => value + 1)}>重试</Button>} />}
+      {result?.truncated && <Alert type="warning" showIcon title="数据库结果已达到浏览上限，请缩小搜索范围。" />}
       <DetailWorkbench variant="preview" detailLabel="选中实例详情" primary={
         <>
           <Table<Row>
@@ -349,7 +349,7 @@ function LinkInstances({ draft, type, open }: PanelProps<LinkType>) {
           <EvidenceSection workspaceId={draft.workspace_id} evidence={selected.evidence} />
         </>
       ) : undefined} />
-      <Button type="link" className="self-start" icon={<ArrowRight size={14} />} iconPosition="end" onClick={() => open({ kind: "object_type", id: type.source_type_id, tab: "instances" })}>
+      <Button type="link" className="self-start" icon={<ArrowRight size={14} />} iconPlacement="end" onClick={() => open({ kind: "object_type", id: type.source_type_id, tab: "instances" })}>
         查看来源对象的数据库实例
       </Button>
     </div>
@@ -372,7 +372,7 @@ function ScopedElementInstances(
     return () => { live = false; };
   }, [active, partialRead, versionId, type, draft.workspace_id, documents, attempt]);
   if (partialRead && !documents) return error
-    ? <Alert type="error" showIcon message={error} action={<Button size="small" onClick={() => setAttempt(n => n + 1)}>重试</Button>} />
+    ? <Alert type="error" showIcon title={error} action={<Button size="small" onClick={() => setAttempt(n => n + 1)}>重试</Button>} />
     : <Text type="secondary">正在读取实例…</Text>;
   const scoped = documents ? { ...props, draft: { ...draft, ...documents } } : props;
   return "derived_by" in type ? (

@@ -209,7 +209,7 @@ export function UnpublishedChangesPanel(props: Props) {
   if (props.unpublished.error && !props.unpublished.items.length && !props.unpublished.publishIssues) {
     return (
       <Flex vertical gap="small" className="p-6">
-        <Alert type="error" showIcon message={props.unpublished.error} />
+        <Alert type="error" showIcon title={props.unpublished.error} />
         <Button size="small" className="self-start" onClick={props.unpublished.recheck}>
           重新加载
         </Button>
@@ -444,8 +444,8 @@ function UnpublishedChangesReview({
           )}
         </>
       )}
-      {running && <Alert type="info" showIcon message="智能体正在建模，完成后将刷新未发布修改…" />}
-      {unpublished.error && <Alert type="error" showIcon message={unpublished.error} />}
+      {running && <Alert type="info" showIcon title="智能体正在建模，完成后将刷新未发布修改…" />}
+      {unpublished.error && <Alert type="error" showIcon title={unpublished.error} />}
       <Tabs
         size="small"
         activeKey={subTab}
@@ -653,7 +653,7 @@ function UnpublishedChangesReview({
               </Flex>
             ) : unpublished.issuesError ? (
               <div className="flex flex-col gap-2 p-4">
-                <Alert type="error" showIcon message={unpublished.issuesError} />
+                <Alert type="error" showIcon title={unpublished.issuesError} />
                 <Button size="small" className="self-start" onClick={unpublished.recheck}>
                   重试
                 </Button>

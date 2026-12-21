@@ -1,5 +1,3 @@
-// Must run before any antd module renders under React 19.
-import "@ant-design/v5-patch-for-react-19";
 import "./styles/index.css";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";

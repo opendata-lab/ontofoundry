@@ -66,7 +66,7 @@ export function RelationsPanel(props: PanelProps<ObjectType>) {
               ) },
               { title: "对端对象", key: "other", render: (_, r) => <span>{r.direction === "forward" ? "→" : "←"} {(other(r)?.display_name || other(r)?.name) ?? "—"}</span> },
               { title: "基数", key: "multiplicity", render: (_, r) => MULTIPLICITY[r.definition.multiplicity] },
-              { title: "操作", key: "detail", render: (_, r) => <Button type="link" size="small" icon={<ChevronRight size={14} />} iconPosition="end" aria-label={`查看关系${displayName(r) || "未命名关系"}详情`} aria-pressed={relationKey(r) === (selected && relationKey(selected))} onClick={(event) => { event.stopPropagation(); setSelectedId(relationKey(r)); }}>详情</Button> },
+              { title: "操作", key: "detail", render: (_, r) => <Button type="link" size="small" icon={<ChevronRight size={14} />} iconPlacement="end" aria-label={`查看关系${displayName(r) || "未命名关系"}详情`} aria-pressed={relationKey(r) === (selected && relationKey(selected))} onClick={(event) => { event.stopPropagation(); setSelectedId(relationKey(r)); }}>详情</Button> },
             ]}
           />
         </>

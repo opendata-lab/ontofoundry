@@ -213,7 +213,7 @@ export function RulesPanel(props: PanelProps & { initialRuleId?: string }) {
               { title: "规则", key: "name", render: (_, r) => <div className="flex min-w-0 flex-col" data-element-id={r.id}><span className={isLocalRule(draft, type, r) ? "font-medium" : "font-medium text-muted"}>{(r.display_name || r.name) || "未命名规则"}</span>{!isLocalRule(draft, type, r) && <Text type="secondary" className="text-xs">{r.owner_kind === "value_type" ? <>继承自<ValueTypeSourceLink workspaceId={draft.workspace_id} name={valueTypeName(draft, r)} />，只读</> : "继承，只读"}</Text>}</div> },
               { title: "类型", key: "kind", render: (_, r) => RULE_KINDS[r.rule_kind] },
               { title: "所属", key: "owner", render: (_, r) => ruleOwnerName(draft, r) },
-              { title: "操作", key: "detail", render: (_, r) => <Button type="link" size="small" icon={<ChevronRight size={14} />} iconPosition="end" aria-label={`查看规则${r.display_name || r.name || "未命名规则"}详情`} aria-pressed={r.id === rule?.id} onClick={(event) => { event.stopPropagation(); setSelectedId(r.id); }}>详情</Button> },
+              { title: "操作", key: "detail", render: (_, r) => <Button type="link" size="small" icon={<ChevronRight size={14} />} iconPlacement="end" aria-label={`查看规则${r.display_name || r.name || "未命名规则"}详情`} aria-pressed={r.id === rule?.id} onClick={(event) => { event.stopPropagation(); setSelectedId(r.id); }}>详情</Button> },
             ]}
           />
         </>

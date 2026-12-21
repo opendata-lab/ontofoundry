@@ -318,7 +318,7 @@ export function SettingsPage() {
       <Alert
         type="error"
         showIcon
-        message={membersLoadError}
+        title={membersLoadError}
         action={
           <Button size="small" onClick={reloadMembers}>
             重试
@@ -328,8 +328,8 @@ export function SettingsPage() {
     </div>
   ) : (
     <Table<Member>
-      size="middle"
-      onHeaderRow={() => ({ className: "text-xs" })}
+      size="medium"
+      classNames={{ header: { row: "text-xs" } }}
       rowKey="id"
       pagination={members.length > 20 ? { pageSize: 20, showSizeChanger: false } : false}
       dataSource={members}
@@ -553,7 +553,7 @@ export function SettingsPage() {
                   取消
                 </Button>
               </div>
-              {addError && <Alert type="error" showIcon message={addError} />}
+              {addError && <Alert type="error" showIcon title={addError} />}
             </div>
           )}
           {membersContent}

@@ -144,8 +144,8 @@ export function DeliveryPage() {
                       </div>
                     )}
                     <Table
-                      size="middle"
-                      onHeaderRow={() => ({ className: "text-xs" })}
+                      size="medium"
+                      classNames={{ header: { row: "text-xs" } }}
                       rowKey="version_id"
                       dataSource={versions}
                       pagination={versions.length > 20 ? { pageSize: 20 } : false}
@@ -200,7 +200,7 @@ export function DeliveryPage() {
                         </Text>
                       </div>
                       <Table
-                        size="middle"
+                        size="medium"
                         rowKey={([name]) => name}
                         showHeader={false}
                         pagination={false}

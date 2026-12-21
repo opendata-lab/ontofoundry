@@ -312,7 +312,7 @@ export function ObjectActionsPanel({
                       type="link"
                       size="small"
                       icon={<ChevronRight size={14} />}
-                      iconPosition="end"
+                      iconPlacement="end"
                       aria-label={`查看动作${r.definition.display_name || r.definition.name}详情`}
                       aria-pressed={r.definition.id === selected?.definition.id}
                       onClick={(event) => {

@@ -315,9 +315,9 @@ export function InstancesPage() {
       </PageHeader>
       <PageBody>
         <Panel>
-          {databaseDetail && neighborhood?.warnings.map((w) => <Alert key={w} type="info" showIcon message={w} />)}
+          {databaseDetail && neighborhood?.warnings.map((w) => <Alert key={w} type="info" showIcon title={w} />)}
           {neighborhood?.truncated && (
-            <Alert type="warning" showIcon message="已达到查询范围上限，当前结果仅为部分关系。请缩小范围或选择新的中心实例。" />
+            <Alert type="warning" showIcon title="已达到查询范围上限，当前结果仅为部分关系。请缩小范围或选择新的中心实例。" />
           )}
           {databaseDetail && neighborhood?.snapshot_dates.some((s) => s.date) && (
             <Text type="secondary" className="text-xs">
@@ -373,7 +373,7 @@ export function InstancesPage() {
               </PanelToolbar>
               {source === "document" ? (
                 <Table
-                  size="middle"
+                  size="medium"
                   rowKey="id"
                   dataSource={documentRows}
                   columns={columns}
@@ -383,7 +383,7 @@ export function InstancesPage() {
               ) : (
                 <>
                   <Table
-                    size="middle"
+                    size="medium"
                     rowKey="id"
                     loading={loading}
                     dataSource={databaseRows}

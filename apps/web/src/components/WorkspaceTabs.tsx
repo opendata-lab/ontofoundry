@@ -276,7 +276,7 @@ export function WorkspaceTabs({
           hideAdd
           activeKey={state.active}
           // Child combinators only: pages rendered inside the panes have Tabs too.
-          className="h-full [&>.ant-tabs-content-holder]:min-h-0 [&>.ant-tabs-content-holder>.ant-tabs-content]:h-full [&>.ant-tabs-content-holder>.ant-tabs-content>.ant-tabs-tabpane]:h-full"
+          className="h-full [&>.ant-tabs-body-holder]:min-h-0 [&>.ant-tabs-body-holder>.ant-tabs-body]:h-full [&>.ant-tabs-body-holder>.ant-tabs-body>.ant-tabs-content]:h-full"
           renderTabBar={(props, DefaultTabBar) => (
             // The bar holds only the strip and its notice, so these descendant
             // selectors cannot reach a page's own Tabs.
@@ -292,9 +292,8 @@ export function WorkspaceTabs({
                   banner
                   type="warning"
                   role="status"
-                  message={notice}
-                  closable={{ closeIcon: true, "aria-label": "关闭提示" }}
-                  onClose={() => setNotice("")}
+                  title={notice}
+                  closable={{ closeIcon: true, "aria-label": "关闭提示", onClose: () => setNotice("") }}
                 />
               )}
             </div>

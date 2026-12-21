@@ -73,7 +73,7 @@ export function MappingSources({
         <Alert
           type="info"
           showIcon
-          message={mode === "virtual" ? "虚拟父对象：实例来自各子对象，本对象不绑定数据集。" : "还没有绑定数据集。"}
+          title={mode === "virtual" ? "虚拟父对象：实例来自各子对象，本对象不绑定数据集。" : "还没有绑定数据集。"}
         />
       );
     return (
@@ -100,9 +100,9 @@ export function MappingSources({
     );
   }
   if (mode === "virtual")
-    return <Alert type="info" showIcon message="子对象已各自绑定数据集，本对象作为虚拟父对象不绑定主表" />;
+    return <Alert type="info" showIcon title="子对象已各自绑定数据集，本对象作为虚拟父对象不绑定主表" />;
   if (!draft.datasets.length)
-    return <Alert type="info" showIcon message="还没有登记数据集。请先在“数据管理 → 数据集”登记要使用的表或视图。" />;
+    return <Alert type="info" showIcon title="还没有登记数据集。请先在“数据管理 → 数据集”登记要使用的表或视图。" />;
   const main = own.find((s) => s.id === MAIN_SOURCE);
   const sides = own.filter((s) => s.id !== MAIN_SOURCE);
   const sourceRow = (s: ResolvedSource, title: string, removable: boolean) => (
@@ -160,7 +160,7 @@ export function MappingSources({
         <Alert
           type="info"
           showIcon
-          message={`共用${(byId(draft.object_types, inherited[0]?.ownerTypeId)?.display_name || byId(draft.object_types, inherited[0]?.ownerTypeId)?.name) ?? "父对象"}的数据。用成员条件或成员扩展表限定哪些实例属于本对象。`}
+          title={`共用${(byId(draft.object_types, inherited[0]?.ownerTypeId)?.display_name || byId(draft.object_types, inherited[0]?.ownerTypeId)?.name) ?? "父对象"}的数据。用成员条件或成员扩展表限定哪些实例属于本对象。`}
         />
       )}
       {inherited.map((s) => (

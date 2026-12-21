@@ -339,15 +339,14 @@ export function ValueTypeCatalog({ workspace, draft, sessionId, query, createReq
   };
   return (
     <>
-      {loadError && <Alert type="error" showIcon message={loadError} className="mb-3" />}
+      {loadError && <Alert type="error" showIcon title={loadError} className="mb-3" />}
       {writeIssues.length > 0 && (
         <Alert
           type="warning"
           showIcon
-          closable
-          onClose={() => setWriteIssues([])}
+          closable={{ onClose: () => setWriteIssues([]) }}
           className="mb-3"
-          message={`已保存到草稿，以下 ${writeIssues.length} 项在发布前仍需完善`}
+          title={`已保存到草稿，以下 ${writeIssues.length} 项在发布前仍需完善`}
           description={
             <ul className="m-0 pl-5 text-xs">
               {writeIssues.map((issue, idx) => (
@@ -358,10 +357,10 @@ export function ValueTypeCatalog({ workspace, draft, sessionId, query, createReq
         />
       )}
       <Table<ValueType>
-        size="middle"
+        size="medium"
         rowKey="id"
         dataSource={rows}
-        onHeaderRow={() => ({ className: "text-xs" })}
+        classNames={{ header: { row: "text-xs" } }}
         pagination={rows.length > 20 ? { pageSize: 20 } : false}
         locale={{ emptyText: <Empty description={(draft.value_types ?? []).length ? "没有匹配的值类型" : "还没有值类型定义"} /> }}
         columns={[
@@ -426,9 +425,9 @@ export function ValueTypeCatalog({ workspace, draft, sessionId, query, createReq
             <Form.Item label="描述"><Input.TextArea aria-label="值类型描述" rows={2} value={editing.type.description} onChange={(e) => updateEditing({ ...editing, type: { ...editing.type, description: e.target.value } })} /></Form.Item>
           </Form>
           {affected && (
-            <Alert type="warning" showIcon message={`保存会同时影响 ${affected.items.length} 个元素`} description={<ul className="m-0 pl-4">{affected.items.map((a) => <li key={a.target_id}>{a.reason}</li>)}</ul>} />
+            <Alert type="warning" showIcon title={`保存会同时影响 ${affected.items.length} 个元素`} description={<ul className="m-0 pl-4">{affected.items.map((a) => <li key={a.target_id}>{a.reason}</li>)}</ul>} />
           )}
-          {error && <Alert type="error" showIcon message={error} />}
+          {error && <Alert type="error" showIcon title={error} />}
         </Modal>
       )}
     </>

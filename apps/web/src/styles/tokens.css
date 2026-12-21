@@ -318,17 +318,17 @@
 
 /* Only page-level categories join the title band; nested Tabs keep their layout. */
 .page-tabs {
-  & > .ant-tabs-content-holder { min-height: 0; flex: 1; overflow: hidden; }
-  & > .ant-tabs-content-holder > .ant-tabs-content,
-  & > .ant-tabs-content-holder > .ant-tabs-content > .ant-tabs-tabpane { height: 100%; }
-  & > .ant-tabs-content-holder > .ant-tabs-content > .ant-tabs-tabpane-active { display: flex; flex-direction: column; }
+  & > .ant-tabs-body-holder { min-height: 0; flex: 1; overflow: hidden; }
+  & > .ant-tabs-body-holder > .ant-tabs-body,
+  & > .ant-tabs-body-holder > .ant-tabs-body > .ant-tabs-content { height: 100%; }
+  & > .ant-tabs-body-holder > .ant-tabs-body > .ant-tabs-content-active { display: flex; flex-direction: column; }
 }
 
 /* Retained result tabs fill the workbench without reaching nested Tabs. */
 .review-tabs {
-  & > .ant-tabs-content-holder { min-height: 0; flex: 1; }
-  & > .ant-tabs-content-holder > .ant-tabs-content,
-  & > .ant-tabs-content-holder > .ant-tabs-content > .ant-tabs-tabpane { height: 100%; }
+  & > .ant-tabs-body-holder { min-height: 0; flex: 1; }
+  & > .ant-tabs-body-holder > .ant-tabs-body,
+  & > .ant-tabs-body-holder > .ant-tabs-body > .ant-tabs-content { height: 100%; }
 }
 .review-conflicts {
   display: grid;
@@ -513,7 +513,7 @@
   --data-tables-step-height: 420px;
 }
 /* Table detail: tabs over a fixed scrolling body; key-value labels share one width. */
-.table-detail .ant-tabs-content-holder { height: var(--data-tables-detail-height); overflow: auto; padding-top: var(--space-sm); }
+.table-detail .ant-tabs-body-holder { height: var(--data-tables-detail-height); overflow: auto; padding-top: var(--space-sm); }
 .table-detail-info .ant-descriptions-item-label { width: var(--data-tables-detail-label-width); }
 .table-detail-info .ant-descriptions-row > td { padding-bottom: var(--space-md); }
 .data-tables-step { height: var(--data-tables-step-height); overflow: auto; }

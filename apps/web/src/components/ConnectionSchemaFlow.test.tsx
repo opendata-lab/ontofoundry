@@ -110,7 +110,7 @@ it.each(["mysql", "doris"] as const)("creates a %s server connection, browses al
   fireEvent.click(within(detail).getByRole("tab", { name: "数据" }));
   await within(detail).findByRole("cell", { name: "42" });
   expect(calls).toContainEqual(expect.objectContaining({ path: "/api/v1/workspaces/fiction/connections/c/assets/rows", schema: "fiction_beta" }));
-  fireEvent.click(within(detail).getByRole("button", { name: "Close" }));
+  fireEvent.click(within(detail).getByRole("button", { name: "关闭" }));
   fireEvent.click(screen.getByRole("button", { name: "同步数据表" }));
   await waitFor(() => expect(screen.getByRole("button", { name: "下一步" })).toBeEnabled());
   fireEvent.click(screen.getByRole("button", { name: "下一步" }));

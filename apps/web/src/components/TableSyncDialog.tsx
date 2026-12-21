@@ -109,13 +109,13 @@ export function TableSyncDialog({ workspaceId, initialConnection, initialSchema 
   </div>}>
     <div className="flex flex-col gap-4">
       <Steps size="small" current={step} items={[{ title: "连接" }, { title: "库" }, { title: "表" }, { title: "进度与结果" }]} />
-      {error && <Alert type="error" showIcon message={error} />}
+      {error && <Alert type="error" showIcon title={error} />}
       <div className="data-tables-step"><Spin spinning={busy}><div className="flex flex-col gap-4">
         {step === 0 && <Form layout="vertical" component="div"><Form.Item label="数据连接"><Select aria-label="同步连接" className="w-full" placeholder="选择数据连接" value={connection || undefined} options={connections.map((c) => ({ value: c.id, label: c.name }))} onChange={(id) => { setConnection(id); setGroups([]); setSchemas([]); setSelected({}); setFull({}); setInventory({}); setJobs({}); setCreationErrors({}); }} /></Form.Item><Typography.Text type="secondary">选择连接后，可一次同步多个库的数据表结构。</Typography.Text></Form>}
         {step === 1 && <><SectionTitle title="选择库" note="可同时选择多个库" />{!groups.length && !busy && <Empty description="此连接没有可用库" />}{groups.map((g) => <Checkbox key={g} checked={schemas.includes(g)} onChange={(e) => setSchemas((v) => e.target.checked ? [...v, g] : v.filter((s) => s !== g))}>{g}</Checkbox>)}</>}
         {step === 2 && <>
           <div className="flex items-center gap-3"><Input.Search aria-label="搜索同步表" placeholder="搜索表名" allowClear value={search} onChange={(e) => setSearch(e.target.value)} /><Button onClick={() => schemas.forEach((s) => pickAll(s, true))}>全选全部</Button><Button onClick={() => schemas.forEach((s) => pickAll(s, false))}>清空选择</Button></div>
-          <Alert type="info" showIcon message="全选库会同步整个库，并标记已消失的表；部分选择只更新所选表。" />
+          <Alert type="info" showIcon title="全选库会同步整个库，并标记已消失的表；部分选择只更新所选表。" />
           {schemas.map((s) => <section key={s} className="flex flex-col gap-3 border-b border-rule pb-4"><SectionTitle title={s} note={`已选 ${selected[s]?.length ?? 0}/${inventory[s]?.length ?? 0}`} children={<Checkbox aria-label={`全选当前库 ${s}`} checked={full[s] || ((inventory[s]?.length ?? 0) > 0 && selected[s]?.length === inventory[s]?.length)} indeterminate={!full[s] && !!selected[s]?.length && selected[s].length !== inventory[s]?.length} onChange={(e) => pickAll(s, e.target.checked)}>全选当前库</Checkbox>} />
             <div className="flex flex-wrap gap-3">{(inventory[s] ?? []).filter((t) => t.toLowerCase().includes(search.toLowerCase())).map((t) => <Checkbox key={t} aria-label={`${s}.${t}`} checked={selected[s]?.includes(t) ?? false} onChange={(e) => { setFull((v) => ({ ...v, [s]: false })); setSelected((v) => ({ ...v, [s]: e.target.checked ? [...(v[s] ?? []), t] : (v[s] ?? []).filter((n) => n !== t) })); }}>{t}</Checkbox>)}</div>
             {!inventory[s]?.length && <Typography.Text type="secondary">库中没有可见表，仍可全选同步以更新消失状态。</Typography.Text>}
@@ -123,11 +123,11 @@ export function TableSyncDialog({ workspaceId, initialConnection, initialSchema 
         </>}
         {step === 3 && <>
           {running && <Typography.Text type="secondary">任务进行中，关闭弹窗后仍会继续；再次打开可查看进度。</Typography.Text>}
-          {Object.entries(creationErrors).map(([s, e]) => <Alert key={s} type="error" showIcon message={`${s}：${e}`} action={<Button disabled={running || busy} onClick={() => void start([s])}>重试创建任务</Button>} />)}
+          {Object.entries(creationErrors).map(([s, e]) => <Alert key={s} type="error" showIcon title={`${s}：${e}`} action={<Button disabled={running || busy} onClick={() => void start([s])}>重试创建任务</Button>} />)}
           {Object.entries(jobs).map(([s, job]) => <section key={s} className="flex flex-col gap-3 border-b border-rule pb-4">
             <SectionTitle title={s} children={!activeJob(job) && job.state !== "succeeded" ? <Button size="small" loading={busy} disabled={running} onClick={() => void retry(s, job)}>重试失败批次</Button> : undefined} />
             <div className="flex flex-wrap items-center gap-3"><StatusMark state={job.state === "succeeded" ? "mapped" : activeJob(job) ? "partial" : "error"} label={labels[job.state]} /><Typography.Text type="secondary">{job.total === null ? "正在发现数据表" : `已处理 ${job.processed}/${job.total}，成功 ${job.available}，失败 ${job.failed}`} · 累计 {job.duration_ms} ms</Typography.Text></div>
-            {job.error && <Alert type="warning" showIcon message={job.error} />}
+            {job.error && <Alert type="warning" showIcon title={job.error} />}
             <Table size="small" rowKey="id" pagination={false} dataSource={job.batches} columns={[{ title: "批次", dataIndex: "ordinal", render: (v: number) => v + 1 }, { title: "表数", key: "tables", render: (_, b) => b.tables.length }, { title: "耗时（ms）", dataIndex: "duration_ms" }, { title: "尝试次数", dataIndex: "attempt" }, { title: "结果", key: "result", render: (_, b) => b.error || (b.state === "succeeded" ? "已完成" : b.state === "interrupted" ? "已中断" : b.state === "failed" ? "失败" : b.state === "queued" ? "等待同步" : "处理中") }]} />
             {!activeJob(job) && <Collapse items={[{ key: "tables", label: "查看每张表结果", children: <Table size="small" rowKey="table_name" pagination={{ pageSize: 20, showSizeChanger: false }} dataSource={job.batches.flatMap((b) => b.results)} columns={[{ title: "表名", dataIndex: "table_name" }, { title: "结果", key: "state", render: (_, r) => r.error || (r.state === "succeeded" ? "已登记" : r.state === "missing" ? "当前不可见或不存在" : "同步失败") }]} /> }]} />}
           </section>)}

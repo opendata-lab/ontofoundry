@@ -88,7 +88,7 @@ export function LoginPage() {
         </div>
 
         {oauthError && (
-          <Alert type="error" showIcon role="alert" className="mb-4" message={oauthError} />
+          <Alert type="error" showIcon role="alert" className="mb-4" title={oauthError} />
         )}
 
         {localLogin && (
@@ -121,7 +121,7 @@ export function LoginPage() {
                 showIcon
                 role="alert"
                 className="mb-4"
-                message={submitError}
+                title={submitError}
               />
             )}
             <Form.Item className="mb-0">
@@ -153,7 +153,7 @@ export function LoginPage() {
             type="warning"
             showIcon
             role="alert"
-            message="当前未启用任何登录方式，请联系管理员检查配置。"
+            title="当前未启用任何登录方式，请联系管理员检查配置。"
           />
         )}
       </Panel>

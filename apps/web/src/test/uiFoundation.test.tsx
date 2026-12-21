@@ -96,7 +96,7 @@ describe("Ant Design inside the app providers", () => {
     fireEvent.click(screen.getByRole("button", { name: "新建指标" }));
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByText("表单内容")).toBeInTheDocument();
-    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "关闭" }));
     await waitFor(() => expect(screen.queryByText("表单内容")).not.toBeVisible());
   });
 });

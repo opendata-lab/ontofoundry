@@ -26,7 +26,7 @@ it("reads a fixed-version summary and navigates with the same version without a 
   expect(api.catalog).toHaveBeenCalledWith("w", expect.objectContaining({ version_id: "v7", kind: "object_type", limit: 20 }));
   expect(modelingApi.snapshot).not.toHaveBeenCalled();
   expect(api.presentation).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByTitle("下一页"));
+  fireEvent.click(screen.getByRole("button", { name: "下一页" }));
   await waitFor(() => expect(api.catalog).toHaveBeenLastCalledWith("w", expect.objectContaining({ version_id: "v7", cursor: "page-two" })));
 });
 it("resets the cursor when the search changes", async () => {
