@@ -1,4 +1,5 @@
-import { Alert, AutoComplete, Button, Checkbox, Empty, Input, Select, Table, Tag, Tooltip, Typography } from "antd";
+import { ProTable, type ProColumns } from "@ant-design/pro-components";
+import { Alert, AutoComplete, Button, Checkbox, Empty, Input, Select, Tag, Tooltip, Typography } from "antd";
 import { useState } from "react";
 import { ContentBlock, SectionTitle, SourceFieldsLayout } from "../layout";
 import { CircleHelp, Plus, Trash2 } from "lucide-react";
@@ -160,13 +161,25 @@ export function PropertiesPanel(props: PanelProps<ObjectType> & { initialPropert
       </ContentBlock>
     } fields={
       <ContentBlock>
-        <SectionTitle title="字段" note={`${record.properties.length} 个`}>
+        <SectionTitle
+          title="字段"
+          note={
+            record.total > 0 && record.mode !== "virtual" && record.mode !== "unbound"
+              ? `已绑定 ${record.covered} / ${record.total}`
+              : `${record.properties.length} 个`
+          }
+        >
           {editing && <Button size="small" icon={<Plus size={14} />} onClick={addProperty}>添加属性</Button>}
         </SectionTitle>
         <Input className="w-inspector-search max-w-full" size="small" type="search" aria-label="搜索属性" placeholder="搜索名称或英文标识" allowClear value={query} onChange={(event) => setQuery(event.target.value)} />
         {editing && lockedIdentifier && <Alert type="info" showIcon title={lockedIdentifier} />}
-        <Table<MappedProperty>
+        <ProTable<MappedProperty>
           size="small"
+          className="of-pro-table"
+          cardProps={false}
+          search={false}
+          options={false}
+          toolBarRender={false}
           rowKey={(row) => row.property.id}
           pagination={false}
           dataSource={rows}
@@ -211,7 +224,7 @@ export function PropertiesPanel(props: PanelProps<ObjectType> & { initialPropert
             } },
             { title: "描述", key: "description", render: (_, row) => editing && !row.inheritedFrom ? <Input.TextArea size="small" aria-label={`${row.property.display_name || row.property.name || "属性"}描述`} autoSize={{ minRows: 1, maxRows: 6 }} value={row.property.description} onChange={(event) => setProperty(row.property, { description: event.target.value })} /> : <Text className="block max-w-property-binding whitespace-normal" type={row.property.description ? undefined : "secondary"}>{row.property.description || "—"}</Text> },
             ...(editing ? [{ title: "操作", key: "actions", fixed: "right" as const, width: "var(--property-actions-column)", render: (_: unknown, row: MappedProperty) => !row.inheritedFrom && <Button danger type="text" size="small" aria-label={`删除属性 ${row.property.display_name || row.property.name}`} icon={<Trash2 size={14} />} onClick={() => change(deleteProperty(draft, type, row.property))} /> }] : []),
-          ]}
+          ] as ProColumns<MappedProperty>[]}
         />
       </ContentBlock>
     } />

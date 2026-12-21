@@ -296,15 +296,17 @@ export function PublishedTypeCatalogPage({ initialKind }: { initialKind: "object
           label: `${LABELS[tabKey]} ${result?.counts[COUNT[tabKey]] ?? 0}`,
           children: tabKey !== tab ? null : (
             <PageBody>
-              <Panel>
-                <ProTable<CatalogItem>
-                  rowKey="id"
-                  className="of-pro-table of-pro-table-selectable"
-                  cardProps={false}
-                  search={false}
-                  defaultSize="middle"
-                  columns={columns}
-                  dataSource={items}
+              <div className={`of-catalog-quick-host ${drawerOpen ? "of-catalog-quick-host-open" : ""}`}>
+                <Panel>
+                  <ProTable<CatalogItem>
+                    rowKey="id"
+                    className="of-pro-table of-pro-table-selectable"
+                    cardProps={false}
+                    search={false}
+                    defaultSize="middle"
+                    columns={columns}
+                    dataSource={items}
+                    scroll={drawerOpen ? { x: "max-content" } : undefined}
                   toolbar={{
                     search: (
                       <div className="flex flex-wrap items-center gap-2">
@@ -397,26 +399,26 @@ export function PublishedTypeCatalogPage({ initialKind }: { initialKind: "object
                       />
                     ),
                   }}
+                  />
+                </Panel>
+                <CatalogQuickViewDrawer
+                  open={drawerOpen}
+                  item={quickViewItem}
+                  workspaceId={workspace.id}
+                  versionId={versionId}
+                  canEdit={canEdit}
+                  detailHref={selectedRecord ? itemHref(selectedRecord) : ""}
+                  editHref={selectedRecord ? itemHref(selectedRecord, "edit") : ""}
+                  onClose={() => setDrawerOpen(false)}
+                  onNavigate={(href) => {
+                    setDrawerOpen(false);
+                    navigate(href);
+                  }}
                 />
-              </Panel>
+              </div>
             </PageBody>
           ),
         }))}
-      />
-
-      <CatalogQuickViewDrawer
-        open={drawerOpen}
-        item={quickViewItem}
-        workspaceId={workspace.id}
-        versionId={versionId}
-        canEdit={canEdit}
-        detailHref={selectedRecord ? itemHref(selectedRecord) : ""}
-        editHref={selectedRecord ? itemHref(selectedRecord, "edit") : ""}
-        onClose={() => setDrawerOpen(false)}
-        onNavigate={(href) => {
-          setDrawerOpen(false);
-          navigate(href);
-        }}
       />
 
       {canEdit && (

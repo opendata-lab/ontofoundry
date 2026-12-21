@@ -362,6 +362,7 @@ function DraftTypeCatalogPage({ kind: initialKind = "object_type" }: { kind?: "o
         setting: true,
       }}
       rowClassName={(record) => (drawerOpen && record.id === selectedId ? "of-table-row-selected" : "")}
+      scroll={drawerOpen ? { x: "max-content" } : undefined}
       onRow={(record) => ({
         onClick: () => {
           setSelectedId(record.id);
@@ -489,26 +490,27 @@ function DraftTypeCatalogPage({ kind: initialKind = "object_type" }: { kind?: "o
                   </Panel>
                 </>
               ) : (
-                <Panel>{table}</Panel>
+                <div className={`of-catalog-quick-host ${drawerOpen ? "of-catalog-quick-host-open" : ""}`}>
+                  <Panel>{table}</Panel>
+                  <CatalogQuickViewDrawer
+                    open={drawerOpen}
+                    item={quickViewItem}
+                    workspaceId={workspace.id}
+                    draft={draft}
+                    canEdit={canEdit}
+                    detailHref={selectedRecord ? itemHref(selectedRecord) : ""}
+                    editHref={selectedRecord ? itemHref(selectedRecord, "edit") : ""}
+                    onClose={() => setDrawerOpen(false)}
+                    onNavigate={(href) => {
+                      setDrawerOpen(false);
+                      navigate(href);
+                    }}
+                  />
+                </div>
               )}
             </PageBody>
           ),
         }))}
-      />
-
-      <CatalogQuickViewDrawer
-        open={drawerOpen && tab !== "values"}
-        item={quickViewItem}
-        workspaceId={workspace.id}
-        draft={draft}
-        canEdit={canEdit}
-        detailHref={selectedRecord ? itemHref(selectedRecord) : ""}
-        editHref={selectedRecord ? itemHref(selectedRecord, "edit") : ""}
-        onClose={() => setDrawerOpen(false)}
-        onNavigate={(href) => {
-          setDrawerOpen(false);
-          navigate(href);
-        }}
       />
 
       {canEdit && (

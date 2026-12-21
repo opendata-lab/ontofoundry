@@ -1,4 +1,5 @@
-import { Button, Descriptions, Empty, Form, Input, Select, Table, Tag, TreeSelect, Typography } from "antd";
+import { ProForm, ProTable, type ProColumns } from "@ant-design/pro-components";
+import { Button, Descriptions, Empty, Form, Input, Select, Tag, TreeSelect, Typography } from "antd";
 import { ContentBlock, DetailWorkbench, PanelToolbar, SectionTitle } from "../layout";
 import { ChevronRight, FileText, Plus, Trash2 } from "lucide-react";
 import { useState, type ReactNode } from "react";
@@ -14,9 +15,11 @@ import {
   titleProperty,
   upsert,
 } from "../../lib/coreModel";
+import { diffObjectFields } from "../../lib/elementDiff";
 import { changeType, objectTree, rulesFor, type PanelProps } from "../../lib/elementModel";
 import { newId } from "../../lib/id";
 import { DerivedConditionEditor, DerivedSummary } from "./DerivedConditionEditor";
+import { DirtyFieldLabel } from "./ElementFormParts";
 import { ObjectRelationGraph } from "./ObjectRelationGraph";
 
 const { Text } = Typography;
@@ -86,7 +89,7 @@ export function ElementLink({ children, onClick }: { children: ReactNode; onClic
 
 /** View and edit share their field positions and keep the neighbouring graph in place. */
 export function ObjectBasicPanel(props: PanelProps<ObjectType>) {
-  const { draft, type, editing, open } = props;
+  const { draft, baseDraft, type, editing, open } = props;
   const update = (patch: Partial<ObjectType>) => changeType(props, patch);
   const changeParent = (value?: string) => {
     const nextParent = value ?? null;
@@ -105,24 +108,158 @@ export function ObjectBasicPanel(props: PanelProps<ObjectType>) {
   const parent = byId(draft.object_types, type.extends);
   const kids = children(draft, type.id);
   const title = titleProperty(draft, type.id);
-  const items = [
-    { key: "name", label: "名称", children: editing ? <Input aria-label="名称" value={type.display_name ?? ""} onChange={(event) => update({ display_name: event.target.value })} /> : type.display_name || <span className="text-muted">未填写</span> },
-    { key: "technical", label: "英文标识", children: editing ? <Input aria-label="英文标识" className="font-mono" value={type.name} onChange={(event) => update({ name: event.target.value.trim() })} /> : <code>{type.name}</code> },
-    { key: "description", label: "描述", children: editing ? <Input.TextArea aria-label="描述" autoSize={{ minRows: 1, maxRows: 6 }} value={type.description} onChange={(event) => update({ description: event.target.value })} /> : type.description ? <span className="whitespace-pre-wrap">{type.description}</span> : <Text type="secondary">暂无描述</Text> },
-    { key: "parent", label: "父对象", children: editing ? <TreeSelect aria-label="父对象" className="w-full" allowClear showSearch treeNodeFilterProp="title" treeDefaultExpandAll placeholder="无（根对象）" value={type.extends ?? undefined} treeData={objectTree(draft, type.id)} onChange={changeParent} /> : parent ? <ElementLink onClick={() => open({ kind: "object_type", id: parent.id })}>{parent.display_name || parent.name}</ElementLink> : <Text type="secondary">无（根对象）</Text> },
-    ...(parent ? [{ key: "derived", label: "成员条件", children: editing ? <DerivedConditionEditor key={`${type.id}:${type.extends}`} draft={draft} object={type} onChange={(derived_by) => update({ derived_by })} /> : <DerivedSummary draft={draft} object={type} /> }] : []),
+  const dirtyFields = editing
+    ? diffObjectFields(byId(baseDraft?.object_types ?? [], type.id), type)
+    : new Set<string>();
+  const readItems = [
+    { key: "name", label: "名称", children: type.display_name || <span className="text-muted">未填写</span> },
+    { key: "technical", label: "英文标识", children: <code className="font-mono text-xs">{type.name}</code> },
+    { key: "description", label: "描述", children: type.description ? <span className="whitespace-pre-wrap">{type.description}</span> : <Text type="secondary">暂无描述</Text> },
+    { key: "parent", label: "父对象", children: parent ? <ElementLink onClick={() => open({ kind: "object_type", id: parent.id })}>{parent.display_name || parent.name}</ElementLink> : <Text type="secondary">无（根对象）</Text> },
+    ...(parent ? [{ key: "derived", label: "成员条件", children: <DerivedSummary draft={draft} object={type} /> }] : []),
     ...(kids.length ? [{ key: "children", label: "子对象", children: <span className="flex flex-wrap gap-x-3">{kids.map((child) => <ElementLink key={child.id} onClick={() => open({ kind: "object_type", id: child.id })}>{child.display_name || child.name}</ElementLink>)}</span> }] : []),
-    { key: "title", label: "标题属性", children: editing ? <Select aria-label="标题属性" className="w-full" allowClear showSearch optionFilterProp="label" placeholder="不指定" value={type.title_property_id ?? undefined} options={titleChoices} onChange={(value?: string) => update({ title_property_id: value ?? null })} /> : (title?.display_name || title?.name) ?? <Text type="secondary">未指定</Text> },
-    { key: "synonyms", label: "同义词", children: editing ? <Select mode="tags" aria-label="同义词" className="w-full" open={false} placeholder="输入后回车" value={type.synonyms} onChange={(synonyms: string[]) => update({ synonyms })} /> : <TagsText items={type.synonyms} /> },
-    { key: "tags", label: "标签", children: editing ? <Select mode="tags" aria-label="标签" className="w-full" open={false} placeholder="输入后回车" value={type.tags} onChange={(tags: string[]) => update({ tags })} /> : <TagsText items={type.tags} /> },
+    { key: "title", label: "标题属性", children: (title?.display_name || title?.name) ?? <Text type="secondary">未指定</Text> },
+    { key: "synonyms", label: "同义词", children: <TagsText items={type.synonyms} /> },
+    { key: "tags", label: "标签", children: <TagsText items={type.tags} /> },
   ];
   return (
     <div className="object-overview">
       <div className="object-overview-columns">
         <div className="object-overview-info flex min-w-0 flex-col gap-4">
           <ContentBlock className="flex-1">
-            <SectionTitle title="基本信息" className="min-h-7" />
-            <Form component="div" size="small"><Descriptions size="small" column={1} items={items} /></Form>
+            <SectionTitle title="基本信息" note={editing ? "橙点标记为已改动" : undefined} className="min-h-7" />
+            {editing ? (
+              <ProForm
+                submitter={false}
+                autoFocusFirstInput={false}
+                component="div"
+                layout="horizontal"
+                labelCol={{ flex: "88px" }}
+                wrapperCol={{ flex: "1" }}
+                size="small"
+                className="of-element-pro-form"
+              >
+                <ProForm.Item
+                  label={<DirtyFieldLabel label="名称" dirty={dirtyFields.has("display_name")} />}
+                  className={dirtyFields.has("display_name") ? "of-dirty-field" : undefined}
+                >
+                  <Input
+                    aria-label="名称"
+                    value={type.display_name ?? ""}
+                    onChange={(event) => update({ display_name: event.target.value })}
+                  />
+                </ProForm.Item>
+                <ProForm.Item
+                  label={<DirtyFieldLabel label="英文标识" dirty={dirtyFields.has("name")} />}
+                  className={dirtyFields.has("name") ? "of-dirty-field" : undefined}
+                >
+                  <Input
+                    aria-label="英文标识"
+                    className="font-mono"
+                    value={type.name}
+                    onChange={(event) => update({ name: event.target.value.trim() })}
+                  />
+                </ProForm.Item>
+                <ProForm.Item
+                  label={<DirtyFieldLabel label="描述" dirty={dirtyFields.has("description")} />}
+                  className={dirtyFields.has("description") ? "of-dirty-field" : undefined}
+                >
+                  <Input.TextArea
+                    aria-label="描述"
+                    autoSize={{ minRows: 2, maxRows: 6 }}
+                    value={type.description}
+                    onChange={(event) => update({ description: event.target.value })}
+                  />
+                </ProForm.Item>
+                <ProForm.Item
+                  label={<DirtyFieldLabel label="父对象" dirty={dirtyFields.has("extends")} />}
+                  className={dirtyFields.has("extends") ? "of-dirty-field" : undefined}
+                >
+                  <TreeSelect
+                    aria-label="父对象"
+                    className="w-full"
+                    allowClear
+                    showSearch
+                    treeNodeFilterProp="title"
+                    treeDefaultExpandAll
+                    placeholder="无（根对象）"
+                    value={type.extends ?? undefined}
+                    treeData={objectTree(draft, type.id)}
+                    onChange={changeParent}
+                  />
+                </ProForm.Item>
+                {parent && (
+                  <ProForm.Item
+                    label={<DirtyFieldLabel label="成员条件" dirty={dirtyFields.has("derived_by")} />}
+                    className={dirtyFields.has("derived_by") ? "of-dirty-field" : undefined}
+                  >
+                    <DerivedConditionEditor
+                      key={`${type.id}:${type.extends}`}
+                      draft={draft}
+                      object={type}
+                      onChange={(derived_by) => update({ derived_by })}
+                    />
+                  </ProForm.Item>
+                )}
+                {kids.length > 0 && (
+                  <ProForm.Item label="子对象">
+                    <span className="flex flex-wrap gap-x-3">
+                      {kids.map((child) => (
+                        <ElementLink key={child.id} onClick={() => open({ kind: "object_type", id: child.id })}>
+                          {child.display_name || child.name}
+                        </ElementLink>
+                      ))}
+                    </span>
+                  </ProForm.Item>
+                )}
+                <ProForm.Item
+                  label={<DirtyFieldLabel label="标题属性" dirty={dirtyFields.has("title_property_id")} />}
+                  className={dirtyFields.has("title_property_id") ? "of-dirty-field" : undefined}
+                >
+                  <Select
+                    aria-label="标题属性"
+                    className="w-full"
+                    allowClear
+                    showSearch
+                    optionFilterProp="label"
+                    placeholder="不指定"
+                    value={type.title_property_id ?? undefined}
+                    options={titleChoices}
+                    onChange={(value?: string) => update({ title_property_id: value ?? null })}
+                  />
+                </ProForm.Item>
+                <ProForm.Item
+                  label={<DirtyFieldLabel label="同义词" dirty={dirtyFields.has("synonyms")} />}
+                  className={dirtyFields.has("synonyms") ? "of-dirty-field" : undefined}
+                >
+                  <Select
+                    mode="tags"
+                    aria-label="同义词"
+                    className="w-full"
+                    open={false}
+                    placeholder="输入后回车"
+                    value={type.synonyms}
+                    onChange={(synonyms: string[]) => update({ synonyms })}
+                  />
+                </ProForm.Item>
+                <ProForm.Item
+                  label={<DirtyFieldLabel label="标签" dirty={dirtyFields.has("tags")} />}
+                  className={dirtyFields.has("tags") ? "of-dirty-field" : undefined}
+                >
+                  <Select
+                    mode="tags"
+                    aria-label="标签"
+                    className="w-full"
+                    open={false}
+                    placeholder="输入后回车"
+                    value={type.tags}
+                    onChange={(tags: string[]) => update({ tags })}
+                  />
+                </ProForm.Item>
+              </ProForm>
+            ) : (
+              <Descriptions size="small" column={1} items={readItems} />
+            )}
           </ContentBlock>
           <EvidenceSection workspaceId={draft.workspace_id} evidence={type.evidence} />
         </div>
@@ -202,8 +339,13 @@ export function RulesPanel(props: PanelProps & { initialRuleId?: string }) {
       <DetailWorkbench detailLabel="选中规则详情" primary={
         <>
           <SectionTitle title="规则" note={query || kind !== "all" ? `${rows.length} / ${rules.length} 条` : `${rules.length} 条`} />
-          <Table<Rule>
+          <ProTable<Rule>
             size="small"
+            className="of-pro-table of-pro-table-selectable"
+            cardProps={false}
+            search={false}
+            options={false}
+            toolBarRender={false}
             rowKey="id"
             pagination={false}
             dataSource={rows}
@@ -214,7 +356,7 @@ export function RulesPanel(props: PanelProps & { initialRuleId?: string }) {
               { title: "类型", key: "kind", render: (_, r) => RULE_KINDS[r.rule_kind] },
               { title: "所属", key: "owner", render: (_, r) => ruleOwnerName(draft, r) },
               { title: "操作", key: "detail", render: (_, r) => <Button type="link" size="small" icon={<ChevronRight size={14} />} iconPlacement="end" aria-label={`查看规则${r.display_name || r.name || "未命名规则"}详情`} aria-pressed={r.id === rule?.id} onClick={(event) => { event.stopPropagation(); setSelectedId(r.id); }}>详情</Button> },
-            ]}
+            ] as ProColumns<Rule>[]}
           />
         </>
       } detail={rule ? (

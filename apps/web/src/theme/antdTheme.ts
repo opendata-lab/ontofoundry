@@ -301,9 +301,11 @@ export function antdTheme(read: TokenReader = readRoot): ThemeConfig {
       }),
       Descriptions: defined({
         labelBg: rail,
-        titleMarginBottom: 10,
+        titleMarginBottom: spaceXs,
         itemPaddingBottom: spaceXs,
         contentColor: ink,
+        fontSizeLG: textXs,
+        lineHeightLG: leadingTight,
       }),
       Drawer: defined({
         footerPaddingBlock: 10,

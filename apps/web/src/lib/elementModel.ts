@@ -19,6 +19,7 @@ export type ElementType = ObjectType | LinkType;
 /** What every inspector panel receives; `type` is the inspected element. */
 export type PanelProps<T = ElementType> = {
   draft: Draft;
+  baseDraft?: Draft | null;
   type: T;
   editing: boolean;
   canEdit: boolean;

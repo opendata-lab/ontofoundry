@@ -1,8 +1,9 @@
 import { displayName } from "../../lib/coreModel";
-import { Alert, Button, ConfigProvider, Modal, Spin, Tabs, Tag, Tooltip, Typography } from "antd";
-import { Box, Database, GitBranch, Maximize2, Minimize2, Sigma, Zap } from "lucide-react";
-import { useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { Alert, Breadcrumb, Button, ConfigProvider, Modal, Spin, Tabs, Tag, Tooltip, Typography } from "antd";
+import { Box, Database, GitBranch, Maximize2, Minimize2, Pencil, Save, Sigma, Zap } from "lucide-react";
+import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { flushSync } from "react-dom";
+import { Link } from "react-router-dom";
 import { ApiError, api, modelingApi, publishApi } from "../../api/client";
 import {
   COLLECTION_BY_KIND,
@@ -28,11 +29,14 @@ import { emptyDraft, byId, effectiveActions, effectiveProperties, mappingFor, up
 import { branchProblem } from "../../lib/derivedEditing";
 import { ONTOLOGY_SAVED, notifyOntologySaved, type OntologySaved, type ElementRequest, type ElementTab } from "../../lib/elementInspector";
 import {
+  CATALOG_TAB_LABELS,
   ELEMENT_INSPECTOR_KINDS,
   INSPECTABLE_KINDS,
   INSPECTABLE_NOUN,
   type InspectableKind,
+  type ResourceCatalogTab,
 } from "../../lib/elementKinds";
+import { countElementChanges } from "../../lib/elementDiff";
 import { useElementDetail } from "../../hooks/useElementDetail";
 import { relationsFor, rulesFor, type PanelProps } from "../../lib/elementModel";
 import { preservePropertyBindings, type PropertyBindingEdits } from "../../lib/propertyBindingEditing";
@@ -41,16 +45,16 @@ import { documentDisplayText } from "../../lib/instanceDisplay";
 import { metricErrors, newMetric, storedMetric } from "../../lib/metricEditing";
 import { objectMapping, shortObjectName } from "../../lib/objectMapping";
 import { newDataset } from "../../lib/datasetEditing";
-import { ContentBlock, ContentBlockScope, PageBody, PageHeader, PageTabs, Panel, PanelToolbar, SectionTitle, StatusMark } from "../layout";
+import { ContentBlock, ContentBlockScope, PageBody, PageHeader, PageTabs, Panel, PanelToolbar, SectionTitle } from "../layout";
 import { KIND } from "../proposals/elementMeta";
 import { ActionDefinitionTag, ActionReadOnlyPanel, ObjectActionsPanel } from "./ActionPanel";
 import { DatasetPanel } from "./DatasetPanel";
+import { StatusPill } from "./ElementFormParts";
 import { ElementInstances } from "./ElementInstances";
 import { ObjectBasicPanel, RulesPanel } from "./ElementPanels";
 import { joinProblem } from "../../lib/objectMappingEditing";
 import { LinkOverviewPanel } from "./LinkOverviewPanel";
 import { LinkDetailsPanel } from "./LinkDetailsPanel";
-import { MappingStatusIcon } from "./MappingWidgets";
 import { MetricPanel } from "./MetricPanel";
 import { PropertiesPanel } from "./PropertyMappingTable";
 import { RelationsPanel } from "./RelationMappingTable";
@@ -72,6 +76,13 @@ type ImpactPreview = {
 const KINDS: Set<string> = ELEMENT_INSPECTOR_KINDS;
 const NEW_KINDS: readonly EditableInspectKind[] = INSPECTABLE_KINDS.filter((k): k is EditableInspectKind => k !== "action");
 const NOUN = INSPECTABLE_NOUN;
+const CATALOG_TAB_BY_KIND: Record<InspectKind, ResourceCatalogTab> = {
+  object_type: "entities",
+  link_type: "relations",
+  metric: "metrics",
+  dataset: "datasets",
+  action: "actions",
+};
 
 /** Opens the owning resource for a nested element (property, rule, mapping, fact). */
 function resolve(draft: Draft, kind: string, id: string): Resolved {
@@ -755,9 +766,29 @@ export function ElementView({
     setImpactPreview(null);
   };
   const activeSessionId = previewHash ? null : (loaded?.session?.id ?? sessionId);
+  const baseDraft = loaded?.draft ?? null;
+  const unsavedCount = useMemo(() => {
+    if (!editing || !draft || !element) return 0;
+    const diffCount = countElementChanges(baseDraft, draft, kind, element.id);
+    if (diffCount > 0) return diffCount;
+    return dirty || creating ? 1 : 0;
+  }, [editing, baseDraft, draft, kind, element, dirty, creating]);
+  const saveRef = useRef(save);
+  saveRef.current = save;
+  useEffect(() => {
+    if (!active || !editing || busy || impactPreview || !element || (!dirty && !creating)) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
+        event.preventDefault();
+        void saveRef.current();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [active, editing, busy, impactPreview, element, dirty, creating]);
   const panel: PanelProps | null =
     draft && (object || link)
-      ? { draft, type: (object ?? link)!, editing, canEdit: canEdit && !previewHash, sessionId: activeSessionId, versionId: loaded?.versionId ?? undefined, partialRead: loaded?.complete === false, change, open }
+      ? { draft, baseDraft, type: (object ?? link)!, editing, canEdit: canEdit && !previewHash, sessionId: activeSessionId, versionId: loaded?.versionId ?? undefined, partialRead: loaded?.complete === false, change, open }
       : null;
   const Icon = { object_type: Box, link_type: GitBranch, metric: Sigma, dataset: Database, action: Zap }[kind];
   const record = draft && object ? objectMapping(draft, object) : null;
@@ -780,6 +811,7 @@ export function ElementView({
           key={readScope}
           active={panelActive}
           draft={draft}
+          baseDraft={baseDraft}
           metric={element as Metric}
           editing={editing}
           canPreview={member && !previewHash}
@@ -796,7 +828,7 @@ export function ElementView({
     if (kind === "action")
       return <ActionReadOnlyPanel draft={draft} action={element as Action} open={open} />;
     if (kind === "dataset")
-      return <DatasetPanel key={readScope} active={panelActive} draft={draft} dataset={element as Dataset} editing={editing} change={change} open={open} tab={tab} canPreview={member} revision={loaded?.session?.revision} />;
+      return <DatasetPanel key={readScope} active={panelActive} draft={draft} baseDraft={baseDraft} dataset={element as Dataset} editing={editing} change={change} open={open} tab={tab} canPreview={member} revision={loaded?.session?.revision} />;
     if (!panel) return null;
     if (object) {
       const props = panel as PanelProps<ObjectType>;
@@ -840,10 +872,18 @@ export function ElementView({
     reportElement?.(modal ? { dirty, busy } : { title: displayName(element) || title, dirty, busy });
     return () => reportElement?.({ dirty: false, busy: false });
   }, [modal, title, element, dirty, busy, reportElement]);
-  const status = record && record.mode !== "virtual" && record.mode !== "unbound" && (
-    <span className="flex items-center gap-2 text-xs font-normal">
-      <MappingStatusIcon state={record.state} label={record.label} />
-    </span>
+  const statusPill = record && (
+    record.mode === "virtual" ? (
+      <StatusPill tone="neutral">虚拟父对象</StatusPill>
+    ) : record.mode === "unbound" ? (
+      <StatusPill tone="neutral">未绑定数据集</StatusPill>
+    ) : record.state === "partial" ? (
+      <StatusPill tone="warning">部分映射 {record.covered}/{record.total}</StatusPill>
+    ) : record.state === "mapped" ? (
+      <StatusPill tone="success">已映射</StatusPill>
+    ) : (
+      <StatusPill tone="neutral">{record.label}</StatusPill>
+    )
   );
   const control = modal ? "small" : "middle";
   const refreshPublished = async () => {
@@ -860,20 +900,37 @@ export function ElementView({
   };
   const actions = (
     <>
-      {!modal && status}
       {versionChanged && <Button size={control} disabled={editing || busy} onClick={() => void refreshPublished()}>版本已更新，刷新</Button>}
-      {notice && <StatusMark state="mapped" label={notice} className="font-normal" role="status" />}
+      {editing && unsavedCount > 0 && (
+        <StatusPill tone="warning" dot className="font-semibold">
+          {unsavedCount} 处未保存修改
+        </StatusPill>
+      )}
+      {notice && (
+        <StatusPill tone="success" role="status" className="font-semibold">
+          ✓ {notice}
+        </StatusPill>
+      )}
       {!editing && canEdit && kind !== "action" && !previewHash && element && (
-        <Button size={control} onClick={() => void beginEdit()} disabled={!loaded || busy}>
+        <Button size={control} icon={<Pencil className="size-icon-sm" />} onClick={() => void beginEdit()} disabled={!loaded || busy}>
           编辑
         </Button>
       )}
       {editing && (
         <>
           <Button size={control} disabled={busy} onClick={cancel}>取消</Button>
-          <Button size={control} type="primary" loading={busy} disabled={!element || (!dirty && !creating)} onClick={() => void save()}>
-            保存
-          </Button>
+          <Tooltip title="保存修改 (⌘S)">
+            <Button
+              size={control}
+              type="primary"
+              icon={<Save className="size-icon-sm" />}
+              loading={busy}
+              disabled={!element || (!dirty && !creating)}
+              onClick={() => void save()}
+            >
+              保存
+            </Button>
+          </Tooltip>
         </>
       )}
       {modal && element && !creating && (
@@ -901,7 +958,7 @@ export function ElementView({
     label: (
       <span>
         {tab.label}
-        {tab.count !== undefined && <span className="ml-1 text-xs text-muted">{tab.count}</span>}
+        {tab.count !== undefined && <span className="ml-1 tabular-nums text-xs text-muted">{tab.count}</span>}
       </span>
     ),
   }));
@@ -1001,24 +1058,35 @@ export function ElementView({
     </Modal>
   );
   const heading = (
-    <span className="flex flex-wrap items-baseline gap-2" aria-label={displayName(element) || title}>
+    <span className="flex flex-wrap items-center gap-2" aria-label={displayName(element) || title}>
       <span className={modal ? "text-lg" : undefined}>{title}</span>
-      {technical && <code className="text-xs font-normal text-muted">{technical}</code>}
+      {technical && <Tag className="m-0 font-mono text-xs font-normal">{technical}</Tag>}
+      {statusPill}
       {kind === "action" && <ActionDefinitionTag />}
     </span>
   );
   if (!modal) {
+    const catalogTab = CATALOG_TAB_BY_KIND[kind];
+    const catalogSessionSuffix = activeSessionId ? `?session=${encodeURIComponent(activeSessionId)}` : "";
+    const catalogKindQuery = new URLSearchParams({ catalogTab });
+    if (activeSessionId) catalogKindQuery.set("session", activeSessionId);
+    const breadcrumb = (
+      <Breadcrumb
+        items={[
+          { title: <Link to={`/workspaces/${workspace.id}/view`}>{workspace.name}</Link> },
+          { title: <Link to={`/workspaces/${workspace.id}/objects${catalogSessionSuffix}`}>本体对象</Link> },
+          { title: <Link to={`/workspaces/${workspace.id}/objects?${catalogKindQuery}`}>{CATALOG_TAB_LABELS[catalogTab]}</Link> },
+          { title },
+        ]}
+      />
+    );
     const pageTitle = (
       <span className="flex items-center gap-2">
         <Icon size={16} className="flex-none text-accent" />
         {heading}
       </span>
     );
-    const pageNote = (
-      <span className="flex items-center gap-3">
-        {previewHash ? "待发布预览" : loaded?.session ? "建模会话草稿" : null}
-      </span>
-    );
+    const pageNote = previewHash ? "待发布预览" : loaded?.session ? "建模会话草稿" : undefined;
     const pageContent = <PageBody>{separateBlocks ? main : <Panel fill>{main}</Panel>}</PageBody>;
     return (
       <div className="flex h-full min-h-0 flex-col bg-canvas">
@@ -1026,13 +1094,14 @@ export function ElementView({
           <PageTabs
             title={pageTitle}
             note={pageNote}
+            breadcrumb={breadcrumb}
             actions={actions}
             activeKey={selectedTab}
             onChange={(key) => !busy && selectTab(key as ElementTab)}
             items={tabItems.map((tab) => ({ ...tab, children: tab.key === selectedTab ? pageContent : null }))}
           />
         ) : <>
-          <PageHeader title={pageTitle} note={pageNote}>{actions}</PageHeader>
+          <PageHeader title={pageTitle} note={pageNote} breadcrumb={breadcrumb}>{actions}</PageHeader>
           {pageContent}
         </>}
         {impact}
@@ -1063,9 +1132,8 @@ export function ElementView({
           </span>
           <div className="flex min-w-0 flex-1 flex-col">
             {heading}
-            {status && <span className="mt-1">{status}</span>}
           </div>
-          <div className="flex items-center gap-1">{actions}</div>
+          <div className="flex items-center gap-1.5">{actions}</div>
         </div>
       }
     >

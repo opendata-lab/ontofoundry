@@ -1,4 +1,5 @@
-import { Button, Descriptions, Empty, Input, Table, Tag, Typography } from "antd";
+import { ProTable, type ProColumns } from "@ant-design/pro-components";
+import { Button, Descriptions, Empty, Input, Tag, Typography } from "antd";
 import { ChevronRight } from "lucide-react";
 import { useState } from "react";
 import type { Action, ActionEffect, ActionParameter, Draft, ObjectType } from "../../api/types";
@@ -18,8 +19,13 @@ export function ActionDefinitionTag() {
 function ActionParametersTable({ draft, parameters }: { draft: Draft; parameters: ActionParameter[] }) {
   if (!parameters.length) return <Text type="secondary">无参数</Text>;
   return (
-    <Table<ActionParameter>
+    <ProTable<ActionParameter>
       size="small"
+      className="of-pro-table"
+      cardProps={false}
+      search={false}
+      options={false}
+      toolBarRender={false}
       rowKey="name"
       pagination={false}
       dataSource={parameters}
@@ -62,7 +68,7 @@ function ActionParametersTable({ draft, parameters }: { draft: Draft; parameters
           key: "description",
           render: (_, p) => (p.description ? <span className="whitespace-pre-wrap">{p.description}</span> : <Text type="secondary">—</Text>),
         },
-      ]}
+      ] as ProColumns<ActionParameter>[]}
     />
   );
 }
@@ -102,8 +108,13 @@ function ActionEffectsTable({
 }) {
   if (!effects.length) return <Text type="secondary">未声明效果</Text>;
   return (
-    <Table<ActionEffect>
+    <ProTable<ActionEffect>
       size="small"
+      className="of-pro-table"
+      cardProps={false}
+      search={false}
+      options={false}
+      toolBarRender={false}
       rowKey={effectKey}
       pagination={false}
       dataSource={effects}
@@ -124,7 +135,7 @@ function ActionEffectsTable({
           key: "description",
           render: (_, e) => (e.description ? <span className="whitespace-pre-wrap">{e.description}</span> : <Text type="secondary">—</Text>),
         },
-      ]}
+      ] as ProColumns<ActionEffect>[]}
     />
   );
 }
@@ -256,8 +267,13 @@ export function ObjectActionsPanel({
         primary={
           <>
             <SectionTitle title="动作" note={normalized ? `${rows.length} / ${all.length} 个` : `${all.length} 个`} />
-            <Table<Inherited<Action>>
+            <ProTable<Inherited<Action>>
               size="small"
+              className="of-pro-table of-pro-table-selectable"
+              cardProps={false}
+              search={false}
+              options={false}
+              toolBarRender={false}
               rowKey={(r) => r.definition.id}
               pagination={false}
               dataSource={rows}
@@ -324,7 +340,7 @@ export function ObjectActionsPanel({
                     </Button>
                   ),
                 },
-              ]}
+              ] as ProColumns<Inherited<Action>>[]}
             />
           </>
         }

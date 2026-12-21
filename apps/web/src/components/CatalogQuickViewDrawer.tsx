@@ -135,8 +135,10 @@ export function CatalogQuickViewDrawer({
       open={open && Boolean(item)}
       onClose={onClose}
       mask={false}
+      autoFocus={false}
       closable={false}
       destroyOnHidden
+      getContainer={false}
       size={410}
       rootClassName="of-quick-drawer"
       title={

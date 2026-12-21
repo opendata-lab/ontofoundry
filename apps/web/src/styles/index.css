@@ -55,11 +55,6 @@
   .of-pro-descriptions .ant-descriptions-header {
     margin-bottom: var(--space-xs);
   }
-  .of-pro-descriptions .ant-descriptions-title {
-    font-size: var(--text-xs);
-    font-weight: 600;
-    color: var(--color-ink);
-  }
   .of-pro-descriptions .ant-descriptions-item-label {
     width: var(--quick-view-label-width);
     font-size: var(--text-xs);
@@ -71,6 +66,13 @@
     font-size: var(--text-xs);
     padding: 5px 10px;
     overflow-wrap: anywhere;
+  }
+  .of-dirty-field .ant-input,
+  .of-dirty-field .ant-input-outlined,
+  .of-dirty-field .ant-select-outlined,
+  .of-dirty-field .ant-select-outlined .ant-select-selector {
+    border-color: var(--color-dirty-border);
+    background-color: var(--color-dirty-bg);
   }
 }
 
