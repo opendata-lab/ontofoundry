@@ -23,7 +23,7 @@ test("builder empty session aligns conversation guidance and results in two colu
   await expect(page.getByRole("heading", { name: "构建配置", exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "选择会话模式", exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "发送", exact: true })).toBeDisabled();
-  await expect(page.getByRole("button", { name: "发布本体", exact: true })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "发布预览", exact: true })).toBeDisabled();
   await page.evaluate(() => document.fonts.ready);
   await expect(page).toHaveScreenshot("builder-empty-session.png", { fullPage: true });
 });
@@ -41,8 +41,8 @@ test("builder unpublished changes retain session history and new session clears 
   await expect(review.getByRole("article")).toHaveCount(2);
   await expect(review.getByRole("button", { name: "展开 供应商 的属性（1）", exact: true })).toHaveAttribute("aria-expanded", "false");
   await expect(page.getByRole("heading", { name: "供应商范围修订", exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "建模历史", exact: true }).click();
-  const history = page.getByRole("dialog", { name: "建模历史", exact: true });
+  await page.getByRole("button", { name: "历史会话", exact: true }).click();
+  const history = page.getByRole("dialog", { name: "历史会话", exact: true });
   await expect(history.getByRole("cell", { name: "供应商范围修订", exact: true })).toBeVisible();
   await history.getByRole("row").filter({ hasText: "供应商范围修订" }).click();
   await expect(history).not.toBeVisible();
@@ -60,7 +60,7 @@ test("builder draft opens element modal from model results", async ({ page }) =>
   await page.goto(`${base}/builder?session=${REVIEW_SESSION_ID}&panel=changes`);
   await expect(page.getByRole("heading", { name: "供应商范围修订", exact: true })).toBeVisible();
   await page.getByRole("tab", { name: /^本体草稿/ }).click();
-  await expect(page.getByRole("button", { name: "发布本体", exact: true })).toBeEnabled();
+  await expect(page.getByRole("button", { name: "发布预览", exact: true })).toBeEnabled();
   await expect(page.getByLabel("模型分类", { exact: true }).getByRole("button")).toHaveCount(10);
   await page.getByRole("button", { name: "供应商", exact: true }).click();
   const dialog = page.getByRole("dialog");
@@ -396,8 +396,8 @@ test("builder resets permission mode to plan when opening an unexecuted historic
   await permissionSelect.selectOption("acceptEdits");
   await expect(permissionSelect).toHaveValue("acceptEdits");
 
-  await page.getByRole("button", { name: "建模历史", exact: true }).click();
-  const history = page.getByRole("dialog", { name: "建模历史", exact: true });
+  await page.getByRole("button", { name: "历史会话", exact: true }).click();
+  const history = page.getByRole("dialog", { name: "历史会话", exact: true });
   await history.getByRole("row").filter({ hasText: "供应商范围修订" }).click();
   await expect(history).not.toBeVisible();
   await expect(page).toHaveURL(new RegExp(`/builder\\?session=${REVIEW_SESSION_ID}$`));

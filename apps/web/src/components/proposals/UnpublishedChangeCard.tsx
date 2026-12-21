@@ -1,6 +1,6 @@
-import { Button, Popover, Tag, Tooltip, Typography } from "antd";
-import { FileText, RotateCcw } from "lucide-react";
-import type { DraftIssue, EvidenceView, ImportProvenance, UnpublishedChange } from "../../api/types";
+import { Button, Popover, Tooltip, Typography } from "antd";
+import { RotateCcw } from "lucide-react";
+import type { DraftIssue, EvidenceView, FieldChange, ImportProvenance, UnpublishedChange } from "../../api/types";
 import type { UndoItemError } from "../../hooks/useUnpublishedChanges";
 import { ActionDefinitionTag } from "../elements/ActionPanel";
 import { StatusMark } from "../layout";
@@ -9,6 +9,62 @@ import { ReviewEvidence } from "./EvidencePopover";
 import { formatChangeActor, reviewKindName, unpublishedFieldChanges, valueText } from "./reviewMeta";
 
 const { Text } = Typography;
+
+const ACTION_TAG_CLASS: Record<UnpublishedChange["action"], string> = {
+  added: "of-change-tag of-change-tag-added",
+  updated: "of-change-tag of-change-tag-updated",
+  removed: "of-change-tag of-change-tag-removed",
+};
+
+const PREVIEW_FIELD_PRIORITY = [
+  "description",
+  "value_kind",
+  "expression",
+  "table_name",
+  "binding_mode",
+  "multiplicity",
+  "tags",
+  "display_name",
+  "name",
+];
+
+function isBlank(value: unknown): boolean {
+  return value == null || value === "" || (Array.isArray(value) && value.length === 0);
+}
+
+function previewText(value: unknown): string {
+  if (Array.isArray(value) && value.length > 0 && value.every((entry) => typeof entry === "string")) {
+    return value.join("、");
+  }
+  return valueText(value);
+}
+
+function isTrivialSnapshotValue(path: string, value: unknown): boolean {
+  if (isBlank(value) || value === false) return true;
+  return path === "owner_type_id" || path === "source_type_id" || path === "target_type_id";
+}
+
+function fieldPriority(path: string): number {
+  const index = PREVIEW_FIELD_PRIORITY.indexOf(path);
+  return index === -1 ? PREVIEW_FIELD_PRIORITY.length : index;
+}
+
+function selectPreviewChanges(item: UnpublishedChange, changes: FieldChange[]): {
+  shown: FieldChange[];
+  extraCount: number;
+} {
+  if (item.action === "updated") {
+    const ordered = [...changes].sort((a, b) => fieldPriority(a.path) - fieldPriority(b.path));
+    return { shown: ordered.slice(0, 2), extraCount: Math.max(0, ordered.length - 2) };
+  }
+  const valueOf = (change: FieldChange) => (item.action === "added" ? change.after : change.before);
+  const meaningful = changes
+    .filter((change) => !isTrivialSnapshotValue(change.path, valueOf(change)))
+    .sort((a, b) => fieldPriority(a.path) - fieldPriority(b.path));
+  const nonIdentity = meaningful.filter((change) => change.path !== "display_name" && change.path !== "name");
+  const pool = nonIdentity.length > 0 ? nonIdentity : meaningful;
+  return { shown: pool.slice(0, 2), extraCount: Math.max(0, pool.length - 2) };
+}
 
 function provenanceSummary(entries: ImportProvenance[]): string {
   const first = entries[0];
@@ -50,19 +106,22 @@ export function UnpublishedChangeCard({
   onFocusBlocker?: (targetId: string) => void;
 }) {
   const changes = unpublishedFieldChanges(item);
-  const first = changes.find((entry) => entry.path === "display_name" || entry.path === "name") ?? changes[0];
-  const before = first ? valueText(first.before) : "无字段变化";
-  const after = first ? valueText(first.after) : "补充证据";
+  const { shown, extraCount } = selectPreviewChanges(item, changes);
   const actor = formatChangeActor(item);
   const dependents = item.dependent_event_ids.length;
   const canUndo = canEdit && Boolean(item.undo_event_id);
+  const hasMetaChips =
+    item.target_kind !== "object_type" ||
+    dependents > 0 ||
+    provenance.length > 0 ||
+    issues.length > 0;
 
   return (
     <article
       tabIndex={0}
       data-row={item.target_id}
       aria-label={`${reviewKindName(item.target_kind)} ${item.display_name}，${UNPUBLISHED_ACTION[item.action]}${actor ? `，${actor}` : ""}。按 Enter 查看详情`}
-      className="flex cursor-pointer items-start gap-2 border-b border-rule-soft px-4 py-2 outline-none hover:bg-surface-soft focus-visible:bg-accent-soft"
+      className="of-change-card cursor-pointer outline-none"
       onClick={(event) => {
         if (!(event.target as HTMLElement).closest("button,input,label,.ant-popover")) onOpen(item);
       }}
@@ -73,11 +132,10 @@ export function UnpublishedChangeCard({
         }
       }}
     >
-      <div className="flex min-w-0 flex-1 flex-col gap-1">
-        <div className="flex min-w-0 flex-wrap items-center gap-1">
-          <Tag className="m-0">{reviewKindName(item.target_kind)}</Tag>
-          {item.target_kind === "action" && <ActionDefinitionTag />}
-          <span className="truncate text-sm font-medium text-ink" title={item.display_name}>
+      <header className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 border-b border-rule-soft bg-rail px-3 py-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          <span className={ACTION_TAG_CLASS[item.action]}>{UNPUBLISHED_ACTION[item.action]}</span>
+          <span className="truncate text-sm font-semibold text-ink" title={item.display_name}>
             {item.display_name}
           </span>
           {technical && technical !== item.display_name && (
@@ -85,70 +143,141 @@ export function UnpublishedChangeCard({
               {technical}
             </code>
           )}
-          <Tag className="m-0">{UNPUBLISHED_ACTION[item.action]}</Tag>
-          {actor && (
-            <Text type="secondary" className="text-xs">
-              {actor}
-            </Text>
+        </div>
+        <div className="ml-auto flex shrink-0 flex-wrap items-center gap-2">
+          {(actor || evidence.length > 0) && (
+            <span className="inline-flex items-center gap-1 text-xs text-muted">
+              {actor && <span>{actor}</span>}
+              {actor && evidence.length > 0 && <span aria-hidden="true">·</span>}
+              {evidence.length > 0 && (
+                <Popover
+                  trigger="click"
+                  placement="bottomLeft"
+                  title="材料证据"
+                  content={
+                    <div className="max-h-review-code w-review-evidence max-w-full overflow-auto">
+                      <ReviewEvidence evidence={evidence} />
+                    </div>
+                  }
+                >
+                  <Button
+                    size="small"
+                    type="text"
+                    className="h-auto px-1 py-0 text-xs text-muted"
+                    aria-label={`查看 ${item.display_name} 的证据（${evidence.length} 条）`}
+                  >
+                    {evidence.length} 条证据
+                  </Button>
+                </Popover>
+              )}
+            </span>
           )}
-          {dependents > 0 && (
-            <Tooltip title={`撤销此项将一并撤销 ${dependents} 条关联变更`}>
-              <Tag className="m-0">级联 {dependents} 项</Tag>
-            </Tooltip>
-          )}
-          {provenance.length > 0 && (
-            <Tooltip title={provenance[0].quote || provenanceSummary(provenance)}>
-              <Tag className="m-0">{provenanceSummary(provenance)}</Tag>
-            </Tooltip>
-          )}
-          {issues.length > 0 && (
+          {canUndo && (
             <Tooltip
               title={
-                <ul className="m-0 pl-4">
-                  {issues.map((issue, index) => (
-                    <li key={`${issue.code}:${index}`}>{issue.message}</li>
-                  ))}
-                </ul>
-              }
-            >
-              <StatusMark state="partial" label="待完善" />
-            </Tooltip>
-          )}
-          {evidence.length > 0 && (
-            <Popover
-              trigger="click"
-              placement="bottomLeft"
-              title="材料证据"
-              content={
-                <div className="max-h-review-code w-review-evidence max-w-full overflow-auto">
-                  <ReviewEvidence evidence={evidence} />
-                </div>
+                busy && !undoing
+                  ? "正在刷新修改清单，请稍候"
+                  : dependents > 0
+                    ? `撤销此项修改（将一并撤销 ${dependents} 条关联变更）`
+                    : "撤销此项修改"
               }
             >
               <Button
                 size="small"
-                type="text"
-                aria-label={`查看 ${item.display_name} 的证据（${evidence.length} 条）`}
-                icon={<FileText size={13} />}
+                loading={undoing}
+                disabled={busy}
+                aria-label={`撤销 ${item.display_name}`}
+                icon={<RotateCcw size={12} />}
+                onClick={() => onUndo(item)}
               >
-                {evidence.length}
+                撤销
               </Button>
-            </Popover>
+            </Tooltip>
           )}
         </div>
-        <div
-          className="flex min-w-0 items-center gap-1 text-xs"
-          title={`${fieldLabel(first?.path ?? "display_name")}：${before} → ${after}`}
-        >
-          <Text type="secondary" className="max-w-2/5 truncate line-through">
-            {before}
-          </Text>
-          <Text type="secondary">→</Text>
-          <strong className="truncate">{after}</strong>
-          {changes.length > 1 && <Text type="secondary">+{changes.length - 1}</Text>}
-        </div>
+      </header>
+      <div className="flex flex-col gap-1.5 px-3 py-2 text-xs">
+        {hasMetaChips && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {item.target_kind !== "object_type" && (
+              <span className="of-change-tag">{reviewKindName(item.target_kind)}</span>
+            )}
+            {item.target_kind === "action" && <ActionDefinitionTag />}
+            {dependents > 0 && (
+              <Tooltip title={`撤销此项将一并撤销 ${dependents} 条关联变更`}>
+                <span className="of-change-tag">级联 {dependents} 项</span>
+              </Tooltip>
+            )}
+            {provenance.length > 0 && (
+              <Tooltip title={provenance[0].quote || provenanceSummary(provenance)}>
+                <span className="of-change-tag">{provenanceSummary(provenance)}</span>
+              </Tooltip>
+            )}
+            {issues.length > 0 && (
+              <Tooltip
+                title={
+                  <ul className="m-0 pl-4">
+                    {issues.map((issue, index) => (
+                      <li key={`${issue.code}:${index}`}>{issue.message}</li>
+                    ))}
+                  </ul>
+                }
+              >
+                <StatusMark state="partial" label="待完善" />
+              </Tooltip>
+            )}
+          </div>
+        )}
+        {shown.length > 0 ? (
+          <div className="flex flex-col gap-1 leading-base">
+            {shown.map((change) => {
+              const label = fieldLabel(change.path);
+              const beforeBlank = isBlank(change.before);
+              const afterBlank = isBlank(change.after);
+              if (item.action === "added" || (item.action === "updated" && beforeBlank && !afterBlank)) {
+                return (
+                  <div key={change.path} className="wrap-anywhere">
+                    <span className="text-muted">{label}：</span>
+                    <span className="of-diff-add">+ {previewText(change.after)}</span>
+                  </div>
+                );
+              }
+              if (item.action === "removed") {
+                return (
+                  <div key={change.path} className="wrap-anywhere">
+                    <span className="text-muted">{label}：</span>
+                    <span className="of-diff-del">- {previewText(change.before)}</span>
+                  </div>
+                );
+              }
+              return (
+                <div key={change.path} className="wrap-anywhere">
+                  <span className="text-muted">{label}：</span>
+                  <span className="of-diff-del">{previewText(change.before)}</span>
+                  <span className="mx-1.5 text-subtle" aria-hidden="true">→</span>
+                  {afterBlank ? (
+                    <Text type="secondary" className="text-xs">（空）</Text>
+                  ) : (
+                    <span className="of-diff-add">{previewText(change.after)}</span>
+                  )}
+                </div>
+              );
+            })}
+            {extraCount > 0 && (
+              <Text type="secondary" className="text-xs">
+                +{extraCount} 项字段变化
+              </Text>
+            )}
+          </div>
+        ) : (
+          <div className="leading-base">
+            <span className="of-diff-add">
+              + {item.action === "added" ? `新建${reviewKindName(item.target_kind)} ${item.display_name}` : "补充材料证据"}
+            </span>
+          </div>
+        )}
         {error && (
-          <div role="alert" className="flex flex-col gap-1">
+          <div role="alert" className="flex flex-col gap-1 pt-0.5">
             <Text type="danger" className="text-xs">
               {error.message}
             </Text>
@@ -170,30 +299,6 @@ export function UnpublishedChangeCard({
           </div>
         )}
       </div>
-      {canUndo && (
-        <div className="flex shrink-0 gap-1">
-          <Tooltip
-            title={
-              busy && !undoing
-                ? "正在刷新修改清单，请稍候"
-                : dependents > 0
-                  ? `撤销此项修改（将一并撤销 ${dependents} 条关联变更）`
-                  : "撤销此项修改"
-            }
-          >
-            <Button
-              size="small"
-              loading={undoing}
-              disabled={busy}
-              aria-label={`撤销 ${item.display_name}`}
-              icon={<RotateCcw size={13} />}
-              onClick={() => onUndo(item)}
-            >
-              撤销
-            </Button>
-          </Tooltip>
-        </div>
-      )}
     </article>
   );
 }

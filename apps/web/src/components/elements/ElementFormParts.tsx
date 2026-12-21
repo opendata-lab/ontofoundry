@@ -18,7 +18,7 @@ export function StatusPill({
   className = "",
   role,
 }: {
-  tone?: "neutral" | "success" | "warning" | "accent";
+  tone?: "neutral" | "success" | "warning" | "accent" | "danger";
   dot?: boolean;
   children: ReactNode;
   className?: string;
@@ -31,7 +31,9 @@ export function StatusPill({
         ? "of-status-pill-warning"
         : tone === "accent"
           ? "of-status-pill-accent"
-          : "";
+          : tone === "danger"
+            ? "of-status-pill-danger"
+            : "";
   return (
     <span role={role} className={`of-status-pill ${toneClass} ${className}`.trim()}>
       {dot && <span className="of-dirty-dot" aria-hidden="true" />}

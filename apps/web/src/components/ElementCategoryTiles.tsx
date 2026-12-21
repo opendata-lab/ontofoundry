@@ -9,7 +9,7 @@ function Tile({ icon: Icon, text, total, selected, tone, background, onClick }: 
 }) {
   return (
     <Button aria-pressed={selected} aria-label={`${text} ${total}`}
-      className={`h-auto min-w-0 justify-start gap-2 rounded-md px-2 py-2 text-xs ${selected ? "border-accent text-accent" : tone}`}
+      className={`h-auto min-w-0 justify-start gap-2 rounded-sm px-2 py-1.5 text-xs ${selected ? "border-accent bg-accent-soft text-accent" : tone}`}
       onClick={onClick}>
       <span className={`inline-flex size-5 flex-none items-center justify-center rounded-xs ${background} ${tone}`}><Icon size={14} /></span>
       <span className="min-w-0 truncate">{text}</span>

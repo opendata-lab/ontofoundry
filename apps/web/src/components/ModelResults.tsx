@@ -1,11 +1,11 @@
 import { Button, Empty, Input, Table, Tabs, Tooltip, Typography } from "antd";
-import { Rocket } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import type { Draft, DraftIssue, ElementChange, ModelingSession, TargetKind, TypeGraph } from "../api/types";
 import type { ElementRequest } from "../lib/elementInspector";
 import type { UnpublishedChangesState } from "../hooks/useUnpublishedChanges";
 import { VALUE_KINDS, byId } from "../lib/coreModel";
+import { ELEMENT_CATEGORIES } from "../lib/elementCategories";
 import { documentDisplayText } from "../lib/instanceDisplay";
 import { METRIC_KINDS } from "../lib/metricEditing";
 import { BINDING_MODES } from "../lib/objectMapping";
@@ -121,6 +121,7 @@ export function ModelResults({
   loading = false,
   busy = false,
   canEdit = true,
+  baseVersionLabel,
 }: {
   session: ModelingSession | null;
   unpublished?: UnpublishedChangesState;
@@ -129,7 +130,9 @@ export function ModelResults({
   loading?: boolean;
   busy?: boolean;
   canEdit?: boolean;
+  baseVersionLabel?: string;
 }) {
+  void busy;
   const [params, setParams] = useSearchParams();
   // Draft rows and graph nodes open in place, like the semantic view.
   const [inspected, setInspected] = useState<ElementRequest | null>(null);
@@ -202,38 +205,22 @@ export function ModelResults({
     (r) => !normalized || [r.name, r.technical, r.description].join(" ").toLowerCase().includes(normalized),
   );
   const count = (k: TargetKind) => (draft ? rowsOf(draft, k).length : 0);
+  const draftTotal = useMemo(
+    () => (draft ? ELEMENT_CATEGORIES.reduce((sum, category) => sum + rowsOf(draft, category.key).length, 0) : 0),
+    [draft],
+  );
+  const resolvedBaseLabel =
+    baseVersionLabel ?? (session ? (session.base_version_id ? "基于已发布版本" : "基于空白模型") : undefined);
   const graph = useMemo(() => draft
     ? (session?.graph?.nodes.length ? (session.graph as TypeGraph) : draftGraph(draft))
     : null, [draft, session?.graph]);
-  const canPublish = !!session && !session.abandoned_at && (unpublishedCount > 0 || session.base_diff.length > 0) && !running && !busy;
-  const publish = (
-    <span className="inline-flex shrink-0 items-center gap-2">
-      {unpublishedCount > 0 && (
-        <Text type="secondary" className="whitespace-nowrap text-xs">
-          {unpublishedCount} 项待发布
-        </Text>
-      )}
-      <Tooltip title={canPublish ? undefined : running || busy ? "建模完成后再发布" : "形成草稿修改后可发布"}>
-        <Button
-          size="small"
-          type="primary"
-          className="shrink-0"
-          icon={<Rocket size={14} />}
-          disabled={!canPublish}
-          onClick={() => {
-            if (session) navigate("../delivery?session=" + session.id);
-          }}
-        >
-          发布本体
-        </Button>
-      </Tooltip>
-    </span>
-  );
   return (
     <aside className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden">
       <ResultPanel fill>
         <Tabs
-          renderTabBar={(props, DefaultTabBar) => <PanelToolbar tabBar={<DefaultTabBar {...props} />} />}
+          renderTabBar={(props, DefaultTabBar) => (
+            <PanelToolbar className="bg-rail" tabBar={<DefaultTabBar {...props} />} />
+          )}
           activeKey={tab}
           onChange={(key) => setTab(key as Panel)}
           className="review-tabs min-h-0 flex-1"
@@ -243,12 +230,14 @@ export function ModelResults({
                   {
                     key: "changes",
                     label: (
-                      <span className="inline-flex items-center gap-2">
-                        未发布修改
+                      <span className="inline-flex items-center gap-1.5">
+                        <span>未发布修改</span>
                         {issueCount > 0 ? (
-                          <StatusMark state="partial" label={unpublishedCount > 0 ? unpublishedCount : issueCount} />
+                          <span className="of-tab-badge of-tab-badge-warning">
+                            {unpublishedCount > 0 ? unpublishedCount : issueCount}
+                          </span>
                         ) : unpublishedCount > 0 ? (
-                          <StatusMark state="info" label={unpublishedCount} />
+                          <span className="of-tab-badge of-tab-badge-warning">{unpublishedCount}</span>
                         ) : null}
                       </span>
                     ),
@@ -259,6 +248,7 @@ export function ModelResults({
                         running={running}
                         loading={loading}
                         canEdit={canEdit}
+                        baseVersionLabel={resolvedBaseLabel}
                         onInspect={
                           session
                             ? (targetKind, targetId) => {
@@ -280,13 +270,17 @@ export function ModelResults({
             {
               key: "draft",
               label: (
-                <span className="inline-flex items-center gap-2">
-                  本体草稿 {fresh > 0 && <StatusMark state="mapped" label={`+${fresh}`} />}
+                <span className="inline-flex items-center gap-1.5">
+                  <span>本体草稿</span>
+                  {draftTotal > 0 && (
+                    <span className="text-xs font-normal tabular-nums text-muted">{draftTotal}</span>
+                  )}
+                  {fresh > 0 && <StatusMark state="mapped" label={`+${fresh}`} />}
                 </span>
               ),
               children: (
                 <div className="flex h-full min-h-0 flex-col">
-                  <div className="flex shrink-0 flex-col gap-3 border-b border-rule p-4">
+                  <div className="flex shrink-0 flex-col gap-2.5 border-b border-rule-soft bg-surface px-4 py-3">
                     <ElementCategoryTiles label="模型分类" count={count} selected={kind} onSelect={(next) => next && setKind(next)} />
                     <div className="flex min-w-0 items-center gap-2">
                       <Input.Search
@@ -298,7 +292,6 @@ export function ModelResults({
                         value={query}
                         onChange={(event) => setQuery(event.target.value)}
                       />
-                      {canEdit && publish}
                     </div>
                   </div>
                   <div className="min-h-0 flex-1 overflow-auto">
@@ -383,9 +376,10 @@ export function ModelResults({
                     />
                   </div>
                   {session && (
-                    <Text type="secondary" className="border-t border-rule bg-surface-raised px-4 py-2 text-xs">
-                      本会话的修改 · 基于{session.base_version_id ? "已发布版本" : "空白模型"} · 发布前在发布页预览合并结果
-                    </Text>
+                    <div className="flex items-center justify-between gap-2 border-t border-rule-soft bg-rail px-4 py-2 text-xs text-muted">
+                      <span>共 {draftTotal} 项草稿元素 · 发布前在发布页预览合并结果</span>
+                      {resolvedBaseLabel && <span className="shrink-0 tabular-nums">{resolvedBaseLabel}</span>}
+                    </div>
                   )}
                 </div>
               ),

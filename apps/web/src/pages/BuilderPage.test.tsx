@@ -14,6 +14,7 @@ const context = vi.hoisted(() => ({
   reloadUnpublished: vi.fn(),
   setError: vi.fn(),
   model: {} as Record<string, unknown>,
+  unpublished: {} as Record<string, unknown>,
 }));
 
 vi.mock("../hooks/useWorkspaceContext", () => ({
@@ -24,28 +25,7 @@ vi.mock("../hooks/useModeling", () => ({
   useModeling: () => context.model,
 }));
 vi.mock("../hooks/useUnpublishedChanges", () => ({
-  useUnpublishedChanges: () => ({
-    items: [],
-    total: 0,
-    unfilteredTotal: 0,
-    loadedRevision: 1,
-    nextCursor: null,
-    actorFilter: "all",
-    setActorFilter: vi.fn(),
-    error: "",
-    itemErrors: {},
-    publishIssues: { publishable: true, issues: [], warnings: [] },
-    issuesError: "",
-    undoingEventId: null,
-    busy: false,
-    loading: false,
-    loadingMore: false,
-    issuesLoading: false,
-    reload: context.reloadUnpublished,
-    recheck: vi.fn(),
-    loadMore: vi.fn(),
-    undo: vi.fn(),
-  }),
+  useUnpublishedChanges: () => context.unpublished,
 }));
 vi.mock("../components/ModelResults", () => ({
   ModelResults: () => null,
@@ -88,6 +68,28 @@ beforeEach(() => {
     ensure: vi.fn().mockResolvedValue(session()),
     reload: context.reload,
   };
+  context.unpublished = {
+    items: [],
+    total: 0,
+    unfilteredTotal: 0,
+    loadedRevision: 1,
+    nextCursor: null,
+    actorFilter: "all",
+    setActorFilter: vi.fn(),
+    error: "",
+    itemErrors: {},
+    publishIssues: { publishable: true, issues: [], warnings: [] },
+    issuesError: "",
+    undoingEventId: null,
+    busy: false,
+    loading: false,
+    loadingMore: false,
+    issuesLoading: false,
+    reload: context.reloadUnpublished,
+    recheck: vi.fn(),
+    loadMore: vi.fn(),
+    undo: vi.fn(),
+  };
 });
 
 afterEach(cleanup);
@@ -129,7 +131,7 @@ it("reloads the session after an agent error and configures attachments on the c
   expect(context.setError).toHaveBeenCalledWith(
     "DataAgent unavailable（retry later）",
   );
-  expect(screen.getByRole("heading", { name: "本体构建" })).toBeInTheDocument();
+  expect(screen.getByRole("heading", { name: "Session" })).toBeInTheDocument();
 });
 
 it("sends messages without legacy chat/model mode metadata and reloads unpublished changes on completion", async () => {
@@ -323,6 +325,8 @@ it.each([
 
   expect(screen.queryByRole("button", { name: "新建会话" })).toBeNull();
   expect(screen.queryByRole("button", { name: "放弃会话" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "发布预览" })).toBeNull();
+  expect(screen.getByRole("button", { name: "历史会话" })).toBeInTheDocument();
 
   const conversation = container.querySelector("dataagent-conversation") as AgentConversationElement;
   expect(conversation).toHaveAttribute("disabled");
@@ -386,4 +390,23 @@ it("clamps a width saved on a wider screen to the measured area", async () => {
   expect(container.querySelectorAll<HTMLElement>(".builder-splitter > .ant-splitter-panel")[1].style.flexBasis).toBe("624px");
   measured.mockRestore();
   for (const name of Object.keys(tokens)) document.documentElement.style.removeProperty(name);
+});
+
+it("shows base version, pending badge, and enables publish preview using unfiltered total", async () => {
+  context.workspace = workspace({ name: "Test", slug: "test", version_id: "ver-3", current_version: 3 });
+  context.model.session = modelingSession({ title: "采购与供应商修订", base_version_id: "ver-3", unpublished_change_count: 0 });
+  context.unpublished = {
+    ...context.unpublished,
+    total: 0,
+    unfilteredTotal: 2,
+    actorFilter: "human",
+  };
+  renderWithProviders(<MemoryRouter><BuilderPage /></MemoryRouter>);
+  await ready();
+  expect(screen.getByRole("heading", { name: "采购与供应商修订" })).toBeInTheDocument();
+  expect(screen.getByText("基于 v3")).toBeInTheDocument();
+  expect(screen.getByText("2 项待发布")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "历史会话" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "新建会话" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "发布预览" })).toBeEnabled();
 });
