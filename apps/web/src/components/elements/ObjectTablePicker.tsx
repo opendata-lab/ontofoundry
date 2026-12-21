@@ -1,4 +1,4 @@
-import { Alert, Button, Descriptions, Popconfirm, Select, Tag, Tooltip, Typography } from "antd";
+import { Alert, Button, Popconfirm, Select, Tag, Tooltip, Typography } from "antd";
 import { Plus, Trash2 } from "lucide-react";
 import type { Dataset, Draft, ObjectType } from "../../api/types";
 import { byId, remove, type ResolvedSource } from "../../lib/coreModel";
@@ -12,6 +12,7 @@ import {
   setMainDataset,
   setMembershipSource,
 } from "../../lib/objectMappingEditing";
+import { StatusPill } from "./ElementFormParts";
 
 const { Text } = Typography;
 
@@ -77,26 +78,27 @@ export function MappingSources({
         />
       );
     return (
-      <Descriptions
-        size="small"
-        column={1}
-        items={[
-          ...record.sources.map((s) => ({
-            key: `${s.ownerTypeId}:${s.id}`,
-            label: sourceLabel(s, membership),
-            children: (
-              <span className="flex flex-wrap items-center gap-2">
-                {datasetLabel(s.dataset)}
-                {s.key_columns.length > 0 && <Tooltip title="按业务时点唯一识别记录的逻辑键，不要求数据库已声明主键约束"><Text type="secondary">唯一键：{s.key_columns.join(", ")}</Text></Tooltip>}
-                {s.dataset?.snapshot_date_column && <Tag className="m-0">每日快照</Tag>}
-                {s.ownerTypeId !== type.id && (
-                  <Text type="secondary">来自{(byId(draft.object_types, s.ownerTypeId)?.display_name || byId(draft.object_types, s.ownerTypeId)?.name)}</Text>
-                )}
-              </span>
-            ),
-          })),
-        ]}
-      />
+      <div className="flex flex-col gap-2">
+        {record.sources.map((s) => (
+          <div key={`${s.ownerTypeId}:${s.id}`} className="of-source-summary-bar">
+            <span className="font-medium text-ink-secondary">{sourceLabel(s, membership)}：</span>
+            <code className="font-mono font-semibold text-accent">{datasetLabel(s.dataset)}</code>
+            {s.key_columns.length > 0 && (
+              <Tooltip title="按业务时点唯一识别记录的逻辑键，不要求数据库已声明主键约束">
+                <StatusPill tone="accent" className="font-mono font-semibold">
+                  PK: {s.key_columns.join(", ")}
+                </StatusPill>
+              </Tooltip>
+            )}
+            {s.dataset?.snapshot_date_column && <Tag className="m-0">每日快照</Tag>}
+            {s.ownerTypeId !== type.id && (
+              <Text type="secondary" className="text-xs">
+                来自{(byId(draft.object_types, s.ownerTypeId)?.display_name || byId(draft.object_types, s.ownerTypeId)?.name)}
+              </Text>
+            )}
+          </div>
+        ))}
+      </div>
     );
   }
   if (mode === "virtual")

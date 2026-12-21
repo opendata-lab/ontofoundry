@@ -84,6 +84,7 @@ function MetricSummary({ draft, metric, open }: { draft: Draft; metric: Metric; 
 /** A metric: definition (read or edit) and a read-only value preview of the current form. */
 export function MetricPanel({
   draft,
+  baseDraft,
   metric,
   active = true,
   editing,
@@ -94,6 +95,7 @@ export function MetricPanel({
   open,
 }: {
   draft: Draft;
+  baseDraft?: Draft | null;
   metric: Metric;
   editing: boolean;
   active?: boolean;
@@ -109,6 +111,7 @@ export function MetricPanel({
       {editing ? (
         <MetricForm
           draft={draft}
+          baseDraft={baseDraft}
           metric={metric}
           showErrors={showErrors}
           onChange={(next) => change(upsert(draft, "metrics", next))}

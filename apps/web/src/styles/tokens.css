@@ -53,6 +53,8 @@
   --color-warning: #b45309;
   --color-warning-soft: #fef7eb;
   --color-warning-border: #f2d3a2;
+  --color-dirty-bg: #fffdf7;
+  --color-dirty-border: #d97706;
   --color-danger: #b42318;
   --color-danger-soft: #fef2f2;
   --color-danger-border: #f5c2c0;
@@ -596,8 +598,40 @@
   cursor: pointer;
 }
 
+/* Inline quick-view Drawer host inside catalog PageBody so header and table toolbar stay uncovered. */
+.of-catalog-quick-host {
+  position: relative;
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+  min-width: 0;
+  transition: padding-right var(--dur-micro) var(--ease-out);
+}
+.of-catalog-quick-host-open {
+  padding-right: calc(var(--catalog-drawer-width) + var(--space-md));
+}
+
 /* Right quick-view Drawer matching the enterprise palette without inline styles. */
 .of-quick-drawer {
+  &.ant-drawer-inline {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    outline: none;
+  }
+  & .ant-drawer-content-wrapper {
+    width: var(--catalog-drawer-width);
+    max-width: 100%;
+    pointer-events: auto;
+    box-shadow: var(--shadow-panel);
+    border: 1px solid var(--color-rule-soft);
+    border-radius: var(--radius-md);
+    overflow: hidden;
+    outline: none;
+  }
+  & .ant-drawer-section {
+    box-shadow: none;
+  }
   & .ant-drawer-header {
     padding: var(--space-sm) var(--space-md);
     border-bottom: 1px solid var(--color-rule-soft);
@@ -613,6 +647,66 @@
     background: var(--color-rail);
     border-top: 1px solid var(--color-rule-soft);
   }
+}
+
+/* Semantic status pills and edit-mode dirty markers (tokens.css single source). */
+.of-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--color-rule-soft);
+  background: var(--color-surface-soft);
+  color: var(--color-ink-secondary);
+  font-size: var(--text-xs);
+  line-height: var(--leading-tight);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.of-status-pill-success {
+  background: var(--color-success-soft);
+  border-color: var(--color-success-border);
+  color: var(--color-success);
+}
+.of-status-pill-warning {
+  background: var(--color-warning-soft);
+  border-color: var(--color-warning-border);
+  color: var(--color-warning);
+}
+.of-status-pill-accent {
+  background: var(--color-accent-soft);
+  border-color: var(--color-accent-border);
+  color: var(--color-accent);
+}
+.of-dirty-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  background: var(--color-dirty-border);
+  flex: none;
+}
+
+/* Element detail ProForm horizontal alignment and source summary strip. */
+.of-element-pro-form {
+  & .ant-form-item {
+    margin-bottom: var(--space-sm);
+  }
+  & .ant-form-item:last-child {
+    margin-bottom: 0;
+  }
+}
+.of-source-summary-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-sm);
+  padding: var(--space-xs) var(--space-sm);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-rule-soft);
+  background: var(--color-rail);
+  font-size: var(--text-xs);
 }
 
 /* Data management synced tables: ProTable on the left, physical table detail pane on the right. */
