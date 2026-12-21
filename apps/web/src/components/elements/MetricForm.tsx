@@ -235,7 +235,7 @@ export function MetricForm({
               </Form.Item>
             )}
           </div>
-          {metric.aggregation === "count" && <Alert className="mb-4" type="info" showIcon message="计数统计满足条件的行数，不需要选择列。" />}
+          {metric.aggregation === "count" && <Alert className="mb-4" type="info" showIcon title="计数统计满足条件的行数，不需要选择列。" />}
         </>
       )}
       {isRatio(metric) && (
@@ -275,7 +275,7 @@ export function MetricForm({
               className="mb-4"
               type="info"
               showIcon
-              message={`${(metric.display_name || metric.name) || "比率"} = ${(byId(draft.metrics, metric.numerator_id)!.display_name || byId(draft.metrics, metric.numerator_id)!.name)} ÷ ${(byId(draft.metrics, metric.denominator_id)!.display_name || byId(draft.metrics, metric.denominator_id)!.name)}`}
+              title={`${(metric.display_name || metric.name) || "比率"} = ${(byId(draft.metrics, metric.numerator_id)!.display_name || byId(draft.metrics, metric.numerator_id)!.name)} ÷ ${(byId(draft.metrics, metric.denominator_id)!.display_name || byId(draft.metrics, metric.denominator_id)!.name)}`}
               description="分子、分母各自按自己的条件和时间口径计算；分母为 0 时结果为空。"
             />
           )}

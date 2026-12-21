@@ -143,7 +143,7 @@ describe("应用框架", () => {
     expect(within(dialog).getByText("由「采购金额」扩展：指标数据集绑定的实体")).toBeVisible();
     expect(within(dialog).getByText("未匹配到定义：星河电子近三个月的")).toBeVisible();
     expect(api.searchOntology).toHaveBeenCalledWith(workspace.id, { query: "星河电子近三个月的采购金额", limit: 20 });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "关闭" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     fireEvent.click(screen.getByRole("button", { name: "搜索本体" }));
     dialog = await screen.findByRole("dialog");

@@ -213,7 +213,7 @@ export function DerivedConditionEditor({
         </>
       )}
       {!context.properties.length && !context.links.length && (
-        <Alert type="info" showIcon message={`${parentName}还没有属性或关联，可以先写表达式或使用成员扩展表。`} />
+        <Alert type="info" showIcon title={`${parentName}还没有属性或关联，可以先写表达式或使用成员扩展表。`} />
       )}
     </div>
   );

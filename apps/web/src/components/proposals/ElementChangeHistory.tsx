@@ -212,7 +212,7 @@ export function ElementChangeHistory({
   }
 
   if (error && !items.length) {
-    return <Alert type="error" showIcon message={error} />;
+    return <Alert type="error" showIcon title={error} />;
   }
 
   if (!items.length) {
@@ -263,7 +263,7 @@ export function ElementChangeHistory({
           );
         })}
       </ul>
-      {error && <Alert type="error" showIcon message={error} />}
+      {error && <Alert type="error" showIcon title={error} />}
       {nextCursor && (
         <div>
           <Button size="small" loading={loadingMore} onClick={() => void loadMore()}>

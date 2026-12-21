@@ -1,4 +1,4 @@
-import { Alert, Button, Descriptions, Empty, Form, Input, Modal, Radio, Table, Typography } from "antd";
+import { Alert, App, Button, Descriptions, Empty, Form, Input, Radio, Table, Typography } from "antd";
 import { useConnectionNames } from "../../hooks/useConnectionNames";
 import { Eye, ScanLine } from "lucide-react";
 import { useLayoutEffect, useRef, useState } from "react";
@@ -17,6 +17,7 @@ export function DatasetPanel({ draft, dataset, editing, change, open, tab = "bas
   draft: Draft; dataset: Dataset; editing: boolean; change: (next: Draft) => void; open: (request: ElementRequest) => void;
   tab?: ElementTab; canPreview?: boolean; revision?: number | null; active?: boolean;
 }) {
+  const { modal } = App.useApp();
   const [checked, setChecked] = useState<{ signature: string; result: DatasetCheckResult } | null>(null);
   const [preview, setPreview] = useState<{ signature: string; result: DatasetPreview } | null>(null);
   const [busy, setBusy] = useState<"validate" | "preview" | null>(null);
@@ -68,13 +69,13 @@ export function DatasetPanel({ draft, dataset, editing, change, open, tab = "bas
     }));
 
   if (tab === "fields") return <SourceFieldsLayout source={<div className="flex min-w-0 flex-col gap-4">
-    {error && <Alert type="error" showIcon message={error} />}
+    {error && <Alert type="error" showIcon title={error} />}
     <ContentBlock className="source-fields-source" data-dataset-section="source">
       <SectionTitle title="来源定义">
         <Button size="small" icon={<ScanLine size={14} />} loading={busy === "validate"} disabled={!active || !!busy || !dataset.connection_id} onClick={() => void check()}>校验并探测列</Button>
       </SectionTitle>
       {editing ? <Form layout="vertical" component="div" size="small">
-        <Form.Item label="来源方式"><Radio.Group value={dataset.source_kind ?? "table"} options={[{ label: "基于表", value: "table" }, { label: "基于表达式", value: "query" }]} onChange={(event) => Modal.confirm({ title: "切换来源方式", content: "切换后需重新选择表或填写 SQL，并重新探测列。", okText: "切换", cancelText: "取消", onOk: () => update({ source_kind: event.target.value, schema_name: null, table_name: event.target.value === "table" ? "" : null, query_sql: event.target.value === "query" ? "" : null, columns: null, snapshot_date_column: null }) })} /></Form.Item>
+        <Form.Item label="来源方式"><Radio.Group value={dataset.source_kind ?? "table"} options={[{ label: "基于表", value: "table" }, { label: "基于表达式", value: "query" }]} onChange={(event) => modal.confirm({ title: "切换来源方式", content: "切换后需重新选择表或填写 SQL，并重新探测列。", okText: "切换", cancelText: "取消", onOk: () => update({ source_kind: event.target.value, schema_name: null, table_name: event.target.value === "table" ? "" : null, query_sql: event.target.value === "query" ? "" : null, columns: null, snapshot_date_column: null }) })} /></Form.Item>
         <DatasetLocationFields active={active} workspaceId={draft.workspace_id} dataset={dataset} nameField={null} onChange={update} />
         {source && <Form.Item label="只读 SELECT" className="mb-0" extra="支持非递归 CTE、JOIN、UNION；只能使用同一连接的已登记表。"><Input.TextArea aria-label="数据集 SQL" value={dataset.query_sql ?? ""} autoSize={{ minRows: 4, maxRows: 20 }} onChange={(event) => update({ query_sql: event.target.value, columns: null })} /></Form.Item>}
       </Form> : <>
@@ -87,7 +88,7 @@ export function DatasetPanel({ draft, dataset, editing, change, open, tab = "bas
     </ContentBlock>
     {result && <ContentBlock>
       <SectionTitle title="校验结果" />
-      <Alert type={result.valid ? "success" : "error"} showIcon message={result.valid ? "来源校验通过" : "来源尚未就绪"} />
+      <Alert type={result.valid ? "success" : "error"} showIcon title={result.valid ? "来源校验通过" : "来源尚未就绪"} />
       {result.diagnostics.length > 0 && <Table size="small" rowKey={(diagnostic) => diagnostic.code + diagnostic.path} pagination={false} dataSource={result.diagnostics} columns={[{ title: "位置", dataIndex: "path" }, { title: "说明", dataIndex: "message" }]} />}
     </ContentBlock>}
     </div>} fields={<ContentBlock data-dataset-section="columns">
@@ -104,7 +105,7 @@ export function DatasetPanel({ draft, dataset, editing, change, open, tab = "bas
         <Button size="small" icon={<Eye size={14} />} loading={busy === "preview"} disabled={!active || !!busy || !dataset.connection_id} onClick={() => void check(true)}>预览前 20 行</Button>
       </SectionTitle>
       <Text type="secondary" className="text-xs">按当前权限执行只读查询，不统计全表行数。</Text>
-      {rows ? <Table size="small" rowKey={(_, index) => String(index)} pagination={false} dataSource={rows.items} columns={rows.columns.map((column) => ({ title: column.name, dataIndex: column.name, render: (value: unknown) => value == null ? "—" : String(value) }))} scroll={{ x: true }} /> : <Empty description="点击预览查看样例数据" />}
+      {rows ? <Table size="small" rowKey="__key" pagination={false} dataSource={rows.items.map((item, idx) => ({ __key: String(idx), item }))} columns={rows.columns.map((column) => ({ title: column.name, key: column.name, render: (_: unknown, record: { __key: string; item: Record<string, unknown> }) => record.item[column.name] == null ? "—" : String(record.item[column.name]) }))} scroll={{ x: true }} /> : <Empty description="点击预览查看样例数据" />}
     </ContentBlock>}
   </SourceFieldsLayout>;
 

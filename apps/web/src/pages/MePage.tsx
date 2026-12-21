@@ -465,7 +465,7 @@ export function MePage() {
                 <Alert
                   type="error"
                   showIcon
-                  message={tokensError}
+                  title={tokensError}
                   action={
                     <Button size="small" onClick={() => void loadTokens()}>
                       重试
@@ -475,12 +475,12 @@ export function MePage() {
               )}
               <Panel>
                 <Table<PersonalToken>
-                  size="middle"
+                  size="medium"
                   rowKey="id"
                   loading={tokensLoading}
                   pagination={false}
                   dataSource={tokens}
-                  onHeaderRow={() => ({ className: "text-xs whitespace-nowrap" })}
+                  classNames={{ header: { row: "text-xs whitespace-nowrap" } }}
                   locale={{
                     emptyText: (
                       <Empty description="暂无个人令牌，点击「新建令牌」签发后即可在外部智能体中使用。" />
@@ -501,18 +501,17 @@ export function MePage() {
                 <SectionTitle title="个人信息" />
               </PanelToolbar>
               <div className="p-4">
-                <Descriptions column={2} size="small" colon={false}>
-                  <Descriptions.Item label="用户名">
-                    <code>{user.username}</code>
-                  </Descriptions.Item>
-                  <Descriptions.Item label="显示名">{user.display_name}</Descriptions.Item>
-                  <Descriptions.Item label="邮箱">
-                    {user.email || <Text type="secondary">—</Text>}
-                  </Descriptions.Item>
-                  <Descriptions.Item label="本地账号">
-                    {user.local_account ? "是" : "否"}
-                  </Descriptions.Item>
-                </Descriptions>
+                <Descriptions
+                  column={2}
+                  size="small"
+                  colon={false}
+                  items={[
+                    { key: "username", label: "用户名", children: <code>{user.username}</code> },
+                    { key: "display_name", label: "显示名", children: user.display_name },
+                    { key: "email", label: "邮箱", children: user.email || <Text type="secondary">—</Text> },
+                    { key: "local_account", label: "本地账号", children: user.local_account ? "是" : "否" },
+                  ]}
+                />
               </div>
             </Panel>
             <Panel className="w-full max-w-settings">
@@ -535,11 +534,11 @@ export function MePage() {
                 />
               </PanelToolbar>
               <Table<MeWorkspace>
-                size="middle"
+                size="medium"
                 rowKey="id"
                 pagination={false}
                 dataSource={workspaces}
-                onHeaderRow={() => ({ className: "text-xs" })}
+                classNames={{ header: { row: "text-xs" } }}
                 locale={{
                   emptyText: (
                     <Empty description="暂未加入任何工作空间，请联系空间管理员或平台管理员分配。" />
@@ -599,7 +598,7 @@ export function MePage() {
       <Modal
         open={createOpen}
         title={createdToken ? "令牌已生成" : "新建令牌"}
-        maskClosable={!createdToken}
+        mask={{ closable: !createdToken }}
         onCancel={closeCreateModal}
         destroyOnHidden
         footer={
@@ -619,7 +618,7 @@ export function MePage() {
             <Alert
               type="warning"
               showIcon
-              message="令牌仅在本次弹窗显示，关闭后将无法再次查看"
+              title="令牌仅在本次弹窗显示，关闭后将无法再次查看"
               description="请将该令牌写入外部智能体客户端的 MCP 配置（如环境变量 ONTOFOUNDRY_TOKEN 或插件敏感设置），不要直接粘贴到对话中。"
             />
             <div className="flex items-center gap-2">
@@ -676,7 +675,7 @@ export function MePage() {
                 <Checkbox>包含读取映射（mappings:read）</Checkbox>
               </Form.Item>
             </div>
-            {createError && <Alert type="error" showIcon message={createError} />}
+            {createError && <Alert type="error" showIcon title={createError} />}
           </Form>
         )}
       </Modal>

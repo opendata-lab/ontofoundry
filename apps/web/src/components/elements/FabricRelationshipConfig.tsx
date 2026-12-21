@@ -111,8 +111,8 @@ export function FabricRelationshipConfig(props: PanelProps<LinkType> & {
           <SectionTitle title="字段对应" />
           <FormRow>{endpoint("source")}{endpoint("target")}</FormRow>
         </ContentBlock>
-        {editing && problem && <Alert type="warning" showIcon message={problem} />}
-        {(sourceRecord?.mode === "virtual" || targetRecord?.mode === "virtual") && <Alert type="info" showIcon message="虚拟父对象的关系绑定在具体子对象上配置。" />}
+        {editing && problem && <Alert type="warning" showIcon title={problem} />}
+        {(sourceRecord?.mode === "virtual" || targetRecord?.mode === "virtual") && <Alert type="info" showIcon title="虚拟父对象的关系绑定在具体子对象上配置。" />}
       </>}
     </Form>
   );

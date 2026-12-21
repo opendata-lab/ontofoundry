@@ -206,13 +206,13 @@ export function FeedbackPage() {
       <PageBody>
         <Panel>
           <Table<FeedbackItem>
-            size="middle"
+            size="medium"
             rowKey="id"
             loading={loading}
             dataSource={items}
             columns={columns}
             pagination={false}
-            onHeaderRow={() => ({ className: "text-xs whitespace-nowrap" })}
+            classNames={{ header: { row: "text-xs whitespace-nowrap" } }}
             locale={{
               emptyText: <Empty description="暂无用户反馈记录" />,
             }}

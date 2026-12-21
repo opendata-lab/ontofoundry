@@ -69,7 +69,7 @@ const visualConsistencySelectors = [
 ];
 
 export default tseslint.config(
-  { ignores: ["dist", "playwright-report", "test-results"] },
+  { ignores: ["dist", "playwright-report", "test-results", ".local-runtime"] },
   {
     extends: [js.configs.recommended, ...tseslint.configs.recommended],
     files: ["**/*.{ts,tsx}"],

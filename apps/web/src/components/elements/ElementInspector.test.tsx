@@ -246,7 +246,7 @@ describe("object popup", () => {
     const dialog = await screen.findByRole("dialog");
     await within(dialog).findByText("哪些当事人属于VIP当事人");
     const parentField = within(dialog).getByRole("combobox", { name: "父对象" }).closest(".ant-select")!;
-    fireEvent.mouseDown(parentField.querySelector(".ant-select-clear")!);
+    fireEvent.click(parentField.querySelector(".ant-select-clear")!);
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
     await waitFor(() => expect(modelingApi.saveElement).toHaveBeenCalled());
     const [, , payload] = vi.mocked(modelingApi.saveElement).mock.calls[0];
@@ -378,7 +378,7 @@ describe("element save impact preview", () => {
       expect(input).toHaveValue("");
       expect(within(row).getByText("计算", { exact: true })).toBeInTheDocument();
     } else {
-      fireEvent.mouseDown(row.querySelector(".ant-select-clear")!);
+      fireEvent.click(row.querySelector(".ant-select-clear")!);
       expect(within(row).getByRole("combobox", { name: `${property.display_name || property.name}列` })).toHaveValue("");
     }
     expect(within(dialog).queryByRole("button", { name: /解除.*绑定/ })).not.toBeInTheDocument();

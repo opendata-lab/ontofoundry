@@ -289,7 +289,7 @@ export function OntologyGraph({ graph, ...props }: GraphProps) {
   return (
     <div ref={surface} className="size-full bg-canvas">
       {result?.graph !== graph ? <LoadingSurface label="正在布局图谱…" />
-        : !result.elements ? <Alert type="error" showIcon message="图谱布局失败，请刷新页面重试" />
+        : !result.elements ? <Alert type="error" showIcon title="图谱布局失败，请刷新页面重试" />
         : <GraphCanvas {...props} elements={result.elements}
             initial={graphViewport(result.elements.layout.bounds, result.width, result.height, !!props.semantic)} />}
     </div>

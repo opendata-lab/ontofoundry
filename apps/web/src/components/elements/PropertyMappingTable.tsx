@@ -164,7 +164,7 @@ export function PropertiesPanel(props: PanelProps<ObjectType> & { initialPropert
           {editing && <Button size="small" icon={<Plus size={14} />} onClick={addProperty}>添加属性</Button>}
         </SectionTitle>
         <Input className="w-inspector-search max-w-full" size="small" type="search" aria-label="搜索属性" placeholder="搜索名称或英文标识" allowClear value={query} onChange={(event) => setQuery(event.target.value)} />
-        {editing && lockedIdentifier && <Alert type="info" showIcon message={lockedIdentifier} />}
+        {editing && lockedIdentifier && <Alert type="info" showIcon title={lockedIdentifier} />}
         <Table<MappedProperty>
           size="small"
           rowKey={(row) => row.property.id}

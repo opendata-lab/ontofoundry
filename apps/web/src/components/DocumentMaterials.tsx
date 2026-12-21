@@ -111,7 +111,7 @@ export function DocumentMaterials({ workspace, canEdit: canEditProp, canManage: 
       <Typography.Text type="secondary" className="text-xs">{uploaded.length} 个文档</Typography.Text>
     </PageToolbar>
     <Panel>
-    <Table<ManagedMaterial> size="middle" rowKey="id" loading={loading} dataSource={rows} pagination={rows.length > 20 ? { pageSize: 20 } : false}
+    <Table<ManagedMaterial> size="medium" rowKey="id" loading={loading} dataSource={rows} pagination={rows.length > 20 ? { pageSize: 20 } : false}
       locale={{ emptyText: <Empty description={error ? "文档未加载，请刷新重试" : query || filter !== "all" ? "没有匹配的文档" : "尚未上传文档"} /> }}
       expandable={{ expandedRowRender: (material) => <div className="flex flex-wrap items-center gap-4 text-xs text-ink-2">
         <span>属性 {material.usage.properties}</span><span>规则 {material.usage.rules}</span><span>指标 {material.usage.metrics}</span>

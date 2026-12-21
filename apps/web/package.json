@@ -16,11 +16,13 @@
     "check:core-types": "node ../../scripts/generate_core_types.mjs --check"
   },
   "dependencies": {
-    "@ant-design/cssinjs": "1.24.0",
-    "@ant-design/v5-patch-for-react-19": "1.0.3",
+    "@ant-design/cssinjs": "~2.1.2",
+    "@ant-design/icons": "^6.3.4",
+    "@ant-design/pro-components": "^3.0.0",
+    "@ant-design/x": "^2.10.0",
     "@opendataagent/agent-conversation": "0.4.0",
     "@xyflow/react": "^12.10.0",
-    "antd": "5.27.4",
+    "antd": "^6.7.4",
     "dayjs": "1.11.23",
     "elkjs": "^0.12.2",
     "lucide-react": "^0.468.0",

@@ -1,4 +1,4 @@
-import { Alert, Button, Empty, Form, Input, InputNumber, List, Modal, Popconfirm, Select, Table } from "antd";
+import { Alert, Button, Empty, Form, Input, InputNumber, Modal, Popconfirm, Select, Table } from "antd";
 import { Database, Pencil, PlugZap, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { ApiError, catalogApi, workspaceRequest } from "../api/client";
@@ -36,7 +36,6 @@ export function DataConnections({ onReady }: { onReady?: (open: () => void) => v
   // The connection being edited; null while adding a new one.
   const [editing, setEditing] = useState<DataConnection | null>(null);
   const [form] = Form.useForm<ConnectionForm>();
-  const kind = Form.useWatch("kind", form);
   useEffect(() => {
     onReady?.(() => { setEditing(null); setError(""); setReferences([]); setOpen(true); });
   }, [onReady]);
@@ -97,10 +96,14 @@ export function DataConnections({ onReady }: { onReady?: (open: () => void) => v
   };
   return (
     <section className="flex flex-col gap-4">
-      {error && !open && <Alert type="error" showIcon message={error} description={references.length > 0 ? (
-        <List size="small" split={false} dataSource={references} renderItem={(reference) => (
-          <List.Item>{REFERENCE_LABELS[reference.type]} {reference.name}（{reference.location}）</List.Item>
-        )} />
+      {error && !open && <Alert type="error" showIcon title={error} description={references.length > 0 ? (
+        <ul className="m-0 list-none p-0">
+          {references.map((reference, idx) => (
+            <li key={`${reference.type}:${reference.name}:${reference.location}:${idx}`} className="py-1">
+              {REFERENCE_LABELS[reference.type]} {reference.name}（{reference.location}）
+            </li>
+          ))}
+        </ul>
       ) : undefined} />}
       {status && (
         <div role="status">
@@ -109,8 +112,8 @@ export function DataConnections({ onReady }: { onReady?: (open: () => void) => v
       )}
       <Panel footer="使用仅需查询权限的数据库账号。实例按需查询，不全量同步源数据。">
         <Table
-          size="middle"
-          onHeaderRow={() => ({ className: "text-xs" })}
+          size="medium"
+          classNames={{ header: { row: "text-xs" } }}
           rowKey="id"
           dataSource={connections}
           pagination={connections.length > 20 ? { pageSize: 20 } : false}
@@ -244,11 +247,15 @@ export function DataConnections({ onReady }: { onReady?: (open: () => void) => v
           </div>
           {/* MySQL and Doris connect to the whole server; libraries are chosen in data management.
               A PostgreSQL connection cannot be made without its database. */}
-          {(editing?.kind ?? kind) === "postgresql" && (
-            <Form.Item name="database" label="数据库名称" preserve={false} rules={[{ required: true, whitespace: true, message: "PostgreSQL 连接需要填写数据库名称" }]}>
-              <Input aria-label="数据库名称" />
-            </Form.Item>
-          )}
+          <Form.Item noStyle shouldUpdate={(prev, cur) => prev.kind !== cur.kind}>
+            {({ getFieldValue }) =>
+              (editing?.kind ?? getFieldValue("kind") ?? "postgresql") === "postgresql" ? (
+                <Form.Item name="database" label="数据库名称" preserve={false} rules={[{ required: true, whitespace: true, message: "PostgreSQL 连接需要填写数据库名称" }]}>
+                  <Input aria-label="数据库名称" />
+                </Form.Item>
+              ) : null
+            }
+          </Form.Item>
           <div className="grid grid-cols-2 gap-x-3">
             <Form.Item name="username" label="查询用户名" rules={[{ required: true, message: "请填写用户名" }]}>
               <Input aria-label="查询用户名" autoComplete="off" />
@@ -257,7 +264,7 @@ export function DataConnections({ onReady }: { onReady?: (open: () => void) => v
               <Input.Password aria-label="密码" autoComplete="new-password" placeholder={editing ? "不修改请留空" : undefined} />
             </Form.Item>
           </div>
-          {error && <Alert type="error" showIcon message={error} />}
+          {error && <Alert type="error" showIcon title={error} />}
         </Form>
       </Modal>
     </section>

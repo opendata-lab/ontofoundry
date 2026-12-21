@@ -81,6 +81,6 @@ export function DatasetLocationFields({ workspaceId, dataset, nameField, onChang
         if (table) onChange({ table_name: name, columns: table.columns.map((c) => ({ name: c.name, physical_type: c.type, comment: c.comment ?? "" })), snapshot_date_column: null });
       }} /></Form.Item>
     </FormRow>}
-    {error && <Alert type="error" showIcon message={error} />}
+    {error && <Alert type="error" showIcon title={error} />}
   </>;
 }

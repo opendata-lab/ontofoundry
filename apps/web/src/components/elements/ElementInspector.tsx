@@ -1,5 +1,5 @@
 import { displayName } from "../../lib/coreModel";
-import { Alert, Button, ConfigProvider, List, Modal, Spin, Tabs, Tag, Tooltip, Typography } from "antd";
+import { Alert, Button, ConfigProvider, Modal, Spin, Tabs, Tag, Tooltip, Typography } from "antd";
 import { Box, Database, GitBranch, Maximize2, Minimize2, Sigma, Zap } from "lucide-react";
 import { useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { flushSync } from "react-dom";
@@ -925,7 +925,7 @@ export function ElementView({
           <Alert
             type="error"
             showIcon
-            message={error}
+            title={error}
             action={
               !draft ? (
                 <Button size="small" onClick={() => setAttempt((n) => n + 1)}>
@@ -939,9 +939,8 @@ export function ElementView({
           <Alert
             type="warning"
             showIcon
-            closable
-            onClose={() => setWriteIssues([])}
-            message={`已保存到草稿，以下 ${writeIssues.length} 项在发布前仍需完善`}
+            closable={{ onClose: () => setWriteIssues([]) }}
+            title={`已保存到草稿，以下 ${writeIssues.length} 项在发布前仍需完善`}
             description={
               <ul className="m-0 pl-5 text-xs">
                 {writeIssues.map((issue, idx) => (
@@ -981,11 +980,9 @@ export function ElementView({
     >
       <div className="flex flex-col gap-3">
         <Text type="secondary">确认后这些元素会随本次保存一并改写</Text>
-        <List
-          size="small"
-          dataSource={impactPreview.items}
-          renderItem={(item) => (
-            <List.Item key={`${item.target_kind}:${item.target_id}`}>
+        <ul className="m-0 list-none divide-y divide-rule-soft p-0">
+          {impactPreview.items.map((item) => (
+            <li key={`${item.target_kind}:${item.target_id}`} className="py-2">
               <div className="flex flex-col gap-1">
                 <span className="flex flex-wrap items-center gap-2">
                   <Tag className="m-0">
@@ -997,9 +994,9 @@ export function ElementView({
                   {item.reason}
                 </Text>
               </div>
-            </List.Item>
-          )}
-        />
+            </li>
+          ))}
+        </ul>
       </div>
     </Modal>
   );
@@ -1046,7 +1043,7 @@ export function ElementView({
     <Modal
       open={active}
       onCancel={close}
-      maskClosable={!busy && !dirty && !impactPreview}
+      mask={{ closable: !busy && !dirty && !impactPreview }}
       keyboard={!busy && !impactPreview}
       width={expanded ? "100%" : "var(--app-min-width)"}
       centered
@@ -1054,7 +1051,7 @@ export function ElementView({
       closable={{ "aria-label": `关闭${NOUN[kind]}弹窗`, disabled: busy }}
       className="element-inspector"
       classNames={{
-        content: expanded ? "element-inspector-content element-inspector-content-expanded" : "element-inspector-content",
+        container: expanded ? "element-inspector-content element-inspector-content-expanded" : "element-inspector-content",
         header: "element-inspector-header",
         body: "flex min-h-0 flex-1 flex-col overflow-hidden",
       }}

@@ -174,8 +174,8 @@ function DraftTypeCatalogPage({ kind: initialKind = "object_type" }: { kind?: "o
     ? <Tooltip title={item.description} placement="topLeft"><Text type="secondary" className="block max-w-sm truncate text-xs">{item.description}</Text></Tooltip>
     : dash });
   // Short headers stay on one line when the description column takes the remaining width.
-  const table = <Table<CatalogItem> size="middle" rowKey="id" dataSource={filtered} columns={columns}
-    onHeaderRow={() => ({ className: "text-xs whitespace-nowrap" })} pagination={filtered.length > 20 ? { pageSize: 20 } : false}
+  const table = <Table<CatalogItem> size="medium" rowKey="id" dataSource={filtered} columns={columns}
+    classNames={{ header: { row: "text-xs whitespace-nowrap" } }} pagination={filtered.length > 20 ? { pageSize: 20 } : false}
     locale={{ emptyText: <Empty description={items.length ? "没有匹配的定义" : canEdit ? `还没有${LABELS[tab]}定义` : "暂无已发布定义"} /> }} />;
   const counts = Object.fromEntries(
     (Object.keys(CATALOG_TAB_COLLECTIONS) as CatalogTab[]).map((key) => [

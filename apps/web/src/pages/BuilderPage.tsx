@@ -452,7 +452,7 @@ export function BuilderPage() {
                     type="warning"
                     showIcon
                     banner
-                    message="本会话已放弃，待发布实例已丢弃，不能继续建模或发布。请新建会话。"
+                    title="本会话已放弃，待发布实例已丢弃，不能继续建模或发布。请新建会话。"
                   />
                 )}
                 {/* The endpoint is derived from sessionId, never from `session`.

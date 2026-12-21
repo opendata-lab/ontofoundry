@@ -108,7 +108,8 @@ describe("data management page", () => {
     vi.mocked(catalogApi.tableRows).mockResolvedValue({ columns: ["id", "name"], items: [{ id: 1, name: "虚构联系人" }, { id: 2, name: null }], limit: 100 });
     renderWithProviders(<MappingsPage />);
     fireEvent.click(await screen.findByRole("button", { name: "contacts" }, { timeout: 10000 }));
-    const dialog = await screen.findByRole("dialog", { name: "表详情 · contacts" });
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("表详情 · contacts")).toBeInTheDocument();
     expect(within(dialog).getByText("联系人")).toBeInTheDocument();
     fireEvent.click(within(dialog).getByRole("tab", { name: "字段（1）" }));
     expect(within(dialog).getByText("编号")).toBeInTheDocument();
@@ -127,7 +128,8 @@ describe("data management page", () => {
     ] });
     renderWithProviders(<MappingsPage />);
     fireEvent.click(await screen.findByRole("button", { name: "contacts" }, { timeout: 10000 }));
-    const dialog = await screen.findByRole("dialog", { name: "表详情 · contacts" });
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("表详情 · contacts")).toBeInTheDocument();
     fireEvent.click(within(dialog).getByRole("tab", { name: "结构变化" }));
     expect(await within(dialog).findByText("列 phone消失")).toBeInTheDocument();
     expect(within(dialog).getByText("联系电话（phone）· 引用该列")).toBeInTheDocument();
@@ -203,7 +205,7 @@ describe("data management page", () => {
     expect(catalogApi.refreshAssets).toHaveBeenCalledWith("w", "c", { schema_name: "crm" }, []);
     expect(catalogApi.refreshAssets).toHaveBeenCalledWith("w", "c", { schema_name: "sales" }, ["contacts"]);
     const count = vi.mocked(catalogApi.syncedAssets).mock.calls.length;
-    fireEvent.click(screen.getByRole("button", { name: "关闭" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "关闭" }).at(-1)!);
     await waitFor(() => expect(vi.mocked(catalogApi.syncedAssets).mock.calls.length).toBeGreaterThan(count));
   });
 
@@ -256,7 +258,7 @@ describe("data management page", () => {
     renderWithProviders(<MappingsPage />);
     expect(await screen.findByText("fiction_00")).toBeInTheDocument();
     expect(screen.queryByText("fiction_24")).not.toBeInTheDocument();
-    fireEvent.click(screen.getByTitle("2"));
+    fireEvent.click(within(screen.getByTitle("2")).getByRole("button"));
     expect(await screen.findByText("fiction_24")).toBeInTheDocument();
   });
 

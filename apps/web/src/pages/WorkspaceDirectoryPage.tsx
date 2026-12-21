@@ -64,8 +64,8 @@ export function WorkspaceDirectoryPage() {
         </PageToolbar>
         <Panel>
           <Table
-            size="middle"
-            onHeaderRow={() => ({ className: "text-xs" })}
+            size="medium"
+            classNames={{ header: { row: "text-xs" } }}
             rowKey="id"
             dataSource={workspaces}
             pagination={workspaces.length > 20 ? { pageSize: 20 } : false}
@@ -179,7 +179,7 @@ export function WorkspaceDirectoryPage() {
           <Form.Item name="description" label="空间说明" rules={[{ max: 1200 }]}>
             <Input.TextArea aria-label="空间说明" rows={3} />
           </Form.Item>
-          {formError && <Alert type="error" showIcon message={formError} />}
+          {formError && <Alert type="error" showIcon title={formError} />}
         </Form>
       </Modal>
     </PlatformFrame>

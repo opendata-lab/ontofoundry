@@ -6,6 +6,9 @@
   "workspaces": [
     "apps/web"
   ],
+  "overrides": {
+    "@ant-design/cssinjs": "~2.1.2"
+  },
   "engines": {
     "node": ">=22.19.0"
   }

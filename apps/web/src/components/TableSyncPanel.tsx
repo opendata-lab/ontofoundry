@@ -73,8 +73,8 @@ export function TableSyncPanel({ workspaceId, initialConnection, initialSchema =
       </Tooltip>
     </PageToolbar>
     <Panel><div className="flex flex-col gap-3">
-    {error && <Alert type="error" showIcon message={error} />}
-    <Table size="middle" rowKey={(t) => JSON.stringify([t.schema, t.name])} dataSource={rows} loading={loading} pagination={rows.length > 20 ? { pageSize: 20, showSizeChanger: false } : false} locale={{ emptyText: <Empty description={search ? "没有匹配的数据表" : "还没有已登记数据表，请点击同步数据表"} /> }} columns={[{ title: "表名", key: "name", render: (_, t) => <Button type="link" size="small" className="h-auto p-0" onClick={() => setDetail(t)}>{t.name}</Button> }, { title: "库", dataIndex: "schema" }, { title: "列数", key: "columns", render: (_, t) => t.columns.length }, { title: "状态", key: "state", render: (_, t) => <StatusMark state={t.missing ? "error" : "mapped"} label={t.missing ? "当前不可见或不存在" : "已登记"} /> }, { title: "最近同步时间", key: "time", render: (_, t) => syncTime(t.observed_at) }, { title: "说明", dataIndex: "comment" },
+    {error && <Alert type="error" showIcon title={error} />}
+    <Table size="medium" rowKey={(t) => JSON.stringify([t.schema, t.name])} dataSource={rows} loading={loading} pagination={rows.length > 20 ? { pageSize: 20, showSizeChanger: false } : false} locale={{ emptyText: <Empty description={search ? "没有匹配的数据表" : "还没有已登记数据表，请点击同步数据表"} /> }} columns={[{ title: "表名", key: "name", render: (_, t) => <Button type="link" size="small" className="h-auto p-0" onClick={() => setDetail(t)}>{t.name}</Button> }, { title: "库", dataIndex: "schema" }, { title: "列数", key: "columns", render: (_, t) => t.columns.length }, { title: "状态", key: "state", render: (_, t) => <StatusMark state={t.missing ? "error" : "mapped"} label={t.missing ? "当前不可见或不存在" : "已登记"} /> }, { title: "最近同步时间", key: "time", render: (_, t) => syncTime(t.observed_at) }, { title: "说明", dataIndex: "comment" },
       ...(canManage ? [{ title: "", key: "actions", width: 64, render: (_: unknown, t: AssetTable & { schema: string }) => (
         <Popconfirm
           title={`移除 ${t.schema}.${t.name} 的登记？`}

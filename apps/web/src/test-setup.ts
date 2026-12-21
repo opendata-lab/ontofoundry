@@ -1,5 +1,4 @@
 import { transferableAbortController } from "node:util";
-import "@ant-design/v5-patch-for-react-19";
 import "@testing-library/jest-dom/vitest";
 
 // Browser APIs Ant Design relies on that jsdom does not implement.
