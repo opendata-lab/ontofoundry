@@ -1,5 +1,5 @@
 import { Alert, Button, Empty, Flex, Input, Select, Spin, Tabs, Tag, Typography } from "antd";
-import { ChevronDown, ChevronRight, RefreshCw, Tags } from "lucide-react";
+import { ArrowRight, ChevronDown, ChevronRight, RefreshCw, Tags } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { importApi, modelingApi } from "../../api/client";
 import type {
@@ -194,6 +194,7 @@ type Props = {
   running: boolean;
   loading?: boolean;
   canEdit?: boolean;
+  baseVersionLabel?: string;
   onInspect?: (kind: TargetKind, id: string) => void;
 };
 
@@ -227,6 +228,7 @@ function UnpublishedChangesReview({
   unpublished,
   running,
   canEdit = true,
+  baseVersionLabel,
   onInspect,
 }: Props & { session: ModelingSession }) {
   const [subTab, setSubTab] = useState<SubTab>("changes");
@@ -422,6 +424,17 @@ function UnpublishedChangesReview({
     </div>
   ) : null;
 
+  const primaryIssue = issues[0];
+  const primaryIssueKind = primaryIssue && isTargetKind(primaryIssue.target_kind) ? primaryIssue.target_kind : null;
+  const primaryIssueTargetId = primaryIssue ? issueTargetId(primaryIssue) : null;
+  const locatePrimaryIssue = () => {
+    if (primaryIssueKind && primaryIssueTargetId && onInspect) {
+      onInspect(primaryIssueKind, primaryIssueTargetId);
+    } else {
+      setSubTab("issues");
+    }
+  };
+
   return (
     <div className="flex h-full min-h-0 flex-col" aria-label="未发布修改面板" aria-busy={unpublished.busy || running}>
       {session.import_source && (
@@ -476,7 +489,7 @@ function UnpublishedChangesReview({
       />
       {subTab === "changes" ? (
         <>
-          <div className="flex flex-col gap-2 border-b border-rule px-4 py-2">
+          <div className="flex flex-col gap-2 border-b border-rule-soft bg-surface px-4 py-2.5">
             {categories.length > 0 && (
               <ElementCategoryTiles
                 label="修改分类"
@@ -507,116 +520,153 @@ function UnpublishedChangesReview({
               />
             </div>
           </div>
-          <div className="relative min-h-0 flex-1 overflow-auto" role="list" aria-busy={unpublished.loading}>
+          <div className="relative min-h-0 flex-1 overflow-auto bg-surface p-3" role="list" aria-busy={unpublished.loading}>
             {unpublished.loading && (
               <div className="absolute inset-0 z-10 flex justify-center bg-surface/60 pt-8" role="status" aria-label="正在加载未发布修改">
                 <Spin />
               </div>
             )}
-            {visible.length || unpublished.loading ? (
-              <>
-                {groups ? (
-                  groups.map((group) => {
-                    const open = isOpen(group);
-                    if (group.type === "kind") {
-                      return (
-                        <section key={group.key} aria-label={`${group.title}修改`}>
-                          <button
-                            type="button"
-                            aria-expanded={open}
-                            onClick={() => flip(group)}
-                            className="sticky top-0 z-1 flex w-full items-center gap-2 border-b border-rule bg-surface-raised px-4 py-1.5 text-left text-xs font-semibold text-ink-2"
-                          >
-                            {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                            <span className={group.tone}>{group.title}</span>
-                            <span className="tabular-nums text-muted">{group.members.length}</span>
-                          </button>
-                          {open && group.members.map(renderCard)}
-                        </section>
-                      );
-                    }
-                    return (
-                      <section key={group.key} aria-label={`${group.title}修改`}>
-                        {group.objects.length ? (
-                          group.objects.map(renderCard)
-                        ) : (
-                          <div className="flex items-center gap-2 border-b border-rule-soft bg-surface-raised px-4 py-1.5 text-xs text-muted">
-                            <span>{group.title}</span>
-                            {!group.changed && <span>本会话未修改此对象本身</span>}
-                          </div>
-                        )}
-                        {group.properties.length > 0 && (
-                          <>
+            <div className="flex flex-col gap-2.5">
+              {primaryIssue && (
+                <Alert
+                  type="warning"
+                  showIcon
+                  className="of-publish-issue-bar"
+                  title={
+                    <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs">
+                      <span className="font-semibold text-warning">发布前问题 · {issues.length} 项</span>
+                      <span className="text-ink-2">
+                        {primaryIssue.message}
+                        {issues.length > 1 ? ` 等 ${issues.length} 项` : ""}
+                      </span>
+                    </div>
+                  }
+                  action={
+                    <Button
+                      size="small"
+                      icon={<ArrowRight size={13} />}
+                      iconPlacement="end"
+                      onClick={locatePrimaryIssue}
+                    >
+                      定位修复
+                    </Button>
+                  }
+                />
+              )}
+              {visible.length || unpublished.loading ? (
+                <>
+                  {groups ? (
+                    groups.map((group) => {
+                      const open = isOpen(group);
+                      if (group.type === "kind") {
+                        return (
+                          <section key={group.key} aria-label={`${group.title}修改`} className="flex flex-col gap-2">
                             <button
                               type="button"
                               aria-expanded={open}
-                              aria-label={`${open ? "收起" : "展开"} ${group.title} 的属性（${group.properties.length}）`}
                               onClick={() => flip(group)}
-                              className="flex w-full items-center gap-1 border-b border-rule-soft bg-surface-raised px-4 py-1 pl-8 text-left text-xs text-muted hover:text-ink"
+                              className="sticky top-0 z-1 flex w-full cursor-pointer items-center gap-1.5 rounded-sm border border-rule-soft bg-rail px-2.5 py-1 text-left text-xs font-semibold text-ink-2 hover:border-rule"
                             >
                               {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                              <span>属性</span>
-                              <span className="tabular-nums">{group.properties.length}</span>
+                              <span className={group.tone}>{group.title}</span>
+                              <span className="tabular-nums text-muted">{group.members.length}</span>
                             </button>
-                            {open && <div className="pl-4">{group.properties.map(renderCard)}</div>}
-                          </>
-                        )}
-                      </section>
-                    );
-                  })
-                ) : (
-                  visible.map(renderCard)
-                )}
-                {loadMoreBar}
-              </>
-            ) : (
-              <div className="flex flex-col items-center">
-                <Empty
-                  className="py-6"
-                  description={
-                    hasLocalFilter && unpublished.nextCursor
-                      ? `已加载的 ${items.length} / ${unpublished.total} 项中没有符合条件的修改`
-                      : hasFilters
-                        ? "没有符合条件的修改"
-                        : "当前没有未发布的修改"
-                  }
-                >
-                  <div className="flex flex-wrap justify-center gap-2">
-                    {unpublished.nextCursor && (
-                      <Button
-                        size="small"
-                        type="primary"
-                        loading={unpublished.loadingMore}
-                        disabled={unpublished.loading}
-                        onClick={() => void unpublished.loadMore()}
-                      >
-                        加载更多
-                      </Button>
-                    )}
-                    {hasFilters && (
-                      <Button size="small" onClick={clearFilters}>
-                        清除筛选
-                      </Button>
-                    )}
-                  </div>
-                </Empty>
-              </div>
-            )}
+                            {open && group.members.map(renderCard)}
+                          </section>
+                        );
+                      }
+                      return (
+                        <section key={group.key} aria-label={`${group.title}修改`} className="flex flex-col gap-2">
+                          {group.objects.length ? (
+                            group.objects.map(renderCard)
+                          ) : (
+                            <div className="flex items-center gap-2 rounded-sm border border-rule-soft bg-rail px-3 py-1.5 text-xs text-muted">
+                              <span className="font-medium text-ink-2">{group.title}</span>
+                              {!group.changed && <span>本会话未修改此对象本身</span>}
+                            </div>
+                          )}
+                          {group.properties.length > 0 && (
+                            <div className="flex flex-col gap-2">
+                              <button
+                                type="button"
+                                aria-expanded={open}
+                                aria-label={`${open ? "收起" : "展开"} ${group.title} 的属性（${group.properties.length}）`}
+                                onClick={() => flip(group)}
+                                className="flex w-full cursor-pointer items-center gap-1.5 rounded-sm border border-rule-soft bg-rail px-3 py-1.5 text-left text-xs text-muted hover:border-rule hover:text-ink"
+                              >
+                                {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                                <span>属性</span>
+                                <span className="tabular-nums font-medium">{group.properties.length}</span>
+                              </button>
+                              {open && (
+                                <div className="ml-2 flex flex-col gap-2 border-l-2 border-rule-soft pl-3">
+                                  {group.properties.map(renderCard)}
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </section>
+                      );
+                    })
+                  ) : (
+                    visible.map(renderCard)
+                  )}
+                  {loadMoreBar}
+                </>
+              ) : (
+                <div className="flex flex-col items-center">
+                  <Empty
+                    className="py-6"
+                    description={
+                      hasLocalFilter && unpublished.nextCursor
+                        ? `已加载的 ${items.length} / ${unpublished.total} 项中没有符合条件的修改`
+                        : hasFilters
+                          ? "没有符合条件的修改"
+                          : "当前没有未发布的修改"
+                    }
+                  >
+                    <div className="flex flex-wrap justify-center gap-2">
+                      {unpublished.nextCursor && (
+                        <Button
+                          size="small"
+                          type="primary"
+                          loading={unpublished.loadingMore}
+                          disabled={unpublished.loading}
+                          onClick={() => void unpublished.loadMore()}
+                        >
+                          加载更多
+                        </Button>
+                      )}
+                      {hasFilters && (
+                        <Button size="small" onClick={clearFilters}>
+                          清除筛选
+                        </Button>
+                      )}
+                    </div>
+                  </Empty>
+                </div>
+              )}
+            </div>
           </div>
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-rule bg-surface-raised px-4 py-2 text-xs">
-            <Text type="secondary" className="text-xs">
-              显示 {visible.length} / {unpublished.total} 项
-            </Text>
-            {undoToast && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-rule-soft bg-rail px-4 py-2 text-xs text-muted">
+            <span className="inline-flex flex-wrap items-center gap-1.5 tabular-nums">
+              <span>显示 {visible.length} / {unpublished.total} 项</span>
+              {issues.length > 0 && (
+                <span className="text-warning">· {issues.length} 项阻塞校验</span>
+              )}
+            </span>
+            {undoToast ? (
               <Text className="text-xs" role="status">
                 {undoToast}
               </Text>
+            ) : (
+              baseVersionLabel && <span className="tabular-nums text-muted">{baseVersionLabel}</span>
             )}
           </div>
         </>
       ) : (
         <div className="flex min-h-0 flex-1 flex-col">
-          <div className="flex items-center justify-between gap-2 border-b border-rule px-4 py-2">
+          <div className="flex items-center justify-between gap-2 border-b border-rule-soft px-4 py-2">
             {unpublished.issuesLoading ? (
               <Text type="secondary" className="text-xs">
                 正在检查发布前问题…
@@ -645,14 +695,14 @@ function UnpublishedChangesReview({
               重新检查
             </Button>
           </div>
-          <div className="min-h-0 flex-1 overflow-auto">
+          <div className="min-h-0 flex-1 overflow-auto bg-surface p-3">
             {unpublished.issuesLoading && !unpublished.publishIssues ? (
               <Flex vertical align="center" gap="small" className="p-6" role="status">
                 <Spin />
                 <Text type="secondary">正在检查发布前问题…</Text>
               </Flex>
             ) : unpublished.issuesError ? (
-              <div className="flex flex-col gap-2 p-4">
+              <div className="flex flex-col gap-2 p-2">
                 <Alert type="error" showIcon title={unpublished.issuesError} />
                 <Button size="small" className="self-start" onClick={unpublished.recheck}>
                   重试
@@ -663,9 +713,9 @@ function UnpublishedChangesReview({
             ) : issues.length === 0 && warnings.length === 0 && unpublished.publishIssues.publishable ? (
               <Empty className="py-6" description="暂无发布前问题，可以直接前往发布页预览发布" />
             ) : (
-              <div className="flex flex-col">
+              <div className="flex flex-col gap-3">
                 {issues.length > 0 && (
-                  <ul className="m-0 flex list-none flex-col p-0" aria-label="发布前问题列表">
+                  <ul className="m-0 flex list-none flex-col gap-2 p-0" aria-label="发布前问题列表">
                     {issues.map((issue, index) => {
                       const targetKind = isTargetKind(issue.target_kind) ? issue.target_kind : null;
                       const targetId = issueTargetId(issue);
@@ -673,23 +723,35 @@ function UnpublishedChangesReview({
                       return (
                         <li
                           key={`${issue.code}:${targetId ?? index}:${index}`}
-                          className="flex flex-col gap-1 border-b border-rule-soft px-4 py-2"
+                          className="of-change-card flex flex-col gap-1.5 px-3 py-2.5"
                         >
-                          <div className="flex flex-wrap items-center gap-1">
-                            <Tag className="m-0">{issueCategoryLabel(issue.category)}</Tag>
-                            {targetKind && <Tag className="m-0">{KIND[targetKind].label}</Tag>}
-                            {targetKind && targetId && onInspect ? (
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <Tag className="m-0">{issueCategoryLabel(issue.category)}</Tag>
+                              {targetKind && <Tag className="m-0">{KIND[targetKind].label}</Tag>}
+                              {targetKind && targetId && onInspect ? (
+                                <Button
+                                  type="link"
+                                  size="small"
+                                  className="h-auto p-0 text-xs font-medium"
+                                  onClick={() => onInspect(targetKind, targetId)}
+                                >
+                                  {targetName || targetId}
+                                </Button>
+                              ) : targetName ? (
+                                <span className="text-xs font-medium text-ink">{targetName}</span>
+                              ) : null}
+                            </div>
+                            {targetKind && targetId && onInspect && (
                               <Button
-                                type="link"
                                 size="small"
-                                className="h-auto p-0 text-xs"
+                                icon={<ArrowRight size={12} />}
+                                iconPlacement="end"
                                 onClick={() => onInspect(targetKind, targetId)}
                               >
-                                {targetName || targetId}
+                                定位修复
                               </Button>
-                            ) : targetName ? (
-                              <span className="text-xs font-medium text-ink">{targetName}</span>
-                            ) : null}
+                            )}
                           </div>
                           <Text className="text-xs text-ink-2">{issue.message}</Text>
                         </li>
@@ -698,7 +760,7 @@ function UnpublishedChangesReview({
                   </ul>
                 )}
                 {warnings.length > 0 && (
-                  <section className="flex flex-col gap-2 p-4" aria-label="发布提示">
+                  <section className="flex flex-col gap-2 rounded-md border border-rule-soft bg-rail px-3 py-2.5" aria-label="发布提示">
                     <SectionTitle title="提示信息" note={`${warnings.length} 条`} />
                     <ul className="m-0 flex list-none flex-col gap-1 p-0">
                       {warnings.map((warning, index) => (
@@ -712,6 +774,14 @@ function UnpublishedChangesReview({
               </div>
             )}
           </div>
+          {baseVersionLabel && (
+            <div className="flex items-center justify-between gap-2 border-t border-rule-soft bg-rail px-4 py-2 text-xs text-muted">
+              <span className="tabular-nums">
+                {issues.length > 0 ? `共 ${issues.length} 项发布前问题` : "发布前校验通过"}
+              </span>
+              <span className="tabular-nums">{baseVersionLabel}</span>
+            </div>
+          )}
         </div>
       )}
       {openItem && (

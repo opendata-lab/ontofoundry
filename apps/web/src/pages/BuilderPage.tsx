@@ -1,12 +1,14 @@
 import { Ban, Plus } from "lucide-react";
 import { Alert, Button, Popconfirm, Splitter, Tooltip, Typography } from "antd";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { modelingApi } from "../api/client";
+import { useNavigate } from "react-router-dom";
+import { api, modelingApi } from "../api/client";
 import type { Capabilities, ModelingSession } from "../api/types";
 import { useWorkspaceContext } from "../hooks/useWorkspaceContext";
 import { useWorkspacePermissions } from "../hooks/useWorkspacePermissions";
 import type { AgentConversationElement, ErrorDetail, RunChangeDetail } from "../types/agent-conversation";
 import { PageBody, PageHeader, Panel, PanelToolbar, SectionTitle } from "../components/layout";
+import { StatusPill } from "../components/elements/ElementFormParts";
 import { ModelResults } from "../components/ModelResults";
 import { BuilderConversationEmpty } from "../components/BuilderConversationEmpty";
 import { SessionPicker } from "../components/SessionPicker";
@@ -15,19 +17,6 @@ import { useUnpublishedChanges } from "../hooks/useUnpublishedChanges";
 import { usePageTab } from "../hooks/usePageTab";
 import { useErrorMessage } from "../hooks/useErrorMessage";
 import { createOntoFoundryConversationTransport } from "../lib/agentConversation";
-
-// Bridge the SDK's public custom properties to existing design tokens.
-const CONVERSATION = [
-  "block h-full min-h-0 min-w-0 w-full flex-1 overflow-hidden",
-  "[--dac-bg:var(--color-surface)] [--dac-border-color:var(--color-rule-soft)]",
-  "[--dac-font-family:var(--font-body)] [--dac-font-size:var(--text-sm)] [--dac-text-color:var(--color-ink)] [--dac-text-muted:var(--color-muted)]",
-  "[--dac-content-max-width:100%] [--dac-content-padding-inline:var(--builder-conversation-padding)] [--dac-content-padding-block:var(--space-xl)] [--dac-message-gap:var(--space-lg)]",
-  "[--dac-primary:var(--color-accent)] [--dac-primary-dark:var(--color-accent-hover)] [--dac-primary-hover:var(--color-accent-hover)] [--dac-primary-color:var(--color-accent)] [--dac-accent:var(--color-accent)] [--dac-send-color:var(--color-accent-ink)]",
-  "[--dac-user-bubble-bg:var(--color-accent-soft)] [--dac-user-bubble-color:var(--color-ink)] [--dac-assistant-bubble-bg:var(--color-rail)] [--dac-assistant-bubble-color:var(--color-ink)]",
-  "[--dac-input-bg:var(--color-surface)] [--dac-input-color:var(--color-ink)] [--dac-input-border:var(--color-rule)] [--dac-disabled-bg:var(--color-fill-secondary)] [--dac-stop-bg:var(--color-surface-soft)]",
-  "[--dac-bubble-radius:var(--radius-md)] [--dac-input-radius:var(--radius-sm)] [--dac-button-radius:var(--radius-sm)]",
-  "[&::part(run-detail)]:hidden [&::part(root)]:justify-start [&::part(messages)]:flex-1 [&::part(messages)]:overflow-auto",
-].join(" ");
 
 // DataAgent's permission modes exposed in modeling, sent as `settings.permission_mode`.
 const PERMISSION_MODES = [
@@ -154,10 +143,12 @@ function BuilderSplit({ conversation, results }: { conversation: ReactNode; resu
 export function BuilderPage() {
   const { workspace, user } = useWorkspaceContext();
   const { canEdit } = useWorkspacePermissions();
+  const navigate = useNavigate();
   const model = useModeling(workspace.id, true, true);
   const { session, sessionId, setSession, error, setError } = model;
   useErrorMessage(error);
   const [capabilities, setCapabilities] = useState<Capabilities | null>(null);
+  const [versionNumbers, setVersionNumbers] = useState<Record<string, number>>({});
   const [busy, setBusy] = useState(false);
   const [composerDraft, setComposerDraft] = useState("");
   const conversation = useRef<AgentConversationElement>(null);
@@ -207,6 +198,26 @@ export function BuilderPage() {
       .then((c) => setCapabilities(c))
       .catch((e: Error) => setError(e.message));
   }, [workspace.id, setError]);
+  const sessionBaseVersionId = session?.base_version_id ?? null;
+  useEffect(() => {
+    if (!sessionBaseVersionId || sessionBaseVersionId === workspace.version_id) return;
+    const loadVersions = api?.versions;
+    if (!loadVersions) return;
+    let active = true;
+    loadVersions(workspace.id)
+      .then((res) => {
+        if (!active) return;
+        const map: Record<string, number> = {};
+        for (const item of res.items) map[item.version_id] = item.version;
+        setVersionNumbers(map);
+      })
+      .catch(() => {
+        // Optional enrichment for historical base version numbers.
+      });
+    return () => {
+      active = false;
+    };
+  }, [workspace.id, workspace.version_id, sessionBaseVersionId]);
   const act = async (fn: () => Promise<void>) => {
     setError("");
     setBusy(true);
@@ -373,81 +384,133 @@ export function BuilderPage() {
     el.endpoint = nextEndpoint;
   }, [sessionId, workspace.id, abortUploads]);
 
+  const stagedInstanceCount =
+    (session?.draft.material_objects.filter((o) => o.state === "staged").length ?? 0) +
+    (session?.draft.material_links.filter((l) => l.state === "staged").length ?? 0);
+  const unpublishedCount =
+    unpublished.unfilteredTotal ??
+    Math.max(session?.unpublished_change_count ?? 0, session?.base_diff.length ?? 0, stagedInstanceCount);
+  const canPublish =
+    !!session &&
+    !session.abandoned_at &&
+    (unpublishedCount > 0 || session.base_diff.length > 0) &&
+    !running &&
+    !busy;
+  const baseVersionNumber = session
+    ? !session.base_version_id
+      ? null
+      : session.base_version_id === workspace.version_id
+        ? workspace.current_version
+        : (versionNumbers[session.base_version_id] ?? null)
+    : workspace.current_version;
+  const baseVersionLabel = session
+    ? !session.base_version_id
+      ? "基于空白模型"
+      : baseVersionNumber !== null
+        ? `基于 v${baseVersionNumber}`
+        : "基于已发布版本"
+    : baseVersionNumber !== null
+      ? `基于 v${baseVersionNumber}`
+      : "基于空白模型";
+
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-col bg-canvas">
       <PageHeader
-        title="本体构建"
-        note={session ? "最近保存: " + new Date(session.updated_at).toLocaleString("zh-CN", { hour12: false }) : "尚未开始"}
-      />
+        title={session?.title ?? "本体构建"}
+        note={
+          <span className="inline-flex flex-wrap items-center gap-2">
+            <span
+              className="tabular-nums"
+              title={
+                session
+                  ? "最近保存: " + new Date(session.updated_at).toLocaleString("zh-CN", { hour12: false })
+                  : undefined
+              }
+            >
+              {baseVersionLabel}
+            </span>
+            {unpublishedCount > 0 && (
+              <StatusPill tone="warning" className="font-medium tabular-nums">
+                {unpublishedCount} 项待发布
+              </StatusPill>
+            )}
+            {!canEdit && <StatusPill tone="neutral">只读</StatusPill>}
+          </span>
+        }
+      >
+        <SessionPicker
+          session={session}
+          sessionId={sessionId}
+          sessions={model.sessions}
+          onSelect={model.select}
+          presentation="dialog"
+          disabled={busy}
+        />
+        {canEdit && (
+          <>
+            <Button icon={<Plus size={14} />} disabled={busy} onClick={() => model.clear()}>
+              新建会话
+            </Button>
+            <Tooltip
+              title={
+                canPublish
+                  ? undefined
+                  : running || busy
+                    ? "建模完成后再发布"
+                    : "形成草稿修改后可发布"
+              }
+            >
+              <Button
+                type="primary"
+                disabled={!canPublish}
+                onClick={() => {
+                  if (session) navigate("../delivery?session=" + session.id);
+                }}
+              >
+                发布预览
+              </Button>
+            </Tooltip>
+          </>
+        )}
+      </PageHeader>
       <PageBody>
         <div className="flex min-h-0 flex-1 gap-4">
           <BuilderSplit
             conversation={
               <Panel fill className="min-w-0">
                 <PanelToolbar
+                  className="bg-rail"
                   extra={
-                    <>
-                      <SessionPicker
-                        session={session}
-                        sessionId={sessionId}
-                        sessions={model.sessions}
-                        onSelect={model.select}
-                        presentation="dialog"
-                        disabled={busy}
-                      />
-                      {canEdit && (
-                        <>
-                          <Tooltip title="新建会话">
-                            <Button
-                              size="small"
-                              type="text"
-                              aria-label="新建会话"
-                              icon={<Plus size={15} />}
-                              disabled={busy}
-                              onClick={() => model.clear()}
-                            />
-                          </Tooltip>
-                          {session && !session.abandoned_at && (
-                            <Popconfirm
-                              title="放弃这个会话？"
-                              description={`将丢弃本会话 ${session.draft.material_objects.filter((o) => o.state === "staged").length + session.draft.material_links.filter((l) => l.state === "staged").length} 条待发布实例；已发布的本体和已生效的实例不受影响。放弃后不能再在本会话中建模或发布。`}
-                              okText="放弃会话"
-                              okButtonProps={{ danger: true }}
-                              cancelText="取消"
-                              onConfirm={() =>
-                                act(async () => {
-                                  await modelingApi.abandon(session);
-                                  setSession(await modelingApi.get(session.workspace_id, session.id));
-                                })
-                              }
-                            >
-                              <Tooltip title="放弃会话">
-                                <Button
-                                  size="small"
-                                  type="text"
-                                  aria-label="放弃会话"
-                                  icon={<Ban size={15} />}
-                                  disabled={busy || running}
-                                />
-                              </Tooltip>
-                            </Popconfirm>
-                          )}
-                        </>
-                      )}
-                    </>
+                    canEdit && session && !session.abandoned_at ? (
+                      <Popconfirm
+                        title="放弃这个会话？"
+                        description={`将丢弃本会话 ${session.draft.material_objects.filter((o) => o.state === "staged").length + session.draft.material_links.filter((l) => l.state === "staged").length} 条待发布实例；已发布的本体和已生效的实例不受影响。放弃后不能再在本会话中建模或发布。`}
+                        okText="放弃会话"
+                        okButtonProps={{ danger: true }}
+                        cancelText="取消"
+                        onConfirm={() =>
+                          act(async () => {
+                            await modelingApi.abandon(session);
+                            setSession(await modelingApi.get(session.workspace_id, session.id));
+                          })
+                        }
+                      >
+                        <Tooltip title="放弃会话">
+                          <Button
+                            size="small"
+                            type="text"
+                            aria-label="放弃会话"
+                            icon={<Ban size={14} />}
+                            disabled={busy || running}
+                          />
+                        </Tooltip>
+                      </Popconfirm>
+                    ) : undefined
                   }
                 >
-                  {!canEdit && (
-                    <Typography.Text type="secondary" className="text-xs whitespace-nowrap">
-                      只读
-                    </Typography.Text>
-                  )}
                   <SectionTitle
-                    title={
-                      <span className="block max-w-40 truncate" title={session?.title}>
-                        {session?.title ?? "建模对话"}
-                      </span>
-                    }
+                    title="建模对话"
+                    note={canEdit ? "计划或自动写入会话草稿" : "只读"}
                   />
                 </PanelToolbar>
                 {session?.abandoned_at && (
@@ -472,7 +535,7 @@ export function BuilderPage() {
                         ? "只有会话创建人可以在此会话中发消息"
                         : "描述你希望构建或调整的本体…"
                   }
-                  className={CONVERSATION}
+                  className="of-builder-conversation"
                 >
                   <BuilderConversationEmpty />
                   {blockedReason && (
@@ -493,6 +556,7 @@ export function BuilderPage() {
                 loading={!!sessionId && !session}
                 busy={busy}
                 canEdit={canEdit}
+                baseVersionLabel={baseVersionLabel}
               />
             }
           />

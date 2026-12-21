@@ -1238,9 +1238,8 @@ test("OntoFoundry full-flow E2E (Steps 1-6 + Step 8 LAN IP)", async ({ page, bro
   // Step 5: Publish page — publish v1, verify published object catalog
   // =========================================================================
   await runStep(5, "发布页发布新版本，并在已发布目录确认对象可见", async (shots) => {
-    // Switch right panel to 本体草稿 where the "发布本体" button lives
-    await page.getByRole("tab", { name: /本体草稿/ }).click();
-    const publishBtn = page.getByRole("button", { name: "发布本体" });
+    // Publish preview button lives in the builder page header
+    const publishBtn = page.getByRole("button", { name: "发布预览" });
     await expect(publishBtn).toBeEnabled({ timeout: 20_000 });
     await publishBtn.click();
 

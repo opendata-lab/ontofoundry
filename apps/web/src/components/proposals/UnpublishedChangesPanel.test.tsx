@@ -267,8 +267,11 @@ describe("UnpublishedChangesPanel", () => {
       />,
     );
 
-    // Inline issue badge appears on the matching change card too.
+    // Inline issue badge and pre-publish issue alert bar appear on the changes list too.
     expect(screen.getByText("待完善")).toBeInTheDocument();
+    expect(screen.getByText("发布前问题 · 1 项")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /定位修复/ }));
+    expect(onInspect).toHaveBeenCalledWith("object_type", "obj-supplier");
 
     fireEvent.click(screen.getByRole("tab", { name: /发布前问题/ }));
     expect(screen.getByText("1 项发布前问题待处理")).toBeInTheDocument();
@@ -276,7 +279,8 @@ describe("UnpublishedChangesPanel", () => {
     expect(screen.getByText("属性 供应范围 尚未绑定列")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "供应商" }));
-    expect(onInspect).toHaveBeenCalledWith("object_type", "obj-supplier");
+    expect(onInspect).toHaveBeenCalledTimes(2);
+    expect(onInspect).toHaveBeenLastCalledWith("object_type", "obj-supplier");
   });
 
   it("hides undo actions in read-only mode", () => {
