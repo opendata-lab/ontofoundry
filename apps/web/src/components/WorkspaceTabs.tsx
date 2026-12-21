@@ -281,10 +281,10 @@ export function WorkspaceTabs({
             // The bar holds only the strip and its notice, so these descendant
             // selectors cannot reach a page's own Tabs.
             <div ref={bar} className="workspace-tab-bar flex-none
-                [&>.ant-tabs-nav]:h-control-lg [&>.ant-tabs-nav]:mb-0 [&>.ant-tabs-nav]:bg-surface-soft [&>.ant-tabs-nav]:px-3 [&>.ant-tabs-nav]:pt-1 [&>.ant-tabs-nav]:before:border-rule-soft
-                [&_.ant-tabs-tab]:h-control-sm [&_.ant-tabs-tab]:m-0 [&_.ant-tabs-tab]:rounded-t-xs [&_.ant-tabs-tab]:rounded-b-none [&_.ant-tabs-tab]:border-transparent [&_.ant-tabs-tab]:bg-transparent [&_.ant-tabs-tab]:px-2 [&_.ant-tabs-tab]:py-0 [&_.ant-tabs-tab]:text-sm [&_.ant-tabs-tab]:leading-tight
-                [&_.ant-tabs-tab+.ant-tabs-tab]:ml-1 [&_.ant-tabs-tab:not(.ant-tabs-tab-active):hover]:bg-rule-soft
-                [&_.ant-tabs-tab.ant-tabs-tab-active]:border-rule-soft [&_.ant-tabs-tab.ant-tabs-tab-active]:border-b-surface [&_.ant-tabs-tab.ant-tabs-tab-active]:bg-surface
+                [&>.ant-tabs-nav]:h-workspace-tab-bar [&>.ant-tabs-nav]:mb-0 [&>.ant-tabs-nav]:bg-rail [&>.ant-tabs-nav]:px-5 [&>.ant-tabs-nav]:pt-1.5 [&>.ant-tabs-nav]:before:border-rule-soft
+                [&_.ant-tabs-tab]:h-workspace-tab [&_.ant-tabs-tab]:m-0 [&_.ant-tabs-tab]:rounded-t-xs [&_.ant-tabs-tab]:rounded-b-none [&_.ant-tabs-tab]:border-transparent [&_.ant-tabs-tab]:bg-transparent [&_.ant-tabs-tab]:px-2.5 [&_.ant-tabs-tab]:py-0 [&_.ant-tabs-tab]:text-sm [&_.ant-tabs-tab]:leading-tight [&_.ant-tabs-tab]:text-muted
+                [&_.ant-tabs-tab+.ant-tabs-tab]:ml-1 [&_.ant-tabs-tab:not(.ant-tabs-tab-active):hover]:bg-nav-hover [&_.ant-tabs-tab:not(.ant-tabs-tab-active):hover]:text-ink
+                [&_.ant-tabs-tab.ant-tabs-tab-active]:border-rule-soft [&_.ant-tabs-tab.ant-tabs-tab-active]:border-b-surface [&_.ant-tabs-tab.ant-tabs-tab-active]:bg-surface [&_.ant-tabs-tab.ant-tabs-tab-active]:font-medium [&_.ant-tabs-tab.ant-tabs-tab-active]:text-accent
                 [&_.ant-tabs-tab-remove]:ml-1 [&_.ant-tabs-tab-remove]:inline-flex [&_.ant-tabs-tab-remove]:items-center [&_.ant-tabs-tab-remove]:p-0 [&_.ant-tabs-tab-remove]:text-muted [&_.ant-tabs-tab-remove:hover]:text-ink">
               <DefaultTabBar {...props} />
               {notice && (
@@ -335,7 +335,7 @@ export function WorkspaceTabs({
                   title={tab.title + (tab.dirty ? " · 未保存" : "")}
                   className="inline-flex min-w-0 items-center gap-2 text-sm whitespace-nowrap"
                 >
-                  <Icon className="size-icon flex-none" />
+                  <Icon className="size-icon-sm flex-none" />
                   <span className="max-w-tab-title truncate">{tab.title}</span>
                   {tab.dirty && (
                     <i

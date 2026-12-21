@@ -1,32 +1,63 @@
-/* Hallmark · genre: modern-minimal · macrostructure: Workbench · theme: Cobalt · nav: N13 command search + application sidebar · footer: none */
+/* Hallmark · genre: enterprise-workbench · macrostructure: Workbench · theme: Enterprise Cobalt · nav: N13 command search + rail sidebar · footer: none */
 :root {
   color-scheme: light;
 
-  --color-canvas: #f5f7fb;
+  /* Surface layering (canvas -> rail -> surface) */
+  --color-canvas: #f5f6f8;
+  --color-rail: #f8f9fb;
   --color-surface: #ffffff;
-  --color-surface-raised: #fafbfd;
-  --color-surface-soft: #f3f6fa;
-  --color-rule-soft: #edf1f6;
-  --color-rule: #e3e9f1;
-  --shadow-panel: 0 1px 3px rgb(25 45 75 / 6%);
-  --color-rule-strong: #b9c3d1;
-  --color-ink: #20252d;
-  --color-ink-2: #303842;
-  --color-muted: #67717e;
-  --color-subtle: #6e7680;
-  --color-accent: #0061ef;
-  --color-accent-hover: #004fca;
+  --color-surface-raised: #f8f9fb;
+  --color-surface-soft: #f3f5f8;
+  --color-surface-subtle: #f9fafb;
+  --color-surface-hover: #f3f6fa;
+  --color-fill-secondary: #eef1f5;
+  --color-nav-hover: #edf1f6;
+  --color-table-hover: #f5f8fc;
+  --color-card-header: #fafbfc;
+  --color-segmented-track: #edf0f4;
+  --color-avatar-bg: #1e293b;
+  --color-scrollbar: #cfd6df;
+  --color-scrollbar-hover: #b1bcc9;
+
+  /* Crisp 1px borders */
+  --color-rule-soft: #e6ebf0;
+  --color-rule: #d8dee6;
+  --color-rule-strong: #c2cbd6;
+  --color-input-hover-border: #9fb0c4;
+
+  /* Restrained elevation */
+  --shadow-panel: 0 1px 2px rgb(15 23 42 / 5%);
+  --shadow-elevated: 0 6px 20px rgb(15 23 42 / 8%), 0 1px 3px rgb(15 23 42 / 4%);
+  --shadow-focus: 0 0 0 2px rgb(29 91 191 / 14%);
+  --shadow-nav-active: inset 3px 0 0 var(--color-accent), 0 1px 2px rgb(15 23 42 / 5%);
+
+  /* Neutral text hierarchy */
+  --color-ink: #111827;
+  --color-ink-2: #374151;
+  --color-ink-secondary: #4b5563;
+  --color-muted: #6b7280;
+  --color-subtle: #9ca3af;
+
+  /* Brand & semantic colors */
+  --color-accent: #1d5bbf;
+  --color-accent-hover: #16499c;
+  --color-accent-active: #123b7e;
   --color-accent-ink: #ffffff;
-  --color-accent-soft: #e8f4ff;
-  --color-focus: #0055d4;
-  --color-success: #156d3b;
-  --color-success-soft: #e3f5ea;
-  --color-warning: #94600b;
-  --color-warning-soft: #fef4e6;
-  --color-danger: #ba2b1d;
-  --color-danger-soft: #fdeae7;
-  --color-object: #1261d2;
-  --color-object-soft: #e9f2ff;
+  --color-accent-soft: #edf4fd;
+  --color-accent-soft-hover: #e1eefb;
+  --color-accent-border: #bfd7f7;
+  --color-focus: #1d5bbf;
+  --color-success: #157347;
+  --color-success-soft: #eef8f2;
+  --color-success-border: #bce2cb;
+  --color-warning: #b45309;
+  --color-warning-soft: #fef7eb;
+  --color-warning-border: #f2d3a2;
+  --color-danger: #b42318;
+  --color-danger-soft: #fef2f2;
+  --color-danger-border: #f5c2c0;
+  --color-object: #1d5bbf;
+  --color-object-soft: #edf4fd;
   --color-relation: #117c99;
   --color-relation-soft: #e8f6fc;
   --color-attribute: #087d69;
@@ -35,19 +66,23 @@
   --color-shadow: oklch(20% 0.03 257 / 0.08);
 
   --font-display: var(--font-body);
-  --font-body: "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif;
-  --font-mono: "JetBrains Mono", "SFMono-Regular", monospace;
+  --font-body: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
+  --font-mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
 
-  /* Strictly 3 font-size tiers: 12px (aux/table header), 14px (body/control), 16px (page title) */
+  /* Enterprise type scale: 11px (nav group/kbd), 12px (aux/table header), 13px (body/control), 14px (section), 16px (page title) */
+  --text-2xs: 11px;
   --text-xs: 12px;
-  --text-sm: 14px;
+  --text-sm: 13px;
+  --text-md: 14px;
   --text-base: 16px;
-  --text-md: var(--text-sm);
   --text-lg: var(--text-base);
   --text-xl: var(--text-base);
+  --text-h1: 20px;
+  --text-h2: 18px;
+  --text-h3: 15px;
 
   --leading-tight: 1.35;
-  --leading-base: 1.45;
+  --leading-base: 1.5;
 
   /* Fixed 4px-multiple spacing scale: 4, 8, 12, 16, 20, 24 */
   --space-3xs: 4px;
@@ -59,19 +94,22 @@
   --space-xl: 24px;
   --space-2xl: 24px;
 
-  /* Uniform small border radii */
+  /* Precision border radii */
+  --radius-2xs: 3px;
   --radius-xs: 4px;
   --radius-sm: 6px;
   --radius-md: 8px;
 
-  /* Compact control heights and table cell density */
-  --control-height-sm: 28px;
+  /* Standard enterprise control heights and table cell density */
+  --control-height-sm: 26px;
   --control-height: 32px;
   --control-height-lg: 36px;
-  --table-cell-py: 10px;
-  --table-cell-px: 16px;
-  --table-cell-py-sm: 8px;
-  --table-cell-px-sm: 12px;
+  --table-cell-py: 9px;
+  --table-cell-px: 12px;
+  --table-cell-py-sm: 6px;
+  --table-cell-px-sm: 10px;
+  --card-header-height: 42px;
+  --nav-item-height: 34px;
 
   --dur-micro: 120ms;
   --dur-short: 220ms;
@@ -109,22 +147,25 @@
   --color-rule-label: #716096;
   --color-rule-label-soft: #f2edf9;
   --color-step-wash: #e7f8ff;
-  --ref-sidebar: clamp(184px, 14.4vw, 208px);
+  --ref-sidebar: 212px;
 
   /* U1 application chrome and the unchanged decorative brand geometry. */
   --app-min-width: 1100px;
-  --app-header-height: 52px;
+  --app-header-height: 48px;
+  --app-search-trigger-width: 340px;
   --page-header-height: 48px;
-  --panel-toolbar-height: 48px;
+  --panel-toolbar-height: 44px;
   --app-sidebar-collapsed: 56px;
   --app-search-max-height: 420px;
+  --workspace-tab-bar-height: 36px;
+  --workspace-tab-height: 29px;
   --workspace-tab-title-width: 180px;
-  --workspace-tab-dirty-size: 4px;
+  --workspace-tab-dirty-size: 5px;
   --workspace-tab-confirm-width: 420px;
-  --brand-tile-size: 7px;
+  --brand-tile-size: 6px;
   --brand-tile-gap: 2px;
   --brand-mark-rotation: 45deg;
-  --brand-muted-opacity: 0.58;
+  --brand-muted-opacity: 0.38;
   /* U2 directory and settings content bounds. */
   --directory-max-width: 1080px;
   --settings-max-width: 880px;
@@ -203,6 +244,10 @@
   --container-tab-title: var(--workspace-tab-title-width);
   --container-tab-confirm: min(var(--workspace-tab-confirm-width), calc(100vw - var(--space-xl) - var(--space-xs)));
   --spacing-app-header: var(--app-header-height);
+  --spacing-app-search-trigger: var(--app-search-trigger-width);
+  --spacing-nav-item: var(--nav-item-height);
+  --spacing-workspace-tab-bar: var(--workspace-tab-bar-height);
+  --spacing-workspace-tab: var(--workspace-tab-height);
   --spacing-page-header: var(--page-header-height);
   --spacing-panel-toolbar: var(--panel-toolbar-height);
   --container-directory: var(--directory-max-width);
@@ -216,27 +261,41 @@
   --font-mono: var(--font-mono);
 
   --color-canvas: var(--color-canvas);
+  --color-rail: var(--color-rail);
   --color-surface: var(--color-surface);
   --color-surface-raised: var(--color-surface-raised);
   --color-surface-soft: var(--color-surface-soft);
+  --color-surface-subtle: var(--color-surface-subtle);
+  --color-surface-hover: var(--color-surface-hover);
+  --color-fill-secondary: var(--color-fill-secondary);
+  --color-nav-hover: var(--color-nav-hover);
+  --color-card-header: var(--color-card-header);
+  --color-avatar: var(--color-avatar-bg);
   --color-rule-soft: var(--color-rule-soft);
   --color-rule: var(--color-rule);
   --color-rule-strong: var(--color-rule-strong);
   --color-ink: var(--color-ink);
   --color-ink-2: var(--color-ink-2);
+  --color-ink-secondary: var(--color-ink-secondary);
   --color-muted: var(--color-muted);
   --color-subtle: var(--color-subtle);
   --color-accent: var(--color-accent);
   --color-accent-hover: var(--color-accent-hover);
+  --color-accent-active: var(--color-accent-active);
   --color-accent-ink: var(--color-accent-ink);
   --color-accent-soft: var(--color-accent-soft);
+  --color-accent-soft-hover: var(--color-accent-soft-hover);
+  --color-accent-border: var(--color-accent-border);
   --color-focus: var(--color-focus);
   --color-success: var(--color-success);
   --color-success-soft: var(--color-success-soft);
+  --color-success-border: var(--color-success-border);
   --color-warning: var(--color-warning);
   --color-warning-soft: var(--color-warning-soft);
+  --color-warning-border: var(--color-warning-border);
   --color-danger: var(--color-danger);
   --color-danger-soft: var(--color-danger-soft);
+  --color-danger-border: var(--color-danger-border);
   --color-object: var(--color-object);
   --color-object-soft: var(--color-object-soft);
   --color-relation: var(--color-relation);
@@ -246,8 +305,11 @@
   --color-graph-edge: var(--color-graph-edge);
   --color-shadow: var(--color-shadow);
   --shadow-panel: var(--shadow-panel);
+  --shadow-elevated: var(--shadow-elevated);
+  --shadow-nav-active: var(--shadow-nav-active);
   --shadow-graph: var(--graph-shadow);
 
+  --text-2xs: var(--text-2xs);
   --text-xs: var(--text-xs);
   --text-sm: var(--text-sm);
   --text-base: var(--text-base);
@@ -255,6 +317,7 @@
   --text-lg: var(--text-lg);
   --text-xl: var(--text-xl);
 
+  --radius-2xs: var(--radius-2xs);
   --radius-xs: var(--radius-xs);
   --radius-sm: var(--radius-sm);
   --radius-md: var(--radius-md);
@@ -280,10 +343,10 @@
   grid-template-rows: var(--app-header-height) minmax(0, 1fr);
   grid-template-columns: var(--ref-sidebar) minmax(0, 1fr);
   overflow: hidden;
-  background: var(--color-surface);
+  background: var(--color-canvas);
 
   & > header { z-index: var(--z-raised); }
-  & .app-sidebar { padding-inline: var(--space-sm); }
+  & .app-sidebar { padding-inline: var(--space-xs); }
   &[data-collapsed="true"] {
     grid-template-columns: var(--app-sidebar-collapsed) minmax(0, 1fr);
     & .app-sidebar { padding-inline: var(--space-3xs); }

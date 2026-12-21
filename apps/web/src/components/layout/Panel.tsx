@@ -19,11 +19,11 @@ export function Panel({
 }) {
   return (
     <section
-      className={`flex ${fill ? "min-h-0 flex-1" : "flex-none"} flex-col overflow-hidden rounded-xs bg-surface shadow-panel ${className}`.trim()}
+      className={`flex ${fill ? "min-h-0 flex-1" : "flex-none"} flex-col overflow-hidden rounded-md border border-rule-soft bg-surface shadow-panel ${className}`.trim()}
     >
       {children}
       {footer && (
-        <footer className="border-t border-rule bg-surface-raised px-4 py-2 text-xs text-muted">
+        <footer className="border-t border-rule-soft bg-rail px-4 py-2 text-xs text-muted">
           {footer}
         </footer>
       )}

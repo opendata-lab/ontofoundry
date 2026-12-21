@@ -98,11 +98,13 @@
 
   body {
     background: var(--color-canvas);
-    color: var(--color-ink-2);
+    color: var(--color-ink);
     font-family: var(--font-body);
     font-size: var(--text-sm);
     line-height: var(--leading-base);
     text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
   }
 
   code,
@@ -114,5 +116,19 @@
   :focus-visible {
     outline: 2px solid var(--color-focus);
     outline-offset: 2px;
+  }
+
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: var(--color-scrollbar);
+    border-radius: var(--radius-2xs);
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: var(--color-scrollbar-hover);
   }
 }
