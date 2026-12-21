@@ -29,36 +29,38 @@ core-1 P0 起前端改用 Ant Design 5 + Tailwind CSS v4。功能迁移完成后
 | 约束方式 | 规则写成主题参数、布局组件和 lint 规则，不依赖文字约定 |
 | 交付方式 | 独立 PR，不并入 core-1 P2（PR #23）；按页面分批推广 |
 
-## 3. 视觉规则
+## 3. 视觉规则（2026-12-20 Ant Design 6 企业主题更新）
 
-### 3.1 颜色
+### 3.1 颜色与表面层级
 
-| 用途 | 变量 | 说明 |
+采用克制的企业中后台层级（画布 `#f5f6f8` → 导航轨/表头 `#f8f9fb` → 内容白面 `#ffffff`），所有数值只在 `styles/tokens.css` 定义一次，`theme/antdTheme.ts` 动态读取并映射至 Ant Design 6 主题：
+
+| 用途 | 变量 | 数值与说明 |
 |---|---|---|
-| 画布 | `--color-canvas` | 页面底层背景 |
-| 面板 | `--color-surface` | 面板、输入框、表格主体 |
-| 表头/悬停 | `--color-surface-raised` | 表头、行悬停、面板底注 |
-| 柔和填充 | `--color-surface-soft` | 分段筛选轨道、默认标签底 |
-| 分割线 | `--color-rule-soft` / `--color-rule` / `--color-rule-strong` | 弱分割、标准边框、悬停强调 |
-| 文字 | `--color-ink` / `--color-ink-2` / `--color-muted` / `--color-subtle` | 标题、正文、辅助、占位 |
-| 品牌 | `--color-accent` / `--color-accent-soft` | 主按钮、激活页签、链接 |
-| 语义 | `--color-success` / `--color-warning` / `--color-danger`（含 `-soft`） | 状态文字与图标；成功色用深绿 |
+| 画布 | `--color-canvas` | `#f5f6f8`，页面底层背景 |
+| 导航轨 / 表头 | `--color-rail` / `--color-surface-raised` | `#f8f9fb`，左侧栏、工作区页签条、表头、描述标签底与面板底注 |
+| 面板表面 | `--color-surface` | `#ffffff`，顶栏、页头、面板、输入框、表格主体、激活导航项 |
+| 柔和填充 / 悬停 | `--color-surface-soft` / `--color-nav-hover` / `--color-table-hover` | `#f3f5f8` / `#edf1f6` / `#f5f8fc`，默认标签底、侧栏与表格行悬停 |
+| 分割线 | `--color-rule-soft` / `--color-rule` / `--color-rule-strong` | `#e6ebf0` / `#d8dee6` / `#c2cbd6`，清晰 1px 浅灰边框与按钮边框 |
+| 文字层级 | `--color-ink` / `--color-ink-2` / `--color-ink-secondary` / `--color-muted` / `--color-subtle` | `#111827` / `#374151` / `#4b5563` / `#6b7280` / `#9ca3af`，标题正文、导航/默认按钮、次级标签、辅助说明、占位符 |
+| 品牌强调 | `--color-accent` / `-hover` / `-active` / `-soft` / `-border` | `#1d5bbf` / `#16499c` / `#123b7e` / `#edf4fd` / `#bfd7f7`，主按钮、激活态、焦点环 |
+| 语义状态 | `--color-success` / `--color-warning` / `--color-danger`（含 `-soft` / `-border`） | `#157347` / `#b45309` / `#b42318`，状态标记、待发布角标与告警 |
 
-### 3.2 尺寸档位
+### 3.2 尺寸档位（默认标准密度）
 
 | 项 | 档位 |
 |---|---|
-| 字号 | 12px（表头、技术名、状态、标签、辅助说明）、14px（正文、控件、页签、小节标题）、16px（页面与弹窗标题），不允许第 4 档 |
-| 行高 | 1.35（小字与标题）、1.45（正文与表格） |
+| 字号 | 11px（侧栏分组标题、快捷键徽标 `⌘K`）、12px（表头、面包屑、状态、角标、辅助说明）、13px（正文、控件、导航项、页签、表格内容）、14px（小节与卡片标题）、16px（页面与弹窗标题） |
+| 行高 | 1.35（小字与标题）、1.5（正文与表格） |
 | 间距 | 4 / 8 / 12 / 16 / 20 / 24px |
-| 圆角 | 4px（小号控件、标签）、6px（按钮、输入框、下拉框）、8px（面板、卡片、弹窗）；不使用胶囊圆角 |
-| 控件高度 | 28px（面板工具栏内）、32px（标准）、36px（特殊强调） |
-| 表格 | 单元格 10px × 16px，紧凑表格 8px × 12px；表头 12px、辅助色、无竖分割线 |
+| 圆角 | 3px（滚动条/微圆角）、4px（小号控件、标签、方形头像）、6px（按钮、输入框、下拉框、导航项）、8px（面板、卡片、弹窗）；不使用胶囊圆角 |
+| 控件高度 | 26px（小号 `sm`）、32px（标准）、36px（大号）；顶栏 48px，侧栏宽 212px，导航项 34px |
+| 表格 | 标准单元格 9px × 12px，紧凑表格 6px × 10px；表头 `#f8f9fb` 底、12px、无竖分割线 |
 
 ### 3.3 容器与对齐
 
-- 页面最多两层容器：画布 → 白色面板。面板内用分割线分区，不再套卡片。
-- 页面级对齐线：页面左右内边距 24px，页头标题与面板外框左边缘对齐，页头动作按钮与面板右边缘对齐。
+- 页面最多两层容器：画布（`#f5f6f8`）→ 白色面板（`#ffffff`，`1px solid #e6ebf0` 边框、`8px` 圆角、`0 1px 2px rgb(15 23 42 / 5%)` 轻阴影）。面板内用分割线分区，不再套卡片。
+- 页面级对齐线：页头、页面级 Tab 与正文左右内边距统一为 20px（正文上下 16px），页头标题与面板外框左边缘对齐，页头动作按钮与面板右边缘对齐。
 - 面板内对齐线：16px，面板工具栏、表格首列、底部说明左边缘对齐。
 - 页签、状态筛选、搜索放在面板顶部同一行。
 
@@ -105,7 +107,11 @@ core-1 P0 起前端改用 Ant Design 5 + Tailwind CSS v4。功能迁移完成后
 | `DirectoryFrame` | U2 工作空间目录的独立顶栏与居中主体，主体内继续使用 `PageHeader` / `PageBody`，宽度与顶栏高度引用 tokens |
 | `AccountFrame` | 个人与平台管理页（2026-11-15 用户决定）：沿用 `ApplicationFrame` 的顶栏与左侧栏，侧栏为“返回工作空间”、个人（个人信息、个人令牌）、平台管理（用户管理、用户审计，仅平台管理员）；页面与工作空间页相同，`PageHeader` + `PageBody` 铺满右侧。原 `/me`、`/me/tokens`、`/admin/users`、`/admin/audit` 地址不变 |
 
-U1 框架页签采用 Ant Design editable-card Tabs，页面仍通过 items.children 渲染。仅页签条使用 `workspace-tab-bar` tokens 类，内容区只以直接子选择器约束剩余高度；页面内 Tabs 不继承框架的尺寸与颜色。框架页签为 14px 正文字号（2026-10-20 由 12px 调大），图标同步使用标准图标尺寸，侧栏为 14px 正文字号，品牌字为 16px；品牌图形保留原有四块菱形构造，装饰尺寸集中在 tokens 中。导航链接仍使用路由链接以保留浏览器链接行为，操作按钮使用 Ant Design。
+U1 框架与壳层（2026-12-20 企业主题更新）：
+- **顶栏（48px，白底 + `#e6ebf0` 底边）**：左侧为 4 块菱形品牌标（6px）+ 品牌字，旁接 `#f8f9fb` 浅灰底全局搜索触发按钮（带 `⌘K` 快捷键徽标，点击打开现有 `OntologySearchDialog`）；右侧展示当前工作空间名称与已发布版本号（`vN` 绿色强调）及用户菜单（24px 深灰方形头像 + 姓名 + 下拉菜单）。
+- **左侧导航轨（212px，收起 56px，`#f8f9fb` 底 + `#e6ebf0` 右边）**：顶部放白底带边框的工作空间切换器（`Dropdown`）；下方保留「本体管理」「数据管理」两个分组（11px 辅助色分组标题）及末尾不带分组标题的一级「空间设置」入口；导航项高 34px、13px 正文字号、6px 圆角，激活态采用白底卡片 + 左侧 3px 品牌色竖条 + 轻阴影；个人会话存在未发布改动时，在「本体构建」右侧展示琥珀色数量角标。
+- **工作区保活页签（36px，`#f8f9fb` 底）**：继续采用 Ant Design editable-card Tabs 与路由保活，激活页签为白底并无缝衔接下方白色 `PageHeader`；保留未保存圆点提示、关闭拦截与页面内 Tabs 样式隔离。
+- **页头与容器**：`PageHeader` / `PageTabs` 为白底 + `#e6ebf0` 底边、左右内边距 20px（与 `PageBody` 同步），`Panel` / `ContentBlock` 使用 8px 圆角、1px `#e6ebf0` 边框与轻阴影。导航链接仍使用路由链接以保留浏览器链接行为。
 
 U2 列表统一使用 `PanelToolbar` 与 Ant Design Table；目录的名称仍用路由链接进入详情。设置页各小节使用铺满正文宽度的并列 `Panel`（2026-11-17 确认修订，替代早期设置页 `max-w-settings` 左偏限宽；`--settings-max-width` 保留供详情弹窗表单继续引用），标题放入 `PanelToolbar`；「空间信息」外层加 `@container`，首行用 `FormRow` 并排名称与只读标识、次行全宽放说明，保存与重置留在表单内且仅修改后启用，同面板底部分割区放「空间公开」开关；「空间成员」使用表格上方内联渐进添加栏，表格直接贴合面板边缘并用 `Panel footer` 承载说明，移除使用 `Popconfirm`。发布页使用一个 `Panel`，通过 Tabs 的 `renderTabBar` 将页签条放入 `PanelToolbar` 的 `tabBar` 插槽，保持原有页签内容与保活行为；该插槽不增加内部包装，保留 Ant Design 对导航条直接父级的选择器约束。服务接入按分割线分区，各区使用 `SectionTitle`，不再嵌套卡片。目录主体最大宽度集中在 tokens；面板不沿页面纵向收缩，溢出由 `PageBody` 滚动承接。详情见[空间设置重整与 DataAgent 连通性归位设计](2026-11-17-workspace-settings-and-dataagent-health.md)。
 

@@ -60,13 +60,17 @@ export function UserMenu({ user }: { user: User }) {
         type="text"
         aria-label={user.display_name || user.username || "用户菜单"}
         loading={loggingOut}
-        className="flex items-center gap-2 px-2 text-xs text-inherit"
+        className="flex items-center gap-2 px-2 text-xs text-ink"
       >
-        <Avatar className="size-6 bg-accent text-xs leading-6 text-accent-ink">
+        <Avatar
+          shape="square"
+          size={24}
+          className="rounded-xs bg-avatar text-xs font-semibold text-accent-ink"
+        >
           {initial}
         </Avatar>
-        <span>{user.display_name}</span>
-        <ChevronDown className="size-icon" />
+        <span className="font-medium">{user.display_name}</span>
+        <ChevronDown className="size-icon-xs text-muted" />
       </Button>
     </Dropdown>
   );

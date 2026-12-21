@@ -13,7 +13,7 @@ export function PageTabs({ title, note, actions, ...tabs }: {
       {...tabs}
       className="page-tabs min-h-0 flex-1"
       renderTabBar={(props, DefaultTabBar) => (
-        <PageHeader title={title} note={note} tabBar={<DefaultTabBar {...props} className="mb-0 px-4 before:border-0" />}>
+        <PageHeader title={title} note={note} tabBar={<DefaultTabBar {...props} className="mb-0 px-5 before:border-0" />}>
           {actions}
         </PageHeader>
       )}
