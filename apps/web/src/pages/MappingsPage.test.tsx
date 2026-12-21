@@ -157,7 +157,7 @@ describe("data management page", () => {
   it("browses all schemas, switches libraries, searches names and comments, and sorts", async () => {
     renderWithProviders(<MappingsPage />);
     expect(await screen.findByText("sales_orders", {}, { timeout: 10000 })).toBeInTheDocument();
-    expect(screen.getByText("当前不可见或不存在")).toBeInTheDocument();
+    expect(screen.getAllByText("已消失").length).toBeGreaterThan(0);
     fireEvent.mouseDown(screen.getByRole("combobox", { name: "库" }));
     fireEvent.click(await screen.findByText(/^crm ·/, { selector: ".ant-select-item-option-content" }));
     expect(screen.queryByText("sales_orders")).not.toBeInTheDocument();
@@ -177,6 +177,37 @@ describe("data management page", () => {
     await choose("排序字段", "按同步时间");
     expect(firstName()).toBe("sales_orders");
     expect(catalogApi.tables).not.toHaveBeenCalled();
+  });
+
+  it("shows structure-change status, PK, columns and referenced dataset links in the right detail pane", async () => {
+    vi.mocked(catalogApi.schemas).mockResolvedValue({ items: ["crm"] });
+    vi.mocked(catalogApi.assets).mockResolvedValue({
+      ...assets,
+      changes: [{ table: "contacts", column: "email", kind: "added", before: null, after: "varchar(120)" }],
+      items: [
+        {
+          name: "contacts",
+          schema: "crm",
+          comment: "联系人主表",
+          missing: false,
+          primary_key: ["id"],
+          observed_at: "2026-10-16T00:00:00Z",
+          datasets: [{ id: "ds-1", name: "contacts_ds", display_name: "联系人数据集" } as never],
+          columns: [
+            { name: "id", type: "bigint", primary_key: true, comment: "主键编号" },
+            { name: "email", type: "varchar(120)", primary_key: false, comment: "电子邮箱" },
+          ],
+        },
+      ],
+    });
+    renderWithProviders(<MappingsPage />);
+    expect(await screen.findByText("结构变化提醒")).toBeInTheDocument();
+    expect(screen.getByText("物理表结构详情")).toBeInTheDocument();
+    expect(screen.getAllByText("结构变化").length).toBeGreaterThan(0);
+    expect(screen.getByText("PK")).toBeInTheDocument();
+    expect(screen.getByText("新增")).toBeInTheDocument();
+    const datasetLinks = screen.getAllByRole("link", { name: /联系人数据集/ });
+    expect(datasetLinks[0].getAttribute("href")).toContain("/elements/dataset/ds-1");
   });
 
   it("removes a table from the registered catalog after confirming", async () => {

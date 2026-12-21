@@ -1,16 +1,17 @@
-import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { api, modelingApi } from "../api/client";
 import { notifyOntologySaved } from "../lib/elementInspector";
 import { modelingSession } from "../test/apiRecords";
+import { example } from "../test/drafts";
 import { renderWithProviders } from "../test/renderWithProviders";
 import { PublishedTypeCatalogPage } from "./PublishedTypeCatalogPage";
 
 vi.mock("../hooks/useWorkspaceContext", () => ({ useWorkspaceContext: () => ({ workspace: { id: "w", version_id: "v7", role: "admin" }, refresh: vi.fn() }) }));
 vi.mock("../api/client", async original => {
   const module = await original<typeof import("../api/client")>();
-  return { ...module, api: { ...module.api, catalog: vi.fn(), presentation: vi.fn() }, modelingApi: { ...module.modelingApi, snapshot: vi.fn(), personal: vi.fn() } };
+  return { ...module, api: { ...module.api, catalog: vi.fn(), presentation: vi.fn(), elementPresentation: vi.fn() }, modelingApi: { ...module.modelingApi, snapshot: vi.fn(), personal: vi.fn() } };
 });
 const summary = { workspace_id: "w", version_id: "v7", counts: { object_types: 30, value_types: 0, link_types: 0, metrics: 0, datasets: 0 }, tags: [], total: 30, next_cursor: "page-two", items: [{ id: "star-order", kind: "object_type", name: "fictional_orders", display_name: "星舟订单", description: "", tags: [], property_count: 4, link_count: 2, document_instance_count: 0, mapping_state: "unmapped", mapping_label: "未绑定数据集" }] };
 beforeEach(() => {
@@ -54,4 +55,50 @@ it("hides the unpublished count when the personal session has zero changes", asy
   await waitFor(() => expect(modelingApi.personal).toHaveBeenCalledWith("w"));
   expect(screen.queryByText(/项待发布/)).not.toBeInTheDocument();
   expect(screen.getByRole("link", { name: "发布" })).toHaveAttribute("href", "/delivery");
+});
+
+it("opens the quick-view Drawer on row click with mapping, properties, 1-hop links and navigation actions", async () => {
+  const draft = example("06-inheritance");
+  const party = draft.object_types.find((o) => o.name === "party")!;
+  vi.mocked(api.catalog).mockResolvedValue({
+    ...summary,
+    total: 1,
+    next_cursor: null,
+    items: [
+      {
+        id: party.id,
+        kind: "object_type",
+        name: party.name,
+        display_name: party.display_name,
+        description: party.description,
+        tags: [],
+        property_count: 5,
+        link_count: 3,
+        document_instance_count: 1,
+        mapping_state: "mapped",
+        mapping_label: "已映射",
+      },
+    ],
+  } as never);
+  vi.mocked(api.elementPresentation).mockResolvedValue({
+    workspace_id: "w",
+    version_id: "v7",
+    representation: "element-1",
+    complete: false,
+    model: draft,
+  } as never);
+
+  renderWithProviders(<MemoryRouter><PublishedTypeCatalogPage initialKind="object_type" /></MemoryRouter>);
+  const codeCell = await screen.findByText("party");
+  expect(api.elementPresentation).not.toHaveBeenCalled();
+
+  fireEvent.click(codeCell);
+  const dialog = await screen.findByRole("dialog");
+  expect(within(dialog).getByText("实体类型详情快览")).toBeInTheDocument();
+  await waitFor(() => expect(api.elementPresentation).toHaveBeenCalledWith("w", "object_type", party.id, "v7"));
+  expect(await within(dialog).findByText("数据映射")).toBeInTheDocument();
+  expect(within(dialog).getByText("核心属性")).toBeInTheDocument();
+  expect(within(dialog).getByText("直接关系（1 跳）")).toBeInTheDocument();
+  expect(within(dialog).getByRole("button", { name: "就地编辑" })).toBeInTheDocument();
+  expect(within(dialog).getByRole("button", { name: "打开完整详情" })).toBeInTheDocument();
 });

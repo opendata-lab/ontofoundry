@@ -253,6 +253,10 @@
   --container-directory: var(--directory-max-width);
   --container-settings: var(--settings-max-width);
   --spacing-app-search: var(--app-search-max-height);
+  --spacing-tables-detail: var(--tables-detail-width);
+  --spacing-catalog-search: var(--catalog-search-width);
+  --spacing-tables-search: var(--tables-search-width);
+  --spacing-tables-filter: var(--tables-filter-width);
   --spacing-icon-sm: var(--icon-size-sm);
   --spacing-icon-xs: var(--icon-size-xs);
   --leading-base: var(--leading-base);
@@ -574,10 +578,60 @@
   --data-tables-detail-label-width: 96px;
   --data-tables-dialog-width: 960px;
   --data-tables-step-height: 420px;
+  --catalog-drawer-width: 410px;
+  --tables-detail-width: 376px;
+  --quick-view-label-width: 84px;
+  --catalog-search-width: 248px;
+  --tables-search-width: 160px;
+  --tables-filter-width: 140px;
 }
 /* Table detail: tabs over a fixed scrolling body; key-value labels share one width. */
 .table-detail .ant-tabs-body-holder { height: var(--data-tables-detail-height); overflow: auto; padding-top: var(--space-sm); }
 .table-detail-info .ant-descriptions-item-label { width: var(--data-tables-detail-label-width); }
 .table-detail-info .ant-descriptions-row > td { padding-bottom: var(--space-md); }
 .data-tables-step { height: var(--data-tables-step-height); overflow: auto; }
+
+/* ProTable row hover pointer for selectable lists. */
+.of-pro-table-selectable .ant-table-tbody > tr.ant-table-row {
+  cursor: pointer;
+}
+
+/* Right quick-view Drawer matching the enterprise palette without inline styles. */
+.of-quick-drawer {
+  & .ant-drawer-header {
+    padding: var(--space-sm) var(--space-md);
+    border-bottom: 1px solid var(--color-rule-soft);
+  }
+  & .ant-drawer-body {
+    padding: var(--space-sm) var(--space-md);
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-sm);
+  }
+  & .ant-drawer-footer {
+    padding: 10px var(--space-md);
+    background: var(--color-rail);
+    border-top: 1px solid var(--color-rule-soft);
+  }
+}
+
+/* Data management synced tables: ProTable on the left, physical table detail pane on the right. */
+.of-tables-split-host {
+  container-type: inline-size;
+}
+.of-tables-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  gap: var(--space-md);
+}
+@container (min-width: 62rem) {
+  .of-tables-split {
+    grid-template-columns: minmax(0, 1fr) var(--tables-detail-width);
+  }
+}
+.of-tables-detail-pane {
+  position: sticky;
+  top: 0;
+}
 

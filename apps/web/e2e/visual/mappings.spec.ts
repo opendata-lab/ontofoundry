@@ -18,7 +18,7 @@ test.describe("MappingsPage visual consistency", () => {
 
     await expect(page.getByRole("heading", { name: "数据管理" })).toBeVisible();
     await expect(page.getByRole("cell", { name: "parties", exact: true })).toBeVisible();
-    await expect(page.getByText("当前不可见或不存在")).toBeVisible();
+    await expect(page.getByText("已消失", { exact: true })).toBeVisible();
     await page.evaluate(() => document.fonts.ready);
 
     expect(pageErrors).toEqual([]);
