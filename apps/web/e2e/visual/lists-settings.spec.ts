@@ -14,6 +14,17 @@ test("object catalog keeps inherited counts, filters and detail links", async ({
   await page.evaluate(() => document.fonts.ready);
   await expect(page).toHaveScreenshot("catalog-objects.png", { fullPage: true });
 
+  await page.getByRole("row").filter({ has: page.getByRole("link", { name: "供应商", exact: true }) }).getByRole("cell", { name: "supplier", exact: true }).click();
+  const drawer = page.getByRole("dialog");
+  await expect(drawer.getByText("实体类型详情快览")).toBeVisible();
+  await expect(drawer.getByText("数据映射")).toBeVisible();
+  await expect(drawer.getByText("核心属性")).toBeVisible();
+  await expect(drawer.getByRole("button", { name: "打开完整详情" })).toBeVisible();
+  await page.evaluate(() => document.fonts.ready);
+  await expect(page).toHaveScreenshot("catalog-quick-view.png", { fullPage: true });
+  await drawer.getByRole("button", { name: "关闭快览" }).click();
+  await expect(drawer).toBeHidden();
+
   await page.getByRole("searchbox", { name: "搜索目录" }).fill("person");
   await expect(page.getByRole("table").getByRole("row")).toHaveCount(2);
   await expect(page.getByRole("link", { name: "个人", exact: true })).toHaveAttribute("href", /elements\/object_type\//);
