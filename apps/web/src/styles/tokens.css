@@ -12,11 +12,11 @@
   --color-surface-hover: #f3f6fa;
   --color-fill-secondary: #eef1f5;
   --color-nav-hover: #f1f4f8;
-  --color-nav-active: #e7ecf3;
+  --color-nav-active: var(--color-accent-soft);
   --color-table-hover: #f5f8fc;
   --color-card-header: #fafbfc;
   --color-segmented-track: #edf0f4;
-  --color-avatar-bg: #1e293b;
+  --color-avatar-bg: var(--color-accent-soft);
   --color-scrollbar: #cfd6df;
   --color-scrollbar-hover: #b1bcc9;
 
@@ -371,7 +371,7 @@
 .brand-tile {
   display: block;
   height: var(--brand-tile-size);
-  background: var(--color-ink);
+  background: var(--color-accent);
 }
 .brand-tile-muted { opacity: var(--brand-muted-opacity); }
 
