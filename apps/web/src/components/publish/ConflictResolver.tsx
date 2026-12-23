@@ -197,7 +197,7 @@ export function ConflictResolver({
       <footer className="flex flex-wrap items-center gap-3 border-t border-rule pt-3">
         <StatusMark state={resolved === conflicts.length ? "mapped" : "partial"} label={`已解决 ${resolved} / ${conflicts.length}`} />
         <Progress className="m-0 w-14" percent={Math.round((100 * resolved) / conflicts.length)} size={{ height: 4 }} showInfo={false} />
-        {error && <Alert type="error" showIcon message={error} />}
+        {error && <Alert type="error" showIcon title={error} />}
         <Button className="ml-auto" type="primary" loading={busy} disabled={resolved < conflicts.length} onClick={() => void submit()}>
           应用到会话并重新预览
         </Button>

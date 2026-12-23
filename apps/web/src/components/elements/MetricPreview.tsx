@@ -106,12 +106,12 @@ export function MetricPreview({ draft, metric, context, active = true }: { draft
           {invalid ? `表单未完成：${invalid}` : "按当前表单只读执行，不保存任何内容；选择时间范围后按月显示趋势。"}
         </Text>
       </div>
-      {error && error.key === key && <Alert type="error" showIcon message={error.message} />}
+      {error && error.key === key && <Alert type="error" showIcon title={error.message} />}
       {stale && (
         <Alert
           type="warning"
           showIcon
-          message="表单或时间范围已修改，下面是修改前的结果，需重新预览"
+          title="表单或时间范围已修改，下面是修改前的结果，需重新预览"
           action={
             <Button size="small" onClick={() => void run()}>
               重新预览
@@ -123,7 +123,7 @@ export function MetricPreview({ draft, metric, context, active = true }: { draft
         <Alert
           type="warning"
           showIcon
-          message={`无法预览：${preview.reason || REASONS[preview.reason_code ?? ""] || preview.reason_code || "未知原因"}`}
+          title={`无法预览：${preview.reason || REASONS[preview.reason_code ?? ""] || preview.reason_code || "未知原因"}`}
         />
       )}
       {preview && preview.status === "ok" && (
@@ -160,7 +160,7 @@ export function MetricPreview({ draft, metric, context, active = true }: { draft
             </section>
           </div>
           {preview.warnings.map((w) => (
-            <Alert key={w} type="info" showIcon message={w} />
+            <Alert key={w} type="info" showIcon title={w} />
           ))}
         </div>
       )}

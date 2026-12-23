@@ -1,4 +1,4 @@
 /** Sidebar link look shared by the workspace and account navigation. */
 export function navLinkClass(isActive: boolean) {
-  return `app-nav-link flex min-h-10 items-center gap-3 rounded-sm px-3 text-sm ${isActive ? "bg-accent-soft font-semibold text-accent hover:text-accent" : "text-ink-2 hover:bg-surface-soft hover:text-ink"}`;
+  return `app-nav-link flex min-h-nav-item items-center gap-2.5 rounded-sm px-2.5 text-sm transition-colors ${isActive ? "bg-nav-active font-medium text-accent" : "text-ink-2 hover:bg-nav-hover hover:text-ink"}`;
 }

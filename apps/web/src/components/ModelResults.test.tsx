@@ -155,7 +155,7 @@ describe("modeling results", () => {
     expect(screen.getByText("+1")).toBeInTheDocument();
   });
 
-  it("keeps publish enabled using unfiltered total (including staged instances) even when actor filter yields zero", () => {
+  it("keeps the unpublished tab count using unfiltered total (including staged instances) even when actor filter yields zero", () => {
     const draft = example("07-instances-and-evidence");
     draft.material_objects = draft.material_objects.map((o, n) => ({ ...o, state: n === 0 ? "staged" : "active" }));
     show(
@@ -163,8 +163,7 @@ describe("modeling results", () => {
       unpublishedState({ total: 0, unfilteredTotal: 1, actorFilter: "human" }),
       "/?panel=draft",
     );
-    expect(screen.getByText("1 项待发布")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "发布本体" })).toBeEnabled();
+    expect(screen.getByRole("tab", { name: /未发布修改\s*1/ })).toBeInTheDocument();
   });
 
   it("maps legacy ?panel=proposals links to the unpublished changes tab", () => {
@@ -191,9 +190,12 @@ describe("modeling results", () => {
     expect(screen.queryByText("shared_parent")).not.toBeInTheDocument();
   });
 
-  it("enables publish on direct draft changes without requiring a legacy proposal batch", () => {
-    show(session({ unpublished_change_count: 3 }));
-    expect(screen.getByText("3 项待发布")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "发布本体" })).toBeEnabled();
+  it("shows the pending count on the unpublished changes tab for direct draft changes", () => {
+    show(
+      session({ unpublished_change_count: 3 }),
+      unpublishedState({ unfilteredTotal: null }),
+      "/?panel=draft",
+    );
+    expect(screen.getByRole("tab", { name: /未发布修改\s*3/ })).toBeInTheDocument();
   });
 });

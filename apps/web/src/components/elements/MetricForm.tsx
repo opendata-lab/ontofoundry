@@ -1,4 +1,5 @@
-import { Alert, Button, Descriptions, Form, Input, Segmented, Select, Tag, Tooltip, Typography } from "antd";
+import { ProForm } from "@ant-design/pro-components";
+import { Alert, Button, Descriptions, Input, Segmented, Select, Tag, Tooltip, Typography } from "antd";
 import { SectionTitle } from "../layout";
 import { Plus, Trash2 } from "lucide-react";
 import type { Aggregation, Condition, Dataset, Draft, Metric, Operator, ValueKind } from "../../api/types";
@@ -15,10 +16,12 @@ import {
   physicalValueKind,
 } from "../../lib/coreModel";
 import { OPERATORS } from "../../lib/derivedEditing";
+import { diffMetricFields } from "../../lib/elementDiff";
 import { METRIC_KINDS, metricErrors, newFilter, ratioChoices, switchKind } from "../../lib/metricEditing";
 import { datasetLabel } from "../../lib/datasetEditing";
 
 import { ConditionValueInput } from "./ConditionValueInput";
+import { DirtyFieldLabel } from "./ElementFormParts";
 
 const { Text } = Typography;
 
@@ -78,24 +81,28 @@ function ColumnSelect({
 /** simple / ratio / expression metric on one registered dataset. */
 export function MetricForm({
   draft,
+  baseDraft,
   metric,
   onChange,
   showErrors,
 }: {
   draft: Draft;
+  baseDraft?: Draft | null;
   metric: Metric;
   onChange: (metric: Metric) => void;
   showErrors: boolean;
 }) {
   const errors = showErrors ? metricErrors(draft, metric) : {};
+  const dirtyFields = diffMetricFields(byId(baseDraft?.metrics ?? [], metric.id), metric);
   const datasetId = metricDatasetId(draft, metric);
   const dataset = byId(draft.datasets, datasetId);
   const datasets = draft.datasets.map((d) => ({ value: d.id, label: datasetLabel(d) }));
   const status = (key: keyof typeof errors) => (errors[key] ? { validateStatus: "error" as const, help: errors[key] } : {});
   const valueKind = metricValueKind(draft, metric);
   const timeField = !isRatio(metric) ? (
-    <Form.Item
-      label="时间字段"
+    <ProForm.Item
+      label={<DirtyFieldLabel label="时间字段" dirty={dirtyFields.has("time_field")} />}
+      className={dirtyFields.has("time_field") ? "of-dirty-field" : undefined}
       extra={
         dataset?.snapshot_date_column
           ? `每日快照表：选 ${dataset.snapshot_date_column} 时每个周期取最后一个有数据的日期；其他情况只取最新一天`
@@ -113,26 +120,37 @@ export function MetricForm({
           onChange({ ...metric, time_field: column && datasetId ? { dataset_id: datasetId, column } : null })
         }
       />
-    </Form.Item>
+    </ProForm.Item>
   ) : null;
   return (
-    <Form layout="vertical" component="div" requiredMark className="max-w-settings">
+    <ProForm submitter={false} autoFocusFirstInput={false} layout="vertical" component="div" requiredMark className="max-w-settings">
       <SectionTitle title="基本信息" className="mb-4" />
       <div className="grid grid-cols-2 gap-x-4">
-        <Form.Item label="名称">
+        <ProForm.Item
+          label={<DirtyFieldLabel label="名称" dirty={dirtyFields.has("display_name")} />}
+          className={dirtyFields.has("display_name") ? "of-dirty-field" : undefined}
+        >
           <Input aria-label="指标名称" value={metric.display_name ?? ""} placeholder="例如：已完成订单金额" onChange={(e) => onChange({ ...metric, display_name: e.target.value })} />
-        </Form.Item>
-        <Form.Item label="英文标识" required {...status("name")}>
+        </ProForm.Item>
+        <ProForm.Item
+          label={<DirtyFieldLabel label="英文标识" dirty={dirtyFields.has("name")} />}
+          className={dirtyFields.has("name") ? "of-dirty-field" : undefined}
+          required
+          {...status("name")}
+        >
           <Input
             aria-label="指标英文标识"
             className="font-mono"
             value={metric.name}
             onChange={(e) => onChange({ ...metric, name: e.target.value.trim() })}
           />
-        </Form.Item>
+        </ProForm.Item>
       </div>
       <div className="grid grid-cols-2 gap-x-4">
-        <Form.Item label="说明">
+        <ProForm.Item
+          label={<DirtyFieldLabel label="说明" dirty={dirtyFields.has("description")} />}
+          className={dirtyFields.has("description") ? "of-dirty-field" : undefined}
+        >
           <Input.TextArea
             aria-label="指标说明"
             autoSize={{ minRows: 1, maxRows: 4 }}
@@ -140,8 +158,11 @@ export function MetricForm({
             value={metric.description}
             onChange={(e) => onChange({ ...metric, description: e.target.value })}
           />
-        </Form.Item>
-        <Form.Item label="同义词">
+        </ProForm.Item>
+        <ProForm.Item
+          label={<DirtyFieldLabel label="同义词" dirty={dirtyFields.has("synonyms")} />}
+          className={dirtyFields.has("synonyms") ? "of-dirty-field" : undefined}
+        >
           <Select
             mode="tags"
             aria-label="指标同义词"
@@ -150,19 +171,24 @@ export function MetricForm({
             value={metric.synonyms}
             onChange={(synonyms: string[]) => onChange({ ...metric, synonyms })}
           />
-        </Form.Item>
+        </ProForm.Item>
       </div>
       <SectionTitle title="指标定义" className="mb-4 border-t border-rule pt-4" />
-      <Form.Item label="计算方式" required>
+      <ProForm.Item label={<DirtyFieldLabel label="计算方式" dirty={dirtyFields.has("kind")} />} required>
         <Segmented
           block
           value={metric.kind}
           onChange={(kind) => onChange(switchKind(draft, metric, kind as Metric["kind"]))}
           options={Object.entries(METRIC_KINDS).map(([value, label]) => ({ value, label }))}
         />
-      </Form.Item>
+      </ProForm.Item>
       {!isRatio(metric) && (
-        <Form.Item label="数据集" required {...status("dataset")}>
+        <ProForm.Item
+          label={<DirtyFieldLabel label="数据集" dirty={dirtyFields.has("dataset_id")} />}
+          className={dirtyFields.has("dataset_id") ? "of-dirty-field" : undefined}
+          required
+          {...status("dataset")}
+        >
           <Select
             aria-label="指标数据集"
             showSearch
@@ -178,7 +204,7 @@ export function MetricForm({
               )
             }
           />
-        </Form.Item>
+        </ProForm.Item>
       )}
       {dataset && (
         <Descriptions
@@ -195,7 +221,11 @@ export function MetricForm({
       {isSimple(metric) && (
         <>
           <div className="grid grid-cols-2 gap-x-4">
-            <Form.Item label="聚合" required>
+            <ProForm.Item
+              label={<DirtyFieldLabel label="聚合" dirty={dirtyFields.has("aggregation")} />}
+              className={dirtyFields.has("aggregation") ? "of-dirty-field" : undefined}
+              required
+            >
               <Select
                 aria-label="聚合方式"
                 value={metric.aggregation}
@@ -211,10 +241,11 @@ export function MetricForm({
                   })
                 }
               />
-            </Form.Item>
+            </ProForm.Item>
             {metric.aggregation !== "count" && (
-              <Form.Item
-                label="度量列"
+              <ProForm.Item
+                label={<DirtyFieldLabel label="度量列" dirty={dirtyFields.has("measure")} />}
+                className={dirtyFields.has("measure") ? "of-dirty-field" : undefined}
                 required
                 {...status("measure")}
                 extra={["sum", "avg", "median"].includes(metric.aggregation) ? "只列出数值列" : undefined}
@@ -232,10 +263,10 @@ export function MetricForm({
                     onChange({ ...metric, measure: column ? { dataset_id: metric.dataset_id, column } : null })
                   }
                 />
-              </Form.Item>
+              </ProForm.Item>
             )}
           </div>
-          {metric.aggregation === "count" && <Alert className="mb-4" type="info" showIcon message="计数统计满足条件的行数，不需要选择列。" />}
+          {metric.aggregation === "count" && <Alert className="mb-4" type="info" showIcon title="计数统计满足条件的行数，不需要选择列。" />}
         </>
       )}
       {isRatio(metric) && (
@@ -245,9 +276,10 @@ export function MetricForm({
               const key = side === "numerator" ? "numerator_id" : "denominator_id";
               const picked = byId(draft.metrics, metric[key]);
               return (
-                <Form.Item
+                <ProForm.Item
                   key={side}
-                  label={side === "numerator" ? "分子" : "分母"}
+                  label={<DirtyFieldLabel label={side === "numerator" ? "分子" : "分母"} dirty={dirtyFields.has(key)} />}
+                  className={dirtyFields.has(key) ? "of-dirty-field" : undefined}
                   required
                   {...status(side)}
                   extra={
@@ -266,7 +298,7 @@ export function MetricForm({
                     notFoundContent="该数据集上还没有可用的聚合指标"
                     onChange={(id: string) => onChange({ ...metric, [key]: id })}
                   />
-                </Form.Item>
+                </ProForm.Item>
               );
             })}
           </div>
@@ -275,7 +307,7 @@ export function MetricForm({
               className="mb-4"
               type="info"
               showIcon
-              message={`${(metric.display_name || metric.name) || "比率"} = ${(byId(draft.metrics, metric.numerator_id)!.display_name || byId(draft.metrics, metric.numerator_id)!.name)} ÷ ${(byId(draft.metrics, metric.denominator_id)!.display_name || byId(draft.metrics, metric.denominator_id)!.name)}`}
+              title={`${(metric.display_name || metric.name) || "比率"} = ${(byId(draft.metrics, metric.numerator_id)!.display_name || byId(draft.metrics, metric.numerator_id)!.name)} ÷ ${(byId(draft.metrics, metric.denominator_id)!.display_name || byId(draft.metrics, metric.denominator_id)!.name)}`}
               description="分子、分母各自按自己的条件和时间口径计算；分母为 0 时结果为空。"
             />
           )}
@@ -283,8 +315,9 @@ export function MetricForm({
       )}
       {metric.kind === "expression" && (
         <>
-          <Form.Item
-            label="表达式"
+          <ProForm.Item
+            label={<DirtyFieldLabel label="表达式" dirty={dirtyFields.has("expression")} />}
+            className={dirtyFields.has("expression") ? "of-dirty-field" : undefined}
             required
             {...status("expression")}
             extra={errors.expression ? undefined : "只使用所选数据集的列，写成一个聚合表达式；保存和预览时由服务器校验"}
@@ -297,7 +330,7 @@ export function MetricForm({
               value={metric.expression}
               onChange={(e) => onChange({ ...metric, expression: e.target.value })}
             />
-          </Form.Item>
+          </ProForm.Item>
           {dataset?.columns && (
             <div className="-mt-2 mb-4 flex flex-wrap items-center gap-1 text-xs text-muted">
               可用列：
@@ -313,7 +346,11 @@ export function MetricForm({
               ))}
             </div>
           )}
-          <Form.Item label="结果类型" extra="可选；未指定时留空待补全">
+          <ProForm.Item
+            label={<DirtyFieldLabel label="结果类型" dirty={dirtyFields.has("value_kind")} />}
+            className={dirtyFields.has("value_kind") ? "of-dirty-field" : undefined}
+            extra="可选；未指定时留空待补全"
+          >
             <Select
               aria-label="结果类型"
               allowClear
@@ -322,7 +359,7 @@ export function MetricForm({
               options={Object.entries(VALUE_KINDS).map(([value, label]) => ({ value, label }))}
               onChange={(value_kind?: ValueKind) => onChange({ ...metric, value_kind: value_kind ?? null })}
             />
-          </Form.Item>
+          </ProForm.Item>
         </>
       )}
       {isSimple(metric) && (
@@ -336,7 +373,7 @@ export function MetricForm({
               const error = errors[`filter.${i}`] ?? (filter.values?.length ? metricErrors(draft, metric)[`filter.${i}`] : undefined);
               const kind = filter.column.column ? columnKind(dataset, filter.column.column) : null;
               return (
-                <Form.Item
+                <ProForm.Item
                   key={i}
                   className="mb-0"
                   validateStatus={error ? "error" : undefined}
@@ -369,7 +406,7 @@ export function MetricForm({
                       onClick={() => onChange({ ...metric, filters: metric.filters.filter((_, j) => j !== i) })}
                     />
                   </div>
-                </Form.Item>
+                </ProForm.Item>
               );
             })}
             <Button
@@ -385,6 +422,6 @@ export function MetricForm({
         </>
       )}
       {timeField}
-    </Form>
+    </ProForm>
   );
 }

@@ -12,5 +12,6 @@ export { AsyncSurface } from "./AsyncSurface";
 export { DirectoryFrame } from "./DirectoryFrame";
 export { DetailWorkbench } from "./DetailWorkbench";
 export { FormRow } from "./FormRow";
+export { InfoTip } from "./InfoTip";
 
 export { SourceFieldsLayout } from "./SourceFieldsLayout";

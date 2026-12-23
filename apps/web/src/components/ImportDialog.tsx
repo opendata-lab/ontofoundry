@@ -58,7 +58,7 @@ function ImportFlow({ workspaceId, maxFileMb, onClose, onConfirmed }: { workspac
   return (
     <div className="flex min-w-0 flex-col gap-4">
       <Steps size="small" current={step} items={[{ title: "选择文件" }, { title: "预览报告" }, { title: "写入草稿" }]} />
-      {error && <Alert type="error" showIcon message={error} />}
+      {error && <Alert type="error" showIcon title={error} />}
       {step === 0 && <Form layout="vertical">
         <Form.Item label="文件格式">
           <Select aria-label="文件格式" value={adapter} disabled={busy} onChange={(value) => { reset(); setAdapter(value); setFile(null); }} options={[{ value: "ossie-0.2", label: "Apache Ossie 0.2（JSON / ZIP）" }, { value: "ontofoundry-core-1", label: "OntoFoundry core-1（单文件 / 完整包）" }]} />
@@ -83,16 +83,16 @@ function ImportFlow({ workspaceId, maxFileMb, onClose, onConfirmed }: { workspac
           { key: "same", label: "不变", children: preview.proposal_summary.unchanged },
           { key: "blocked", label: "阻断", children: preview.proposal_summary.blocked.length },
         ]} />
-        {preview.document_error && <Alert type="error" showIcon message="文件未通过校验，请修正后重新选择文件。" />}
-        {!!preview.proposal_summary.blocked.length && <Alert type="warning" showIcon message="部分内容与当前模型冲突，其他合法内容仍可写入草稿。" description={preview.proposal_summary.blocked.map((b) => b.reason).filter((value, i, all) => all.indexOf(value) === i).join("；")} />}
+        {preview.document_error && <Alert type="error" showIcon title="文件未通过校验，请修正后重新选择文件。" />}
+        {!!preview.proposal_summary.blocked.length && <Alert type="warning" showIcon title="部分内容与当前模型冲突，其他合法内容仍可写入草稿。" description={preview.proposal_summary.blocked.map((b) => b.reason).filter((value, i, all) => all.indexOf(value) === i).join("；")} />}
         {step === 1 && <div className="max-h-review-code overflow-auto"><TranslationReport report={preview.report} idMap={preview.id_map} /></div>}
-        {step === 2 && !confirmed && <Alert type="info" showIcon message="确认后将创建独立会话并写入草稿" description={`已发布内容保持原样。${conversionErrorCount ? `另有 ${conversionErrorCount} 条未能转换的条目保留在转换报告中，可在编辑器或对话中补充。` : "可在建模页查看未发布修改、逐条撤销或继续编辑后发布。"}`} />}
+        {step === 2 && !confirmed && <Alert type="info" showIcon title="确认后将创建独立会话并写入草稿" description={`已发布内容保持原样。${conversionErrorCount ? `另有 ${conversionErrorCount} 条未能转换的条目保留在转换报告中，可在编辑器或对话中补充。` : "可在建模页查看未发布修改、逐条撤销或继续编辑后发布。"}`} />}
         {step === 2 && confirmed && (
           <div className="flex min-w-0 flex-col gap-3">
             <Alert
               type="warning"
               showIcon
-              message={`已写入新会话草稿（共 ${confirmed.written_count} 项），另有 ${confirmed.issues.length} 项待完善`}
+              title={`已写入新会话草稿（共 ${confirmed.written_count} 项），另有 ${confirmed.issues.length} 项待完善`}
               description="以下完整性问题不影响写入草稿，但在发布前需在编辑器或对话中补全绑定。"
             />
             <ul className="m-0 max-h-review-code list-disc overflow-auto pl-5 text-sm text-ink-2">

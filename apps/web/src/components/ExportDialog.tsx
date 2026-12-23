@@ -34,8 +34,8 @@ function ExportFlow({ workspaceId, versions, initialVersionId, onClose }: { work
       <Form.Item label="文件格式"><Select aria-label="导出格式" value={adapter} options={[{ value: "ontofoundry-core-1-package", label: "OntoFoundry core-1 原生完整包" }, { value: "ontofoundry-core-1", label: "OntoFoundry core-1 原生单文件" }, { value: "ossie-0.2", label: "Apache Ossie 0.2（ZIP + 扩展文件）" }]} onChange={(id) => { reset(); setAdapter(id); }} /></Form.Item>
     </Form>
     <Typography.Paragraph type="secondary" className="m-0">只导出所选已发布版本。原生单文件不包含材料原文；Ossie ZIP 包含纯 Ossie JSON 与平台扩展文件，转换损失和逐指标约定见报告。</Typography.Paragraph>
-    {error && <Alert type="error" showIcon message={error} />}
-    {hasErrors && <Alert type="error" showIcon message="当前格式无法完整交付，未生成可下载文件" description="请按报告修正定义，或明确选择原生单文件后重新生成报告。" />}
+    {error && <Alert type="error" showIcon title={error} />}
+    {hasErrors && <Alert type="error" showIcon title="当前格式无法完整交付，未生成可下载文件" description="请按报告修正定义，或明确选择原生单文件后重新生成报告。" />}
     {preview && <>
       <Descriptions size="small" column={1} items={[
         { key: "file", label: "文件名", children: preview.filename },

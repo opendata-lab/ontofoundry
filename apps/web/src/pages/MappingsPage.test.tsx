@@ -108,7 +108,8 @@ describe("data management page", () => {
     vi.mocked(catalogApi.tableRows).mockResolvedValue({ columns: ["id", "name"], items: [{ id: 1, name: "虚构联系人" }, { id: 2, name: null }], limit: 100 });
     renderWithProviders(<MappingsPage />);
     fireEvent.click(await screen.findByRole("button", { name: "contacts" }, { timeout: 10000 }));
-    const dialog = await screen.findByRole("dialog", { name: "表详情 · contacts" });
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("表详情 · contacts")).toBeInTheDocument();
     expect(within(dialog).getByText("联系人")).toBeInTheDocument();
     fireEvent.click(within(dialog).getByRole("tab", { name: "字段（1）" }));
     expect(within(dialog).getByText("编号")).toBeInTheDocument();
@@ -127,7 +128,8 @@ describe("data management page", () => {
     ] });
     renderWithProviders(<MappingsPage />);
     fireEvent.click(await screen.findByRole("button", { name: "contacts" }, { timeout: 10000 }));
-    const dialog = await screen.findByRole("dialog", { name: "表详情 · contacts" });
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("表详情 · contacts")).toBeInTheDocument();
     fireEvent.click(within(dialog).getByRole("tab", { name: "结构变化" }));
     expect(await within(dialog).findByText("列 phone消失")).toBeInTheDocument();
     expect(within(dialog).getByText("联系电话（phone）· 引用该列")).toBeInTheDocument();
@@ -155,7 +157,7 @@ describe("data management page", () => {
   it("browses all schemas, switches libraries, searches names and comments, and sorts", async () => {
     renderWithProviders(<MappingsPage />);
     expect(await screen.findByText("sales_orders", {}, { timeout: 10000 })).toBeInTheDocument();
-    expect(screen.getByText("当前不可见或不存在")).toBeInTheDocument();
+    expect(screen.getAllByText("已消失").length).toBeGreaterThan(0);
     fireEvent.mouseDown(screen.getByRole("combobox", { name: "库" }));
     fireEvent.click(await screen.findByText(/^crm ·/, { selector: ".ant-select-item-option-content" }));
     expect(screen.queryByText("sales_orders")).not.toBeInTheDocument();
@@ -175,6 +177,37 @@ describe("data management page", () => {
     await choose("排序字段", "按同步时间");
     expect(firstName()).toBe("sales_orders");
     expect(catalogApi.tables).not.toHaveBeenCalled();
+  });
+
+  it("shows structure-change status, PK, columns and referenced dataset links in the right detail pane", async () => {
+    vi.mocked(catalogApi.schemas).mockResolvedValue({ items: ["crm"] });
+    vi.mocked(catalogApi.assets).mockResolvedValue({
+      ...assets,
+      changes: [{ table: "contacts", column: "email", kind: "added", before: null, after: "varchar(120)" }],
+      items: [
+        {
+          name: "contacts",
+          schema: "crm",
+          comment: "联系人主表",
+          missing: false,
+          primary_key: ["id"],
+          observed_at: "2026-10-16T00:00:00Z",
+          datasets: [{ id: "ds-1", name: "contacts_ds", display_name: "联系人数据集" } as never],
+          columns: [
+            { name: "id", type: "bigint", primary_key: true, comment: "主键编号" },
+            { name: "email", type: "varchar(120)", primary_key: false, comment: "电子邮箱" },
+          ],
+        },
+      ],
+    });
+    renderWithProviders(<MappingsPage />);
+    expect(await screen.findByText("结构变化提醒")).toBeInTheDocument();
+    expect(screen.getByText("物理表结构详情")).toBeInTheDocument();
+    expect(screen.getAllByText("结构变化").length).toBeGreaterThan(0);
+    expect(screen.getByText("PK")).toBeInTheDocument();
+    expect(screen.getByText("新增")).toBeInTheDocument();
+    const datasetLinks = screen.getAllByRole("link", { name: /联系人数据集/ });
+    expect(datasetLinks[0].getAttribute("href")).toContain("/elements/dataset/ds-1");
   });
 
   it("removes a table from the registered catalog after confirming", async () => {
@@ -203,7 +236,7 @@ describe("data management page", () => {
     expect(catalogApi.refreshAssets).toHaveBeenCalledWith("w", "c", { schema_name: "crm" }, []);
     expect(catalogApi.refreshAssets).toHaveBeenCalledWith("w", "c", { schema_name: "sales" }, ["contacts"]);
     const count = vi.mocked(catalogApi.syncedAssets).mock.calls.length;
-    fireEvent.click(screen.getByRole("button", { name: "关闭" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "关闭" }).at(-1)!);
     await waitFor(() => expect(vi.mocked(catalogApi.syncedAssets).mock.calls.length).toBeGreaterThan(count));
   });
 
@@ -256,7 +289,7 @@ describe("data management page", () => {
     renderWithProviders(<MappingsPage />);
     expect(await screen.findByText("fiction_00")).toBeInTheDocument();
     expect(screen.queryByText("fiction_24")).not.toBeInTheDocument();
-    fireEvent.click(screen.getByTitle("2"));
+    fireEvent.click(within(screen.getByTitle("2")).getByRole("button"));
     expect(await screen.findByText("fiction_24")).toBeInTheDocument();
   });
 

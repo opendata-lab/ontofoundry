@@ -1,10 +1,13 @@
-import { Button, Descriptions, Form, Input, Select, Typography } from "antd";
+import { ProForm } from "@ant-design/pro-components";
+import { Button, Descriptions, Input, Select, Typography } from "antd";
 import { Plus, Trash2 } from "lucide-react";
 import { useEffect, useRef } from "react";
 import type { DataJoin, LinkType } from "../../api/types";
 import { byId, effectiveProperties } from "../../lib/coreModel";
+import { diffLinkFields } from "../../lib/elementDiff";
 import { changeType, type PanelProps } from "../../lib/elementModel";
-import { ContentBlock, FormRow, SectionTitle } from "../layout";
+import { ContentBlock, FormRow, InfoTip, SectionTitle } from "../layout";
+import { DirtyFieldLabel } from "./ElementFormParts";
 import { RelationshipConnection } from "./RelationshipConnection";
 import { ElementInstances } from "./ElementInstances";
 import { EvidenceSection, TagsText } from "./ElementPanels";
@@ -19,12 +22,15 @@ export function LinkOverviewPanel(props: PanelProps<LinkType> & {
   initialInstances: boolean;
   canBrowseDatabase: boolean;
 }) {
-  const { draft, type, editing, showInstances, initialInstances, canBrowseDatabase } = props;
+  const { draft, baseDraft, type, editing, showInstances, initialInstances, canBrowseDatabase } = props;
   const instances = useRef<HTMLElement>(null);
   useEffect(() => {
     if (initialInstances) instances.current?.scrollIntoView({ block: "start" });
   }, [initialInstances]);
   const update = (patch: Partial<LinkType>) => changeType(props, patch);
+  const dirtyFields = editing
+    ? diffLinkFields(byId(baseDraft?.link_types ?? [], type.id), type)
+    : new Set<string>();
   const direct: DirectJoin = type.data_join?.kind === "direct" ? type.data_join : {
     kind: "direct", source_property_ids: [""], target_property_ids: [""],
   };
@@ -50,27 +56,64 @@ export function LinkOverviewPanel(props: PanelProps<LinkType> & {
   return <div className="flex min-w-0 flex-col gap-4">
     <ContentBlock>
       <SectionTitle title="基本信息" />
-      {editing ? <Form layout="vertical" component="div" size="small" className="fabric-relationship-form flex min-w-0 flex-col gap-3">
-        <FormRow>
-          <Form.Item className="mb-0" label="名称（中文）"><Input aria-label="关系名称（中文）" value={type.display_name ?? ""} onChange={(e) => update({ display_name: e.target.value })} /></Form.Item>
-          <Form.Item className="mb-0" label="英文标识" required><Input aria-label="英文标识" value={type.name} onChange={(e) => update({ name: e.target.value.trim() })} /></Form.Item>
-        </FormRow>
-        <Form.Item className="mb-0" label="描述"><Input.TextArea aria-label="关系描述" autoSize={{ minRows: 2, maxRows: 6 }} value={type.description} onChange={(e) => update({ description: e.target.value })} /></Form.Item>
-        <FormRow>
-          <Form.Item className="mb-0" label="同义词"><Select mode="tags" className="w-full" aria-label="关系同义词" value={type.synonyms} onChange={(synonyms: string[]) => update({ synonyms })} /></Form.Item>
-          <Form.Item className="mb-0" label="标签"><Select mode="tags" className="w-full" aria-label="关系标签" value={type.tags} onChange={(tags: string[]) => update({ tags })} /></Form.Item>
-        </FormRow>
-      </Form> : <Descriptions size="small" column={2} items={[
-        { key: "name", label: "名称", children: type.display_name || <span className="text-muted">未填写</span> },
-        { key: "identifier", label: "英文标识", children: <code>{type.name}</code> },
-        ...(type.description ? [{ key: "description", label: "描述", span: 2, children: type.description }] : []),
-        ...(type.synonyms.length ? [{ key: "synonyms", label: "同义词", children: <TagsText items={type.synonyms} /> }] : []),
-        ...(type.tags.length ? [{ key: "tags", label: "标签", children: <TagsText items={type.tags} /> }] : []),
-      ]} />}
+      {editing ? (
+        <ProForm
+          submitter={false}
+          autoFocusFirstInput={false}
+          layout="vertical"
+          component="div"
+          size="small"
+          className="fabric-relationship-form flex min-w-0 flex-col gap-3"
+        >
+          <FormRow>
+            <ProForm.Item
+              className={`mb-0 ${dirtyFields.has("display_name") ? "of-dirty-field" : ""}`.trim()}
+              label={<DirtyFieldLabel label="名称（中文）" dirty={dirtyFields.has("display_name")} />}
+            >
+              <Input aria-label="关系名称（中文）" value={type.display_name ?? ""} onChange={(e) => update({ display_name: e.target.value })} />
+            </ProForm.Item>
+            <ProForm.Item
+              className={`mb-0 ${dirtyFields.has("name") ? "of-dirty-field" : ""}`.trim()}
+              label={<DirtyFieldLabel label="英文标识" dirty={dirtyFields.has("name")} />}
+              required
+            >
+              <Input aria-label="英文标识" className="font-mono" value={type.name} onChange={(e) => update({ name: e.target.value.trim() })} />
+            </ProForm.Item>
+          </FormRow>
+          <ProForm.Item
+            className={`mb-0 ${dirtyFields.has("description") ? "of-dirty-field" : ""}`.trim()}
+            label={<DirtyFieldLabel label="描述" dirty={dirtyFields.has("description")} />}
+          >
+            <Input.TextArea aria-label="关系描述" autoSize={{ minRows: 2, maxRows: 6 }} value={type.description} onChange={(e) => update({ description: e.target.value })} />
+          </ProForm.Item>
+          <FormRow>
+            <ProForm.Item
+              className={`mb-0 ${dirtyFields.has("synonyms") ? "of-dirty-field" : ""}`.trim()}
+              label={<DirtyFieldLabel label="同义词" dirty={dirtyFields.has("synonyms")} />}
+            >
+              <Select mode="tags" className="w-full" aria-label="关系同义词" value={type.synonyms} onChange={(synonyms: string[]) => update({ synonyms })} />
+            </ProForm.Item>
+            <ProForm.Item
+              className={`mb-0 ${dirtyFields.has("tags") ? "of-dirty-field" : ""}`.trim()}
+              label={<DirtyFieldLabel label="标签" dirty={dirtyFields.has("tags")} />}
+            >
+              <Select mode="tags" className="w-full" aria-label="关系标签" value={type.tags} onChange={(tags: string[]) => update({ tags })} />
+            </ProForm.Item>
+          </FormRow>
+        </ProForm>
+      ) : (
+        <Descriptions size="small" column={2} items={[
+          { key: "name", label: "名称", children: type.display_name || <span className="text-muted">未填写</span> },
+          { key: "identifier", label: "英文标识", children: <code className="font-mono text-xs">{type.name}</code> },
+          ...(type.description ? [{ key: "description", label: "描述", span: 2, children: type.description }] : []),
+          ...(type.synonyms.length ? [{ key: "synonyms", label: "同义词", children: <TagsText items={type.synonyms} /> }] : []),
+          ...(type.tags.length ? [{ key: "tags", label: "标签", children: <TagsText items={type.tags} /> }] : []),
+        ]} />
+      )}
     </ContentBlock>
     <ContentBlock><RelationshipConnection key={`${type.id}:${editing ? "edit" : "read"}`} {...props} /></ContentBlock>
     {(type.data_join?.kind === "direct" || (editing && !type.data_join)) && <ContentBlock>
-      <SectionTitle title="关联属性" note="两端属性按顺序对应" />
+      <SectionTitle title="关联属性" note={<InfoTip text="两端属性按顺序对应" />} />
       {direct.source_property_ids.map((id, index) => <FormRow key={index}>
         {editing ? directProperty("source", index) : <Text>{propertyName(id)}</Text>}
         {editing ? <div className="flex min-w-0 items-center gap-2">

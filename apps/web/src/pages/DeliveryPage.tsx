@@ -1,7 +1,7 @@
 import { useErrorMessage } from "../hooks/useErrorMessage";
 import { Button, Empty, Table, Typography } from "antd";
 import { PageBody, PageTabs, Panel, SectionTitle, StatusMark } from "../components/layout";
-import { Check, Copy, Rocket } from "lucide-react";
+import { Check, Copy, Send } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { api } from "../api/client";
@@ -82,7 +82,7 @@ export function DeliveryPage() {
     model.sessionId && !model.error ? (
       <LoadingSurface label="正在加载会话…" />
     ) : (
-      <Empty image={<Rocket size={40} className="mx-auto text-muted" />} description="选择待发布的本体">
+      <Empty image={<Send size={40} className="mx-auto text-muted" />} description="选择待发布的本体">
         {picker}
       </Empty>
     )
@@ -144,8 +144,8 @@ export function DeliveryPage() {
                       </div>
                     )}
                     <Table
-                      size="middle"
-                      onHeaderRow={() => ({ className: "text-xs" })}
+                      size="medium"
+                      classNames={{ header: { row: "text-xs" } }}
                       rowKey="version_id"
                       dataSource={versions}
                       pagination={versions.length > 20 ? { pageSize: 20 } : false}
@@ -200,7 +200,7 @@ export function DeliveryPage() {
                         </Text>
                       </div>
                       <Table
-                        size="middle"
+                        size="medium"
                         rowKey={([name]) => name}
                         showHeader={false}
                         pagination={false}

@@ -79,7 +79,7 @@ test("multiple open pages retain one unsaved tab and leave page tabs unchanged",
   }
   const panel = page.locator(`#${await strip.getByRole("tab", { name: "数据管理", exact: true }).getAttribute("aria-controls")}`);
   await expect(panel).toBeVisible();
-  const table = page.getByRole("table");
+  const table = panel.getByRole("table").first();
   const bounds = await table.boundingBox();
   expect(bounds!.y + bounds!.height).toBeLessThanOrEqual(900);
   await page.evaluate(() => document.fonts.ready);

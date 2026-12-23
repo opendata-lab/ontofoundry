@@ -26,7 +26,7 @@ import { ErrorSurface, LoadingSurface } from "../components/AsyncState";
 import { NoAccessResult } from "../components/NoAccessResult";
 import { AccountFrame } from "../components/AccountFrame";
 import { PageHeader } from "../components/PageHeader";
-import { PageBody, PageToolbar, Panel } from "../components/layout";
+import { InfoTip, PageBody, PageToolbar, Panel } from "../components/layout";
 import { ROLE_OPTIONS } from "../hooks/useWorkspacePermissions";
 
 const { Text } = Typography;
@@ -230,7 +230,7 @@ export function AdminUsersPage() {
       <div className="flex h-full min-h-0 flex-col bg-canvas">
         <PageHeader
           title="用户管理"
-          note="按用户名识别用户，支持预建账号并提前分配空间；平台管理员角色由配置文件 ADMIN_USERS 推导。"
+          note={<InfoTip text="按用户名识别用户，支持预建账号并提前分配空间；平台管理员角色由配置文件 ADMIN_USERS 推导。" />}
          />
         <PageBody>
           <PageToolbar
@@ -265,11 +265,11 @@ export function AdminUsersPage() {
           </PageToolbar>
           <Panel>
             <Table<AdminUser>
-              size="middle"
+              size="medium"
               rowKey="id"
               loading={loadingList}
               dataSource={users}
-              onHeaderRow={() => ({ className: "text-xs" })}
+              classNames={{ header: { row: "text-xs" } }}
               pagination={users.length > 20 ? { pageSize: 20 } : false}
               locale={{
                 emptyText: <Empty description={query ? "没有匹配的用户" : "暂无用户"} />,
@@ -411,7 +411,7 @@ export function AdminUsersPage() {
           <Form.Item name="email" label="邮箱（可选）">
             <Input aria-label="邮箱（可选）" placeholder="zhaoliu@example.com" />
           </Form.Item>
-          {createError && <Alert type="error" showIcon message={createError} />}
+          {createError && <Alert type="error" showIcon title={createError} />}
         </Form>
       </Modal>
 
@@ -422,7 +422,7 @@ export function AdminUsersPage() {
             ? `分配空间 · ${drawerUser.display_name} (${drawerUser.username})`
             : "分配空间"
         }
-        width={540}
+        size={540}
         onClose={() => {
           setDrawerUserId(null);
           setDrawerError("");
@@ -445,16 +445,15 @@ export function AdminUsersPage() {
               <Alert
                 type="info"
                 showIcon
-                message="平台超级管理员已自动拥有全部工作空间的管理员权限，无需写入成员表；以下仅管理显式成员记录。"
+                title="平台超级管理员已自动拥有全部工作空间的管理员权限，无需写入成员表；以下仅管理显式成员记录。"
               />
             )}
             {drawerError && (
               <Alert
                 type="error"
                 showIcon
-                message={drawerError}
-                closable
-                onClose={() => setDrawerError("")}
+                title={drawerError}
+                closable={{ onClose: () => setDrawerError("") }}
               />
             )}
             <div>

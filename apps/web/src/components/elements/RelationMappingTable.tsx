@@ -1,4 +1,5 @@
-import { Button, Descriptions, Empty, Input, Table, Typography } from "antd";
+import { ProTable, type ProColumns } from "@ant-design/pro-components";
+import { Button, Descriptions, Empty, Input, Typography } from "antd";
 import { ContentBlock, DetailWorkbench, PanelToolbar, SectionTitle } from "../layout";
 import { ArrowRight, ChevronRight, Plus } from "lucide-react";
 import { useState } from "react";
@@ -50,8 +51,13 @@ export function RelationsPanel(props: PanelProps<ObjectType>) {
       <DetailWorkbench detailLabel="选中关系详情" primary={
         <>
           <SectionTitle title="关系" note={query ? `${rows.length} / ${relations.length} 条` : `${relations.length} 条`} />
-          <Table<MappedRelation>
+          <ProTable<MappedRelation>
             size="small"
+            className="of-pro-table of-pro-table-selectable"
+            cardProps={false}
+            search={false}
+            options={false}
+            toolBarRender={false}
             rowKey={relationKey}
             pagination={false}
             dataSource={rows}
@@ -66,8 +72,8 @@ export function RelationsPanel(props: PanelProps<ObjectType>) {
               ) },
               { title: "对端对象", key: "other", render: (_, r) => <span>{r.direction === "forward" ? "→" : "←"} {(other(r)?.display_name || other(r)?.name) ?? "—"}</span> },
               { title: "基数", key: "multiplicity", render: (_, r) => MULTIPLICITY[r.definition.multiplicity] },
-              { title: "操作", key: "detail", render: (_, r) => <Button type="link" size="small" icon={<ChevronRight size={14} />} iconPosition="end" aria-label={`查看关系${displayName(r) || "未命名关系"}详情`} aria-pressed={relationKey(r) === (selected && relationKey(selected))} onClick={(event) => { event.stopPropagation(); setSelectedId(relationKey(r)); }}>详情</Button> },
-            ]}
+              { title: "操作", key: "detail", render: (_, r) => <Button type="link" size="small" icon={<ChevronRight size={14} />} iconPlacement="end" aria-label={`查看关系${displayName(r) || "未命名关系"}详情`} aria-pressed={relationKey(r) === (selected && relationKey(selected))} onClick={(event) => { event.stopPropagation(); setSelectedId(relationKey(r)); }}>详情</Button> },
+            ] as ProColumns<MappedRelation>[]}
           />
         </>
       } detail={selected ? (

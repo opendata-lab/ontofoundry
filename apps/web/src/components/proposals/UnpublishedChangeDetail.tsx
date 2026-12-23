@@ -144,7 +144,7 @@ export function UnpublishedChangeDetail({
           <Alert
             type="error"
             showIcon
-            message={error.message}
+            title={error.message}
             description={
               error.blockers?.length ? (
                 <ul className="m-0 pl-4 text-xs">

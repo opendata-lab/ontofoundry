@@ -31,6 +31,7 @@ import { NoAccessResult } from "../components/NoAccessResult";
 import { PageHeader } from "../components/PageHeader";
 import { AccountFrame } from "../components/AccountFrame";
 import {
+  InfoTip,
   PageBody,
   PageToolbar,
   Panel,
@@ -351,7 +352,7 @@ export function AdminAuditPage() {
       <div className="flex h-full min-h-0 flex-col bg-canvas">
         <PageHeader
           title="用户审计"
-          note="查看外部智能体经用户网关发起的跨空间 MCP 调用记录，按开始时间倒序排列（异步写入，调用后数秒内出现）。"
+          note={<InfoTip text="查看外部智能体经用户网关发起的跨空间 MCP 调用记录，按开始时间倒序排列（异步写入，调用后数秒内出现）。" />}
         >
           <Button
             icon={<RefreshCw className="size-icon-sm" />}
@@ -439,7 +440,7 @@ export function AdminAuditPage() {
             <Alert
               type="error"
               showIcon
-              message={listError}
+              title={listError}
               action={
                 <Button size="small" onClick={() => setRefreshTick((n) => n + 1)}>
                   重试
@@ -450,13 +451,13 @@ export function AdminAuditPage() {
 
           <Panel>
             <Table<GatewayCallSummary>
-              size="middle"
+              size="medium"
               rowKey="id"
               loading={loadingList}
               dataSource={calls}
               columns={columns}
               pagination={false}
-              onHeaderRow={() => ({ className: "text-xs whitespace-nowrap" })}
+              classNames={{ header: { row: "text-xs whitespace-nowrap" } }}
               onRow={(record) => ({
                 onClick: () => void openDetail(record.id),
                 className: "cursor-pointer",
@@ -508,7 +509,7 @@ export function AdminAuditPage() {
       <Drawer
         open={Boolean(selectedId)}
         title={detail ? `调用详情 · ${detail.tool}` : "调用详情"}
-        width={680}
+        size={680}
         onClose={closeDetail}
       >
         {detailLoading ? (
@@ -516,50 +517,73 @@ export function AdminAuditPage() {
             <Spin />
           </div>
         ) : detailError ? (
-          <Alert type="error" showIcon message={detailError} />
+          <Alert type="error" showIcon title={detailError} />
         ) : detail ? (
           <div className="flex flex-col gap-4">
-            <Descriptions column={2} size="small" colon={false}>
-              <Descriptions.Item label="调用时间">
-                <span className="tabular-nums text-xs">
-                  {formatAuditTime(detail.created_at)}
-                </span>
-              </Descriptions.Item>
-              <Descriptions.Item label="用户">
-                {detail.user.display_name || detail.user.id}
-              </Descriptions.Item>
-              <Descriptions.Item label="工具">
-                <code>{detail.tool}</code>
-              </Descriptions.Item>
-              <Descriptions.Item label="结果">
-                {renderOutcome(detail.outcome, detail.error_code)}
-              </Descriptions.Item>
-              <Descriptions.Item label="耗时">
-                {detail.duration_ms !== null && detail.duration_ms !== undefined
-                  ? `${detail.duration_ms} ms`
-                  : "—"}
-              </Descriptions.Item>
-              <Descriptions.Item label="请求 ID">
-                <code className="text-xs">{detail.request_id}</code>
-              </Descriptions.Item>
-              <Descriptions.Item label="涉及空间" span={2}>
-                {detail.workspaces.length ? (
-                  <span className="flex flex-wrap gap-1">
-                    {detail.workspaces.map((ws) => (
-                      <Tag
-                        key={ws.id}
-                        className="m-0"
-                        title={ws.version_id ? `版本 ID: ${ws.version_id}` : ws.id}
-                      >
-                        {formatWorkspaceTag(ws)}
-                      </Tag>
-                    ))}
-                  </span>
-                ) : (
-                  <Text type="secondary">—</Text>
-                )}
-              </Descriptions.Item>
-            </Descriptions>
+            <Descriptions
+              column={2}
+              size="small"
+              colon={false}
+              items={[
+                {
+                  key: "created_at",
+                  label: "调用时间",
+                  children: (
+                    <span className="tabular-nums text-xs">
+                      {formatAuditTime(detail.created_at)}
+                    </span>
+                  ),
+                },
+                {
+                  key: "user",
+                  label: "用户",
+                  children: detail.user.display_name || detail.user.id,
+                },
+                {
+                  key: "tool",
+                  label: "工具",
+                  children: <code>{detail.tool}</code>,
+                },
+                {
+                  key: "outcome",
+                  label: "结果",
+                  children: renderOutcome(detail.outcome, detail.error_code),
+                },
+                {
+                  key: "duration_ms",
+                  label: "耗时",
+                  children:
+                    detail.duration_ms !== null && detail.duration_ms !== undefined
+                      ? `${detail.duration_ms} ms`
+                      : "—",
+                },
+                {
+                  key: "request_id",
+                  label: "请求 ID",
+                  children: <code className="text-xs">{detail.request_id}</code>,
+                },
+                {
+                  key: "workspaces",
+                  label: "涉及空间",
+                  span: 2,
+                  children: detail.workspaces.length ? (
+                    <span className="flex flex-wrap gap-1">
+                      {detail.workspaces.map((ws) => (
+                        <Tag
+                          key={ws.id}
+                          className="m-0"
+                          title={ws.version_id ? `版本 ID: ${ws.version_id}` : ws.id}
+                        >
+                          {formatWorkspaceTag(ws)}
+                        </Tag>
+                      ))}
+                    </span>
+                  ) : (
+                    <Text type="secondary">—</Text>
+                  ),
+                },
+              ]}
+            />
 
             {(detail.outcome === "error" ||
               detail.error_code ||
@@ -567,7 +591,7 @@ export function AdminAuditPage() {
               <Alert
                 type="error"
                 showIcon
-                message={
+                title={
                   detail.error_code
                     ? `错误码：${detail.error_code}`
                     : "调用失败"

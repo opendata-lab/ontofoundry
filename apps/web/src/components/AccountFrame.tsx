@@ -20,7 +20,7 @@ const PLATFORM: AccountLink[] = [
 function AccountNavLink({ to, label, icon: Icon }: AccountLink) {
   return (
     <NavLink to={to} end className={({ isActive }) => navLinkClass(isActive)}>
-      <Icon className="size-icon flex-none" />
+      <Icon className="size-icon-sm flex-none" />
       <span>{label}</span>
     </NavLink>
   );
@@ -28,8 +28,8 @@ function AccountNavLink({ to, label, icon: Icon }: AccountLink) {
 
 function Group({ title, links }: { title: string; links: AccountLink[] }) {
   return (
-    <div className="flex flex-col gap-1 border-t border-rule-soft pt-3" role="group" aria-label={title}>
-      <h2 className="m-0 px-3 pb-1 text-xs font-medium text-muted">{title}</h2>
+    <div className="flex flex-col gap-0.5 border-t border-rule-soft pt-2.5" role="group" aria-label={title}>
+      <h2 className="m-0 px-2.5 pb-1 text-2xs font-medium tracking-wide text-muted">{title}</h2>
       {links.map((link) => <AccountNavLink key={link.to} {...link} />)}
     </div>
   );
@@ -51,7 +51,7 @@ export function AccountFrame({ user, children }: { user: User; children: ReactNo
       sidebar={
         <nav aria-label="账号导航" className="flex flex-col gap-4">
           <Link to="/" className={navLinkClass(false)}>
-            <ArrowLeft className="size-icon flex-none" />
+            <ArrowLeft className="size-icon-sm flex-none" />
             <span>返回工作空间</span>
           </Link>
           <Group title="个人" links={PERSONAL} />

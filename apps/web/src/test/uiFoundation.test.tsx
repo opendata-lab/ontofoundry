@@ -12,26 +12,32 @@ afterEach(async () => {
 
 describe("antd theme from tokens", () => {
   const tokens: Record<string, string> = {
-    "--color-accent": "#0061ef",
+    "--color-accent": "#1d5bbf",
+    "--color-rail": "#f8f9fb",
+    "--color-rule-soft": "#e6ebf0",
     "--color-success": "oklch(43% 0.128 151)",
     "--font-body": '"PingFang SC", sans-serif',
-    "--text-sm": "14px",
+    "--text-sm": "13px",
     "--radius-sm": "6px",
     "--control-height": "32px",
+    "--app-header-height": "48px",
   };
   const theme = antdTheme((name) => tokens[name] ?? "");
 
   it("maps hex colours, fonts and pixel radii", () => {
     expect(theme.token).toMatchObject({
-      colorPrimary: "#0061ef",
+      colorPrimary: "#1d5bbf",
+      colorFillAlter: "#f8f9fb",
+      colorBorderSecondary: "#e6ebf0",
       fontFamily: '"PingFang SC", sans-serif',
       borderRadius: 6,
     });
   });
 
-  it("keeps the workbench compact with 14px text and small-radius buttons", () => {
-    expect(theme.token?.fontSize).toBe(14);
+  it("keeps the enterprise standard density with 13px text, 48px header and small-radius buttons", () => {
+    expect(theme.token?.fontSize).toBe(13);
     expect(theme.components?.Button).toMatchObject({ borderRadius: 6, controlHeight: 32 });
+    expect(theme.components?.Layout).toMatchObject({ siderBg: "#f8f9fb", headerHeight: 48 });
   });
 
   it("leaves out colours Ant Design cannot parse and tokens that are unset", () => {
@@ -96,7 +102,7 @@ describe("Ant Design inside the app providers", () => {
     fireEvent.click(screen.getByRole("button", { name: "新建指标" }));
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByText("表单内容")).toBeInTheDocument();
-    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "关闭" }));
     await waitFor(() => expect(screen.queryByText("表单内容")).not.toBeVisible());
   });
 });

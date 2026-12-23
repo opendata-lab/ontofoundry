@@ -19,7 +19,7 @@ export function ErrorSurface({ message, retry }: { message: string; retry?: () =
         type="error"
         showIcon
         role="alert"
-        message="数据没有加载完成"
+        title="数据没有加载完成"
         description={`${message}。请检查 API 服务后重试。`}
         action={
           retry && (

@@ -827,7 +827,7 @@ test("OntoFoundry full-flow E2E (Steps 1-6 + Step 8 LAN IP)", async ({ page, bro
     await syncModal.getByRole("button", { name: "开始同步" }).click();
     await expect(syncModal.getByText("同步完成")).toBeVisible({ timeout: 120_000 });
     shots.push(await snap("step1-04-tables-synced.png"));
-    await syncModal.getByRole("button", { name: "关闭" }).click();
+    await syncModal.locator(".ant-modal-footer").getByRole("button", { name: "关闭" }).click();
 
     // Verify all 4 tables are registered via API
     const regResp = await page.request.get(
@@ -1023,14 +1023,15 @@ test("OntoFoundry full-flow E2E (Steps 1-6 + Step 8 LAN IP)", async ({ page, bro
 
     // Open detail modal of the first visible change card (click its kind tag so we never hit the evidence popover button)
     const firstCard = page.locator("article[data-row]").first();
-    await firstCard.locator(".ant-tag").first().click();
+    // The card header no longer uses an antd Tag; click the change name, which opens the detail.
+    await firstCard.locator("header span[title]").first().click({ timeout: 15_000 });
     const detailModal = page.locator(".ant-modal").filter({ hasText: "修改摘要" });
     await expect(detailModal).toBeVisible({ timeout: 15_000 });
     await expect(detailModal.getByText("字段差异")).toBeVisible();
     // Wait briefly for Ant Design modal open transition before screenshotting.
     await page.waitForTimeout(400);
     shots.push(await snap("step3-02-change-detail.png"));
-    await detailModal.getByRole("button", { name: "关闭", exact: true }).click();
+    await detailModal.locator(".ant-modal-footer").getByRole("button", { name: "关闭", exact: true }).click();
     await expect(detailModal).toBeHidden();
 
     // Pick a safe leaf change to undo and verify it disappears from the list
@@ -1238,9 +1239,8 @@ test("OntoFoundry full-flow E2E (Steps 1-6 + Step 8 LAN IP)", async ({ page, bro
   // Step 5: Publish page — publish v1, verify published object catalog
   // =========================================================================
   await runStep(5, "发布页发布新版本，并在已发布目录确认对象可见", async (shots) => {
-    // Switch right panel to 本体草稿 where the "发布本体" button lives
-    await page.getByRole("tab", { name: /本体草稿/ }).click();
-    const publishBtn = page.getByRole("button", { name: "发布本体" });
+    // Publish preview button lives in the builder page header
+    const publishBtn = page.getByRole("button", { name: "发布预览" });
     await expect(publishBtn).toBeEnabled({ timeout: 20_000 });
     await publishBtn.click();
 

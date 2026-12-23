@@ -20,7 +20,7 @@ function Changes({ value }: { value: Comparison }) {
       <Text type="secondary">
         {value.changes.length} 项变化 · {value.impacts.length} 个模型内依赖
       </Text>
-      {value.impacts.length > 0 && <Alert type="info" showIcon message={`影响：${value.impacts.map((i) => i.label).join("、")}`} />}
+      {value.impacts.length > 0 && <Alert type="info" showIcon title={`影响：${value.impacts.map((i) => i.label).join("、")}`} />}
       <Table
         size="small"
         rowKey="path"
@@ -85,7 +85,7 @@ function ComparisonBody({ workspaceId, versions, onExport }: { workspaceId: stri
       {left === right ? (
         <Text type="secondary">请选择不同版本。</Text>
       ) : error ? (
-        <Alert type="error" showIcon message={error} />
+        <Alert type="error" showIcon title={error} />
       ) : value ? (
         <Changes value={value} />
       ) : (

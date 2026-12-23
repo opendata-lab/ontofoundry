@@ -193,7 +193,6 @@ export function FeedbackPage() {
     <div className="flex h-full min-h-0 flex-col bg-canvas">
       <PageHeader
         title="用户反馈"
-        note="外部智能体在使用过程中记录的纠错与建议，按提交时间倒序排列（只读）。"
       >
         <Button
           icon={<RefreshCw className="size-icon-sm" />}
@@ -206,13 +205,13 @@ export function FeedbackPage() {
       <PageBody>
         <Panel>
           <Table<FeedbackItem>
-            size="middle"
+            size="medium"
             rowKey="id"
             loading={loading}
             dataSource={items}
             columns={columns}
             pagination={false}
-            onHeaderRow={() => ({ className: "text-xs whitespace-nowrap" })}
+            classNames={{ header: { row: "text-xs whitespace-nowrap" } }}
             locale={{
               emptyText: <Empty description="暂无用户反馈记录" />,
             }}

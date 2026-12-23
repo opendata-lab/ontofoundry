@@ -1,4 +1,4 @@
-import { Button, Input, Modal, Popover, Table, Tooltip } from "antd";
+import { Button, Input, Modal, Popover, Table } from "antd";
 import { ChevronDown, History } from "lucide-react";
 import { useMemo, useState } from "react";
 import type { ModelingSession, ModelingSessionSummary } from "../api/types";
@@ -75,12 +75,12 @@ export function SessionPicker({
         </div>
   );
   if (presentation === "dialog") return <>
-    <Tooltip title="建模历史">
-      <Button size="small" type="text" aria-label="建模历史" aria-haspopup="dialog" aria-expanded={open}
-        disabled={disabled} icon={<History size={15} />} onClick={() => setOpen(true)} />
-    </Tooltip>
-    <Modal open={open} title="建模历史" width="var(--review-dialog-width)" footer={null}
-      closable={{ "aria-label": "关闭建模历史" }} onCancel={() => { setOpen(false); setQuery(""); }} destroyOnHidden>
+    <Button aria-haspopup="dialog" aria-expanded={open}
+      disabled={disabled} icon={<History size={14} />} onClick={() => setOpen(true)}>
+      历史会话
+    </Button>
+    <Modal open={open} title="历史会话" width="var(--review-dialog-width)" footer={null}
+      closable={{ "aria-label": "关闭历史会话" }} onCancel={() => { setOpen(false); setQuery(""); }} destroyOnHidden>
       {content}
     </Modal>
   </>;

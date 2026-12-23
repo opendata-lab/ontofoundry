@@ -20,6 +20,62 @@
   & > .ant-table-cell { background: var(--color-accent-soft); }
 }
 
+@utility of-table-row-selected {
+  & > .ant-table-cell { background: var(--color-accent-soft); }
+  & > .ant-table-cell:first-child { box-shadow: inset 2px 0 0 var(--color-accent); }
+}
+
+@layer utilities {
+  .of-pro-table .ant-pro-table-list-toolbar-container {
+    padding-block: var(--space-sm);
+    padding-inline: var(--space-md);
+    gap: var(--space-sm);
+    align-items: center;
+  }
+  .of-pro-table .ant-pro-table-list-toolbar-left {
+    flex: 0 1 auto;
+    max-width: none;
+    min-width: 0;
+    gap: var(--space-xs);
+  }
+  .of-pro-table .ant-pro-table-list-toolbar-right {
+    flex: 0 0 auto;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: var(--space-xs);
+  }
+  .of-pro-table .ant-table-thead > tr > th {
+    font-size: var(--text-xs);
+    white-space: nowrap;
+  }
+  .of-pro-table .ant-table-pagination.ant-pagination {
+    margin-block: var(--space-sm);
+    padding-inline: var(--space-md);
+  }
+  .of-pro-descriptions .ant-descriptions-header {
+    margin-bottom: var(--space-xs);
+  }
+  .of-pro-descriptions .ant-descriptions-item-label {
+    width: var(--quick-view-label-width);
+    font-size: var(--text-xs);
+    padding: 5px 10px;
+    color: var(--color-ink-secondary);
+    white-space: nowrap;
+  }
+  .of-pro-descriptions .ant-descriptions-item-content {
+    font-size: var(--text-xs);
+    padding: 5px 10px;
+    overflow-wrap: anywhere;
+  }
+  .of-dirty-field .ant-input,
+  .of-dirty-field .ant-input-outlined,
+  .of-dirty-field .ant-select-outlined,
+  .of-dirty-field .ant-select-outlined .ant-select-selector {
+    border-color: var(--color-dirty-border);
+    background-color: var(--color-dirty-bg);
+  }
+}
+
 /* The Fabric reference uses compact labels rather than horizontal-form control heights. */
 @utility fabric-relationship-form {
   & .ant-form-item-label { padding-bottom: var(--space-2xs); }
@@ -98,11 +154,13 @@
 
   body {
     background: var(--color-canvas);
-    color: var(--color-ink-2);
+    color: var(--color-ink);
     font-family: var(--font-body);
     font-size: var(--text-sm);
     line-height: var(--leading-base);
     text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
   }
 
   code,
@@ -114,5 +172,19 @@
   :focus-visible {
     outline: 2px solid var(--color-focus);
     outline-offset: 2px;
+  }
+
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: var(--color-scrollbar);
+    border-radius: var(--radius-2xs);
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: var(--color-scrollbar-hover);
   }
 }

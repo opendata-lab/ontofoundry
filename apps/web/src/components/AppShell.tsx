@@ -7,11 +7,10 @@ import {
   Network,
   Search,
   Settings,
-  Sparkles,
+  Blocks,
   PanelLeftClose,
   PanelLeftOpen,
   ChevronDown,
-  Globe,
   Plug,
 } from "lucide-react";
 import {
@@ -22,12 +21,13 @@ import {
   useNavigate,
   Navigate,
 } from "react-router-dom";
-import { Button, Dropdown, Tag, Tooltip } from "antd";
+import { Button, Dropdown, Tag } from "antd";
 import { useCallback, useEffect, useState } from "react";
 import { ApiError, api } from "../api/client";
 import type { User, Workspace } from "../api/types";
 import { WorkspaceContextProvider } from "../hooks/useWorkspaceContext";
 import { getWorkspacePermissions } from "../hooks/useWorkspacePermissions";
+import { usePersonalSession } from "../hooks/usePersonalSession";
 import { OntologySearchDialog } from "./OntologySearchDialog";
 import { WorkspaceTabs } from "./WorkspaceTabs";
 import { Brand } from "./Brand";
@@ -56,7 +56,7 @@ const navigation: NavEntry[] = [
     items: [
       { to: "view", label: "本体视图", icon: Network },
       { to: "objects", label: "本体对象", icon: Box },
-      { to: "builder", label: "本体构建", icon: Sparkles },
+      { to: "builder", label: "本体构建", icon: Blocks },
       { to: "feedback", label: "用户反馈", icon: MessageSquareText, manageOnly: true },
     ],
   },
@@ -143,6 +143,12 @@ export function AppShell() {
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
   }, [openSearch]);
+  const permissions = workspace && user ? getWorkspacePermissions(workspace, user) : null;
+  const personalSession = usePersonalSession(
+    workspace?.id ?? "",
+    !!workspace && workspace.id === workspaceId && !!permissions?.canEdit,
+  );
+  const pendingBuilderCount = personalSession?.unpublished_change_count ?? 0;
   if (accessDenied) {
     const content = <NoAccessResult subtitle="该工作空间不存在，或你不是该私有空间的成员。" />;
     if (user) return <PlatformFrame user={user}>{content}</PlatformFrame>;
@@ -155,46 +161,67 @@ export function AppShell() {
   if (error) return <ErrorSurface message={error} retry={load} />;
   if (location.pathname.replace(/\/$/, "") === `/workspaces/${workspaceId}`)
     return <Navigate to={`/workspaces/${workspaceId}/view`} replace />;
-  if (!workspace || workspace.id !== workspaceId || !user)
+  if (!workspace || workspace.id !== workspaceId || !user || !permissions)
     return <LoadingSurface label="正在读取工作空间…" />;
-  const permissions = getWorkspacePermissions(workspace, user);
-  const renderNavLink = ({ to, label, icon: Icon }: NavItem) => (
-    <NavLink
-      key={to}
-      to={`/workspaces/${workspaceId}/${to}`}
-      title={collapsed ? label : undefined}
-      className={({ isActive }) => navLinkClass(isActive)}
-    >
-      <Icon className="size-icon flex-none" />
-      {!collapsed && <span>{label}</span>}
-    </NavLink>
-  );
+  const renderNavLink = ({ to, label, icon: Icon }: NavItem) => {
+    const badgeCount = to === "builder" ? pendingBuilderCount : 0;
+    return (
+      <NavLink
+        key={to}
+        to={`/workspaces/${workspaceId}/${to}`}
+        title={collapsed ? (badgeCount > 0 ? `${label}（${badgeCount} 项待发布）` : label) : undefined}
+        className={({ isActive }) => navLinkClass(isActive)}
+      >
+        <Icon className="size-icon-sm flex-none" />
+        {!collapsed && <span className="min-w-0 flex-1 truncate">{label}</span>}
+        {!collapsed && badgeCount > 0 && (
+          <span
+            aria-label={`${badgeCount} 项待发布`}
+            className="ml-auto inline-flex min-w-5 items-center justify-center rounded-full border border-warning-border bg-warning-soft px-1.5 py-0.5 font-mono text-2xs leading-none font-semibold text-warning"
+          >
+            {badgeCount}
+          </span>
+        )}
+      </NavLink>
+    );
+  };
   return (
     <ApplicationFrame
       collapsed={collapsed}
       header={
         <>
-          <Link to="/" className="flex items-center gap-5 text-inherit">
-            <Brand />
-          </Link>
-          <div className="flex items-center gap-5 text-xs">
-            <Tooltip title="搜索本体 ⌘K">
-              <Button type="text" aria-label="搜索本体" icon={<Search className="size-icon" />} onClick={openSearch} />
-            </Tooltip>
-            <UserMenu user={user} />
+          <div className="app-header-grid w-full items-center gap-4">
+            <Link to="/" className="flex shrink-0 items-center justify-self-start text-inherit">
+              <Brand />
+            </Link>
+            <button
+              type="button"
+              aria-label="搜索本体"
+              onClick={openSearch}
+              className="flex h-8 w-app-search-trigger max-w-full cursor-pointer items-center gap-2 rounded-sm border border-rule bg-rail px-2.5 text-sm text-muted transition-colors hover:border-rule-strong hover:text-ink-2"
+            >
+              <Search className="size-icon-sm flex-none text-subtle" />
+              <span className="min-w-0 flex-1 truncate text-left">搜索实体、表名、关系或指标…</span>
+              <kbd className="rounded-xs border border-rule-soft bg-surface px-1.5 py-0.5 font-mono text-2xs leading-tight text-muted">
+                ⌘K
+              </kbd>
+            </button>
+            <div className="flex shrink-0 items-center gap-4 justify-self-end text-xs">
+              <WorkspaceSwitcher workspace={workspace} />
+              <UserMenu user={user} />
+            </div>
           </div>
         </>
       }
       sidebar={
         <>
-          <WorkspaceSwitcher workspace={workspace} collapsed={collapsed} />
-          <nav aria-label="工作空间导航" className="flex flex-col gap-4">
+          <nav aria-label="工作空间导航" className="flex flex-col gap-3">
             {navigation.map((entry) => {
               if (entry.kind === "item") {
                 if (entry.item.manageOnly && !permissions.canManage) return null;
                 return (
                   <div
-                    className="flex flex-col gap-1 [&+&]:border-t [&+&]:border-rule-soft [&+&]:pt-3"
+                    className="flex flex-col gap-0.5 [&+&]:border-t [&+&]:border-rule-soft [&+&]:pt-2.5"
                     key={entry.item.to}
                   >
                     {renderNavLink(entry.item)}
@@ -207,13 +234,13 @@ export function AppShell() {
               if (!visible.length) return null;
               return (
                 <div
-                  className="flex flex-col gap-1 [&+&]:border-t [&+&]:border-rule-soft [&+&]:pt-3"
+                  className="flex flex-col gap-0.5 [&+&]:border-t [&+&]:border-rule-soft [&+&]:pt-2.5"
                   key={entry.group}
                   role="group"
                   aria-label={entry.group}
                 >
                   {!collapsed && (
-                    <h2 className="m-0 px-3 pb-1 text-xs font-medium text-muted">
+                    <h2 className="m-0 px-2.5 pb-1 text-2xs font-medium tracking-wide text-muted">
                       {entry.group}
                     </h2>
                   )}
@@ -222,14 +249,14 @@ export function AppShell() {
               );
             })}
           </nav>
-          <div className="mt-auto flex justify-center border-t border-rule-soft pt-3">
+          <div className="mt-auto flex justify-center border-t border-rule-soft pt-2.5">
             <Button
               type="text"
               size="small"
               className="text-xs text-muted"
               onClick={() => setCollapsed(!collapsed)}
               aria-label={collapsed ? "展开导航" : "收起导航"}
-              icon={collapsed ? <PanelLeftOpen className="size-icon" /> : <PanelLeftClose className="size-icon" />}
+              icon={collapsed ? <PanelLeftOpen className="size-icon-sm" /> : <PanelLeftClose className="size-icon-sm" />}
             >
               {!collapsed && "收起导航"}
             </Button>
@@ -258,8 +285,8 @@ export function AppShell() {
   );
 }
 
-/** Sidebar-top switcher: lists the workspaces this user can read, loaded on open. */
-function WorkspaceSwitcher({ workspace, collapsed }: { workspace: Workspace; collapsed: boolean }) {
+/** Top-bar switcher: lists the workspaces this user can read, loaded on open. */
+function WorkspaceSwitcher({ workspace }: { workspace: Workspace }) {
   const navigate = useNavigate();
   const [items, setItems] = useState<Workspace[] | null>(null);
   const [failed, setFailed] = useState(false);
@@ -282,30 +309,27 @@ function WorkspaceSwitcher({ workspace, collapsed }: { workspace: Workspace; col
     { type: "divider" as const },
     { key: "__all", label: "全部工作空间" },
   ];
-  const trigger = (
-    <Button
-      type="text"
-      aria-label={`切换工作空间（当前：${workspace.name}）`}
-      className={`flex h-10 w-full items-center gap-2 px-3 text-sm text-ink ${collapsed ? "justify-center" : "justify-start"}`}
-    >
-      <Globe className="size-icon flex-none text-accent" />
-      {!collapsed && <span className="min-w-0 flex-1 truncate text-left font-semibold">{workspace.name}</span>}
-      {!collapsed && <ChevronDown className="size-icon flex-none text-muted" />}
-    </Button>
-  );
   return (
-    <div className="mb-3 border-b border-rule-soft pb-3">
-      <Dropdown
-        trigger={["click"]}
-        onOpenChange={load}
-        menu={{
-          items: menuItems,
-          selectedKeys: [workspace.id],
-          onClick: ({ key }) => navigate(key === "__all" ? "/" : `/workspaces/${key}/view`),
-        }}
+    <Dropdown
+      trigger={["click"]}
+      onOpenChange={load}
+      menu={{
+        items: menuItems,
+        selectedKeys: [workspace.id],
+        onClick: ({ key }) => navigate(key === "__all" ? "/" : `/workspaces/${key}/view`),
+      }}
+    >
+      <button
+        type="button"
+        aria-label={`切换工作空间（当前：${workspace.name}）`}
+        className="inline-flex h-8 max-w-app-search-trigger cursor-pointer items-center gap-1.5 rounded-sm border-0 bg-transparent px-2 text-sm text-ink transition-colors hover:bg-nav-hover"
       >
-        {collapsed ? <Tooltip title={workspace.name} placement="right">{trigger}</Tooltip> : trigger}
-      </Dropdown>
-    </div>
+        <span className="min-w-0 truncate font-medium">{workspace.name}</span>
+        {workspace.current_version !== null && (
+          <span className="font-mono text-xs text-muted">v{workspace.current_version}</span>
+        )}
+        <ChevronDown className="size-icon-sm flex-none text-muted" />
+      </button>
+    </Dropdown>
   );
 }

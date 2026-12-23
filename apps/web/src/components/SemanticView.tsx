@@ -273,7 +273,7 @@ export const SemanticView = memo(function SemanticView({
               )}
             </PanelToolbar>
             <Table
-              size="middle"
+              size="medium"
               rowKey="id"
               pagination={false}
               dataSource={visible}

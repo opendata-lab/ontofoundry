@@ -61,7 +61,7 @@ export function TableDetailDialog({ workspaceId, connectionId, schema, table, on
         { title: "说明", dataIndex: "comment" },
       ]} /> },
       { key: "changes", label: "结构变化", children: <div className="flex flex-col gap-3">
-        {impactError && <Alert type="error" showIcon message={impactError} />}
+        {impactError && <Alert type="error" showIcon title={impactError} />}
         {impact && !impact.length && <Empty description="最近一次同步没有记录到这张表的结构变化" />}
         {impact?.map((item, n) => (
           <section key={n} className="flex flex-col gap-1 border-b border-rule pb-3">
@@ -77,12 +77,12 @@ export function TableDetailDialog({ workspaceId, connectionId, schema, table, on
         ))}
       </div> },
       { key: "rows", label: "数据", children: <div className="flex flex-col gap-3">
-        {table.missing ? <Alert type="warning" showIcon message="表当前不可见或不存在，无法读取数据" />
+        {table.missing ? <Alert type="warning" showIcon title="表当前不可见或不存在，无法读取数据" />
           : <Typography.Text type="secondary" className="text-xs">只读查询，最多显示前 {rows?.limit ?? 100} 行</Typography.Text>}
-        {error && <Alert type="error" showIcon message={error} />}
-        {!table.missing && <Table size="small" loading={loading} scroll={{ x: "max-content" }} rowKey={(_, i) => String(i)}
-          dataSource={rows?.items ?? []} pagination={(rows?.items.length ?? 0) > 20 ? { pageSize: 20, showSizeChanger: false } : false}
-          columns={(rows?.columns ?? table.columns.map((c) => c.name)).map((name) => ({ title: name, key: name, render: (_: unknown, row: Record<string, unknown>) => cell(row[name]) }))} />}
+        {error && <Alert type="error" showIcon title={error} />}
+        {!table.missing && <Table size="small" loading={loading} scroll={{ x: "max-content" }} rowKey="__key"
+          dataSource={(rows?.items ?? []).map((item, i) => ({ __key: String(i), item }))} pagination={(rows?.items.length ?? 0) > 20 ? { pageSize: 20, showSizeChanger: false } : false}
+          columns={(rows?.columns ?? table.columns.map((c) => c.name)).map((name) => ({ title: name, key: name, render: (_: unknown, record: { __key: string; item: Record<string, unknown> }) => cell(record.item[name]) }))} />}
       </div> },
     ]} />
   </Modal>;

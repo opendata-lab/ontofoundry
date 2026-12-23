@@ -55,7 +55,7 @@ export function WorkspaceDirectoryPage() {
   if (!user) return <LoadingSurface label="正在读取工作空间目录…" />;
   return (
     <PlatformFrame user={user}>
-      <PageHeader title="工作空间" note="每个工作空间维护一张独立本体图和一个当前发布版本。" />
+      <PageHeader title="工作空间" />
       <PageBody>
         <PageToolbar extra={<Text type="secondary" className="text-xs">{workspaces.length} 个工作空间</Text>}>
         <Button type="primary" icon={<Plus size={14} aria-hidden="true" />} onClick={() => setOpen(true)}>
@@ -64,8 +64,8 @@ export function WorkspaceDirectoryPage() {
         </PageToolbar>
         <Panel>
           <Table
-            size="middle"
-            onHeaderRow={() => ({ className: "text-xs" })}
+            size="medium"
+            classNames={{ header: { row: "text-xs" } }}
             rowKey="id"
             dataSource={workspaces}
             pagination={workspaces.length > 20 ? { pageSize: 20 } : false}
@@ -179,7 +179,7 @@ export function WorkspaceDirectoryPage() {
           <Form.Item name="description" label="空间说明" rules={[{ max: 1200 }]}>
             <Input.TextArea aria-label="空间说明" rows={3} />
           </Form.Item>
-          {formError && <Alert type="error" showIcon message={formError} />}
+          {formError && <Alert type="error" showIcon title={formError} />}
         </Form>
       </Modal>
     </PlatformFrame>

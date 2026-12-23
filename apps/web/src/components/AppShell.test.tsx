@@ -1,8 +1,9 @@
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiError, api } from "../api/client";
+import { ApiError, api, modelingApi } from "../api/client";
 import type { User, Workspace } from "../api/types";
+import { modelingSession } from "../test/apiRecords";
 import { renderWithProviders } from "../test/renderWithProviders";
 import { AppShell } from "./AppShell";
 
@@ -36,6 +37,9 @@ beforeEach(() => {
   vi.spyOn(api, "workspace").mockResolvedValue(workspace);
   vi.spyOn(api, "me").mockResolvedValue(user);
   vi.spyOn(api, "logout").mockResolvedValue(undefined);
+  vi.spyOn(modelingApi, "personal").mockResolvedValue(
+    modelingSession({ id: "personal-demo", workspace_id: workspace.id, unpublished_change_count: 0 }),
+  );
   vi.spyOn(api, "searchOntology").mockResolvedValue({
     workspace_id: workspace.id, version_id: "version-demo", retrieval: { keyword: true, vector: false },
     items: [
@@ -80,6 +84,19 @@ describe("应用框架", () => {
     expect(settingsLink).toHaveAttribute("href", "/workspaces/ws-shell-demo/settings");
     expect(within(nav).queryByRole("heading", { name: "空间设置" })).toBeNull();
     expect(within(nav).queryByRole("group", { name: "空间设置" })).toBeNull();
+  });
+
+  it("顶栏展示 ⌘K 搜索触发器与工作空间版本，个人会话有未发布改动时在本体构建显示角标", async () => {
+    vi.mocked(modelingApi.personal).mockResolvedValueOnce(
+      modelingSession({ id: "personal-demo", workspace_id: workspace.id, unpublished_change_count: 3 }),
+    );
+    show();
+    const nav = await screen.findByRole("navigation", { name: "工作空间导航" });
+    expect(screen.getByRole("button", { name: "搜索本体" })).toHaveTextContent("⌘K");
+    expect(screen.getByRole("button", { name: "切换工作空间（当前：星河示例空间）" })).toBeVisible();
+    expect(screen.getByText("v1")).toBeVisible();
+    const builderLink = within(nav).getByRole("link", { name: /本体构建/ });
+    expect(await within(builderLink).findByLabelText("3 项待发布")).toHaveTextContent("3");
   });
 
   it("可编辑成员、可查看成员与公开非成员隐藏用户反馈和空间设置", async () => {
@@ -143,7 +160,7 @@ describe("应用框架", () => {
     expect(within(dialog).getByText("由「采购金额」扩展：指标数据集绑定的实体")).toBeVisible();
     expect(within(dialog).getByText("未匹配到定义：星河电子近三个月的")).toBeVisible();
     expect(api.searchOntology).toHaveBeenCalledWith(workspace.id, { query: "星河电子近三个月的采购金额", limit: 20 });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "关闭" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     fireEvent.click(screen.getByRole("button", { name: "搜索本体" }));
     dialog = await screen.findByRole("dialog");
@@ -195,7 +212,7 @@ describe("应用框架", () => {
   });
 });
 
-describe("侧栏顶部的工作空间切换", () => {
+describe("顶栏的工作空间切换", () => {
   it("列出可读空间并切换，另可回到全部工作空间", async () => {
     const other: Workspace = { ...workspace, id: "ws-other-demo", name: "北辰示例空间", is_public: true, role: null, visibility: "public" };
     const list = vi.spyOn(api, "workspaces").mockResolvedValue({ items: [workspace, other] });

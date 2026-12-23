@@ -270,8 +270,9 @@ describe("空间设置", () => {
     fireEvent.click(option);
 
     const pick = await openRoleSelect("成员角色");
+    const roleDropdown = Array.from(document.querySelectorAll(".ant-select-dropdown")).at(-1)!;
     const labels = Array.from(
-      document.querySelectorAll(".ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option-content"),
+      roleDropdown.querySelectorAll(".ant-select-item-option-content"),
     ).map((el) => el.textContent);
     expect(labels).toEqual(["可查看", "可编辑", "管理员"]);
     fireEvent.click(await pick("可查看"));

@@ -10,7 +10,7 @@ export function ContentBlockScope({ children, separate }: { children: ReactNode;
 export function ContentBlock({ children, className = "", ...props }: ComponentPropsWithRef<"section">) {
   const separate = useContext(SeparateBlocks);
   return (
-    <section {...props} className={`flex min-w-0 flex-col gap-3 ${separate ? "rounded-xs bg-surface p-4 shadow-panel" : ""} ${className}`.trim()}>
+    <section {...props} className={`flex min-w-0 flex-col gap-3 ${separate ? "rounded-md border border-rule-soft bg-surface p-4 shadow-panel" : ""} ${className}`.trim()}>
       <SeparateBlocks.Provider value={false}>{children}</SeparateBlocks.Provider>
     </section>
   );
