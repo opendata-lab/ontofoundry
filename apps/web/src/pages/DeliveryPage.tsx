@@ -1,7 +1,7 @@
 import { useErrorMessage } from "../hooks/useErrorMessage";
 import { Button, Empty, Table, Typography } from "antd";
 import { PageBody, PageTabs, Panel, SectionTitle, StatusMark } from "../components/layout";
-import { Check, Copy, Rocket } from "lucide-react";
+import { Check, Copy, Send } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { api } from "../api/client";
@@ -82,7 +82,7 @@ export function DeliveryPage() {
     model.sessionId && !model.error ? (
       <LoadingSurface label="正在加载会话…" />
     ) : (
-      <Empty image={<Rocket size={40} className="mx-auto text-muted" />} description="选择待发布的本体">
+      <Empty image={<Send size={40} className="mx-auto text-muted" />} description="选择待发布的本体">
         {picker}
       </Empty>
     )

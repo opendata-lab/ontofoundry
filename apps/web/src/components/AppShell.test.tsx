@@ -93,7 +93,7 @@ describe("应用框架", () => {
     show();
     const nav = await screen.findByRole("navigation", { name: "工作空间导航" });
     expect(screen.getByRole("button", { name: "搜索本体" })).toHaveTextContent("⌘K");
-    expect(screen.getByText("工作空间：")).toBeVisible();
+    expect(screen.getByRole("button", { name: "切换工作空间（当前：星河示例空间）" })).toBeVisible();
     expect(screen.getByText("v1")).toBeVisible();
     const builderLink = within(nav).getByRole("link", { name: /本体构建/ });
     expect(await within(builderLink).findByLabelText("3 项待发布")).toHaveTextContent("3");
@@ -212,7 +212,7 @@ describe("应用框架", () => {
   });
 });
 
-describe("侧栏顶部的工作空间切换", () => {
+describe("顶栏的工作空间切换", () => {
   it("列出可读空间并切换，另可回到全部工作空间", async () => {
     const other: Workspace = { ...workspace, id: "ws-other-demo", name: "北辰示例空间", is_public: true, role: null, visibility: "public" };
     const list = vi.spyOn(api, "workspaces").mockResolvedValue({ items: [workspace, other] });
