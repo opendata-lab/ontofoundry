@@ -1,6 +1,6 @@
 import { ProTable, type ProColumns } from "@ant-design/pro-components";
 import { Button, Empty, Input, Select, Tag, Tooltip, Typography } from "antd";
-import { Box, Download, GitBranch, Plus, RefreshCw, Rocket, Search, Sigma, Upload, Zap } from "lucide-react";
+import { Box, Download, GitBranch, Plus, RefreshCw, Send, Search, Sigma, Upload, Zap } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { api, modelingApi } from "../api/client";
@@ -422,7 +422,7 @@ function DraftTypeCatalogPage({ kind: initialKind = "object_type" }: { kind?: "o
                   </Text>
                 )}
                 <Link to={"../delivery" + deliverySuffix}>
-                  <Button type="primary" icon={<Rocket className="size-icon-sm" />}>发布</Button>
+                  <Button type="primary" icon={<Send className="size-icon-sm" />}>发布</Button>
                 </Link>
               </>
             )}

@@ -1,6 +1,6 @@
 import { ProTable, type ProColumns } from "@ant-design/pro-components";
 import { Button, Empty, Input, Select, Tag, Tooltip, Typography } from "antd";
-import { Box, Download, GitBranch, Plus, RefreshCw, Rocket, Search, Sigma, Upload, Zap } from "lucide-react";
+import { Box, Download, GitBranch, Plus, RefreshCw, Send, Search, Sigma, Upload, Zap } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { api, modelingApi } from "../api/client";
@@ -272,7 +272,7 @@ export function PublishedTypeCatalogPage({ initialKind }: { initialKind: "object
                   </Text>
                 )}
                 <Link to={personalSession && personalSession.unpublished_change_count > 0 ? `../delivery?session=${personalSession.id}` : "../delivery"}>
-                  <Button type="primary" icon={<Rocket className="size-icon-sm" />}>发布</Button>
+                  <Button type="primary" icon={<Send className="size-icon-sm" />}>发布</Button>
                 </Link>
               </>
             )}

@@ -11,11 +11,12 @@
   --color-surface-subtle: #f9fafb;
   --color-surface-hover: #f3f6fa;
   --color-fill-secondary: #eef1f5;
-  --color-nav-hover: #edf1f6;
+  --color-nav-hover: #f1f4f8;
+  --color-nav-active: var(--color-accent-soft);
   --color-table-hover: #f5f8fc;
   --color-card-header: #fafbfc;
   --color-segmented-track: #edf0f4;
-  --color-avatar-bg: #1e293b;
+  --color-avatar-bg: var(--color-accent-soft);
   --color-scrollbar: #cfd6df;
   --color-scrollbar-hover: #b1bcc9;
 
@@ -154,7 +155,7 @@
   /* U1 application chrome and the unchanged decorative brand geometry. */
   --app-min-width: 1100px;
   --app-header-height: 48px;
-  --app-search-trigger-width: 340px;
+  --app-search-trigger-width: 480px;
   --page-header-height: 48px;
   --panel-toolbar-height: 44px;
   --app-sidebar-collapsed: 56px;
@@ -167,7 +168,7 @@
   --brand-tile-size: 6px;
   --brand-tile-gap: 2px;
   --brand-mark-rotation: 45deg;
-  --brand-muted-opacity: 0.38;
+  --brand-muted-opacity: 1;
   /* U2 directory and settings content bounds. */
   --directory-max-width: 1080px;
   --settings-max-width: 880px;
@@ -275,6 +276,7 @@
   --color-surface-hover: var(--color-surface-hover);
   --color-fill-secondary: var(--color-fill-secondary);
   --color-nav-hover: var(--color-nav-hover);
+  --color-nav-active: var(--color-nav-active);
   --color-card-header: var(--color-card-header);
   --color-avatar: var(--color-avatar-bg);
   --color-rule-soft: var(--color-rule-soft);
@@ -358,6 +360,12 @@
     & .app-sidebar { padding-inline: var(--space-3xs); }
     & .app-nav-link { justify-content: center; padding-inline: 0; }
   }
+}
+
+/* Top bar: brand left, search centered on the page, workspace and user right. */
+.app-header-grid {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
 }
 
 .brand-mark {

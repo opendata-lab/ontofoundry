@@ -65,7 +65,7 @@ export function UserMenu({ user }: { user: User }) {
         <Avatar
           shape="square"
           size={24}
-          className="rounded-xs bg-avatar text-xs font-semibold text-accent-ink"
+          className="rounded-xs bg-avatar text-xs font-semibold text-accent"
         >
           {initial}
         </Avatar>

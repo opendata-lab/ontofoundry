@@ -7,11 +7,10 @@ import {
   Network,
   Search,
   Settings,
-  Sparkles,
+  Blocks,
   PanelLeftClose,
   PanelLeftOpen,
   ChevronDown,
-  Globe,
   Plug,
 } from "lucide-react";
 import {
@@ -22,7 +21,7 @@ import {
   useNavigate,
   Navigate,
 } from "react-router-dom";
-import { Button, Dropdown, Tag, Tooltip } from "antd";
+import { Button, Dropdown, Tag } from "antd";
 import { useCallback, useEffect, useState } from "react";
 import { ApiError, api } from "../api/client";
 import type { User, Workspace } from "../api/types";
@@ -57,7 +56,7 @@ const navigation: NavEntry[] = [
     items: [
       { to: "view", label: "本体视图", icon: Network },
       { to: "objects", label: "本体对象", icon: Box },
-      { to: "builder", label: "本体构建", icon: Sparkles },
+      { to: "builder", label: "本体构建", icon: Blocks },
       { to: "feedback", label: "用户反馈", icon: MessageSquareText, manageOnly: true },
     ],
   },
@@ -191,8 +190,8 @@ export function AppShell() {
       collapsed={collapsed}
       header={
         <>
-          <div className="flex min-w-0 items-center gap-6">
-            <Link to="/" className="flex shrink-0 items-center text-inherit">
+          <div className="app-header-grid w-full items-center gap-4">
+            <Link to="/" className="flex shrink-0 items-center justify-self-start text-inherit">
               <Brand />
             </Link>
             <button
@@ -207,22 +206,15 @@ export function AppShell() {
                 ⌘K
               </kbd>
             </button>
-          </div>
-          <div className="flex shrink-0 items-center gap-4 text-xs">
-            <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-muted">
-              <span>工作空间：</span>
-              <span className="font-semibold text-ink">{workspace.name}</span>
-              {workspace.current_version !== null && (
-                <span className="font-semibold text-success">v{workspace.current_version}</span>
-              )}
-            </span>
-            <UserMenu user={user} />
+            <div className="flex shrink-0 items-center gap-4 justify-self-end text-xs">
+              <WorkspaceSwitcher workspace={workspace} />
+              <UserMenu user={user} />
+            </div>
           </div>
         </>
       }
       sidebar={
         <>
-          <WorkspaceSwitcher workspace={workspace} collapsed={collapsed} />
           <nav aria-label="工作空间导航" className="flex flex-col gap-3">
             {navigation.map((entry) => {
               if (entry.kind === "item") {
@@ -293,8 +285,8 @@ export function AppShell() {
   );
 }
 
-/** Sidebar-top switcher: lists the workspaces this user can read, loaded on open. */
-function WorkspaceSwitcher({ workspace, collapsed }: { workspace: Workspace; collapsed: boolean }) {
+/** Top-bar switcher: lists the workspaces this user can read, loaded on open. */
+function WorkspaceSwitcher({ workspace }: { workspace: Workspace }) {
   const navigate = useNavigate();
   const [items, setItems] = useState<Workspace[] | null>(null);
   const [failed, setFailed] = useState(false);
@@ -317,30 +309,27 @@ function WorkspaceSwitcher({ workspace, collapsed }: { workspace: Workspace; col
     { type: "divider" as const },
     { key: "__all", label: "全部工作空间" },
   ];
-  const trigger = (
-    <Button
-      type="default"
-      aria-label={`切换工作空间（当前：${workspace.name}）`}
-      className={`flex h-8 w-full items-center gap-2 rounded-sm border-rule bg-surface text-sm text-ink shadow-panel hover:border-rule-strong ${collapsed ? "justify-center px-0" : "justify-start px-2.5"}`}
-    >
-      <Globe className="size-icon-sm flex-none text-accent" />
-      {!collapsed && <span className="min-w-0 flex-1 truncate text-left font-medium">{workspace.name}</span>}
-      {!collapsed && <ChevronDown className="size-icon-sm flex-none text-muted" />}
-    </Button>
-  );
   return (
-    <div className="mb-3 pb-1">
-      <Dropdown
-        trigger={["click"]}
-        onOpenChange={load}
-        menu={{
-          items: menuItems,
-          selectedKeys: [workspace.id],
-          onClick: ({ key }) => navigate(key === "__all" ? "/" : `/workspaces/${key}/view`),
-        }}
+    <Dropdown
+      trigger={["click"]}
+      onOpenChange={load}
+      menu={{
+        items: menuItems,
+        selectedKeys: [workspace.id],
+        onClick: ({ key }) => navigate(key === "__all" ? "/" : `/workspaces/${key}/view`),
+      }}
+    >
+      <button
+        type="button"
+        aria-label={`切换工作空间（当前：${workspace.name}）`}
+        className="inline-flex h-8 max-w-app-search-trigger cursor-pointer items-center gap-1.5 rounded-sm border-0 bg-transparent px-2 text-sm text-ink transition-colors hover:bg-nav-hover"
       >
-        {collapsed ? <Tooltip title={workspace.name} placement="right">{trigger}</Tooltip> : trigger}
-      </Dropdown>
-    </div>
+        <span className="min-w-0 truncate font-medium">{workspace.name}</span>
+        {workspace.current_version !== null && (
+          <span className="font-mono text-xs text-muted">v{workspace.current_version}</span>
+        )}
+        <ChevronDown className="size-icon-sm flex-none text-muted" />
+      </button>
+    </Dropdown>
   );
 }

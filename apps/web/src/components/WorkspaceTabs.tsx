@@ -25,10 +25,10 @@ import {
   GitBranch,
   MessageSquareText,
   Network,
-  Rocket,
+  Send,
   Settings,
   Sigma,
-  Sparkles,
+  Blocks,
   X,
 } from "lucide-react";
 import { PageTabContext, type PageTabMeta } from "../hooks/usePageTab";
@@ -319,10 +319,10 @@ export function WorkspaceTabs({
               {
                 view: Network,
                 relations: GitBranch,
-                builder: Sparkles,
+                builder: Blocks,
                 feedback: MessageSquareText,
                 mappings: Database,
-                delivery: Rocket,
+                delivery: Send,
                 settings: Settings,
               }[area] ?? Box;
             return {

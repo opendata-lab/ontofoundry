@@ -124,7 +124,7 @@ export function MetricForm({
   ) : null;
   return (
     <ProForm submitter={false} autoFocusFirstInput={false} layout="vertical" component="div" requiredMark className="max-w-settings">
-      <SectionTitle title="基本信息" note="橙点标记为已改动" className="mb-4" />
+      <SectionTitle title="基本信息" className="mb-4" />
       <div className="grid grid-cols-2 gap-x-4">
         <ProForm.Item
           label={<DirtyFieldLabel label="名称" dirty={dirtyFields.has("display_name")} />}

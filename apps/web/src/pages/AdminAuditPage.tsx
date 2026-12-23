@@ -31,6 +31,7 @@ import { NoAccessResult } from "../components/NoAccessResult";
 import { PageHeader } from "../components/PageHeader";
 import { AccountFrame } from "../components/AccountFrame";
 import {
+  InfoTip,
   PageBody,
   PageToolbar,
   Panel,
@@ -351,7 +352,7 @@ export function AdminAuditPage() {
       <div className="flex h-full min-h-0 flex-col bg-canvas">
         <PageHeader
           title="用户审计"
-          note="查看外部智能体经用户网关发起的跨空间 MCP 调用记录，按开始时间倒序排列（异步写入，调用后数秒内出现）。"
+          note={<InfoTip text="查看外部智能体经用户网关发起的跨空间 MCP 调用记录，按开始时间倒序排列（异步写入，调用后数秒内出现）。" />}
         >
           <Button
             icon={<RefreshCw className="size-icon-sm" />}
