@@ -510,7 +510,7 @@ export function BuilderPage() {
                 >
                   <SectionTitle
                     title="建模对话"
-                    note={canEdit ? "计划或自动写入会话草稿" : "只读"}
+                    note={canEdit ? undefined : "只读"}
                   />
                 </PanelToolbar>
                 {session?.abandoned_at && (

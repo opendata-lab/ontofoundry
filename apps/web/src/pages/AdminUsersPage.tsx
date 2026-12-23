@@ -26,7 +26,7 @@ import { ErrorSurface, LoadingSurface } from "../components/AsyncState";
 import { NoAccessResult } from "../components/NoAccessResult";
 import { AccountFrame } from "../components/AccountFrame";
 import { PageHeader } from "../components/PageHeader";
-import { PageBody, PageToolbar, Panel } from "../components/layout";
+import { InfoTip, PageBody, PageToolbar, Panel } from "../components/layout";
 import { ROLE_OPTIONS } from "../hooks/useWorkspacePermissions";
 
 const { Text } = Typography;
@@ -230,7 +230,7 @@ export function AdminUsersPage() {
       <div className="flex h-full min-h-0 flex-col bg-canvas">
         <PageHeader
           title="用户管理"
-          note="按用户名识别用户，支持预建账号并提前分配空间；平台管理员角色由配置文件 ADMIN_USERS 推导。"
+          note={<InfoTip text="按用户名识别用户，支持预建账号并提前分配空间；平台管理员角色由配置文件 ADMIN_USERS 推导。" />}
          />
         <PageBody>
           <PageToolbar

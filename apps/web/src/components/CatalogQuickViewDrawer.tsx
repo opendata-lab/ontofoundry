@@ -242,7 +242,6 @@ export function CatalogQuickViewDrawer({
               <div>
                 <div className="mb-1 flex items-center justify-between">
                   <Text strong className="text-xs">核心属性</Text>
-                  <Text type="secondary" className="text-2xs">绿=已绑定 · 橙=待绑定</Text>
                 </div>
                 {loading ? (
                   <div className="flex items-center justify-center rounded-sm border border-rule-soft bg-rail py-4">
@@ -254,6 +253,7 @@ export function CatalogQuickViewDrawer({
                       <div key={property.id} role="listitem" className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-xs">
                         <span className="flex min-w-0 items-center gap-1.5">
                           <span
+                            title={binding ? "已绑定" : "待绑定"}
                             aria-label={binding ? "已绑定" : "待绑定"}
                             className={`size-1.5 flex-none rounded-full ${binding ? "bg-success" : "bg-warning"}`}
                           />

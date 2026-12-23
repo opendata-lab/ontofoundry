@@ -6,7 +6,7 @@ import type { DataJoin, LinkType } from "../../api/types";
 import { byId, effectiveProperties } from "../../lib/coreModel";
 import { diffLinkFields } from "../../lib/elementDiff";
 import { changeType, type PanelProps } from "../../lib/elementModel";
-import { ContentBlock, FormRow, SectionTitle } from "../layout";
+import { ContentBlock, FormRow, InfoTip, SectionTitle } from "../layout";
 import { DirtyFieldLabel } from "./ElementFormParts";
 import { RelationshipConnection } from "./RelationshipConnection";
 import { ElementInstances } from "./ElementInstances";
@@ -55,7 +55,7 @@ export function LinkOverviewPanel(props: PanelProps<LinkType> & {
   };
   return <div className="flex min-w-0 flex-col gap-4">
     <ContentBlock>
-      <SectionTitle title="基本信息" note={editing ? "橙点标记为已改动" : undefined} />
+      <SectionTitle title="基本信息" />
       {editing ? (
         <ProForm
           submitter={false}
@@ -113,7 +113,7 @@ export function LinkOverviewPanel(props: PanelProps<LinkType> & {
     </ContentBlock>
     <ContentBlock><RelationshipConnection key={`${type.id}:${editing ? "edit" : "read"}`} {...props} /></ContentBlock>
     {(type.data_join?.kind === "direct" || (editing && !type.data_join)) && <ContentBlock>
-      <SectionTitle title="关联属性" note="两端属性按顺序对应" />
+      <SectionTitle title="关联属性" note={<InfoTip text="两端属性按顺序对应" />} />
       {direct.source_property_ids.map((id, index) => <FormRow key={index}>
         {editing ? directProperty("source", index) : <Text>{propertyName(id)}</Text>}
         {editing ? <div className="flex min-w-0 items-center gap-2">

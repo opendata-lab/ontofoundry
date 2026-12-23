@@ -1,5 +1,5 @@
 import { ProTable, type ProColumns } from "@ant-design/pro-components";
-import { Alert, Button, Empty, Form, Input, InputNumber, Modal, Popconfirm, Select, Tag } from "antd";
+import { Alert, Button, Empty, Form, Input, InputNumber, Modal, Popconfirm, Select, Tag, Typography } from "antd";
 import { Database, Pencil, PlugZap, Search, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ApiError, catalogApi, workspaceRequest } from "../api/client";
@@ -252,7 +252,7 @@ export function DataConnections({ onReady }: { onReady?: (open: () => void) => v
           <StatusMark state="mapped" label={status} />
         </div>
       )}
-      <Panel footer="使用仅需查询权限的数据库账号。实例按需查询，不全量同步源数据。">
+      <Panel>
         <ProTable<DataConnection>
           rowKey="id"
           className="of-pro-table"
@@ -332,6 +332,9 @@ export function DataConnections({ onReady }: { onReady?: (open: () => void) => v
         onOk={() => form.submit()}
         destroyOnHidden
       >
+        <Typography.Paragraph type="secondary" className="mb-4 text-xs">
+          使用仅需查询权限的数据库账号。实例按需查询，不全量同步源数据。
+        </Typography.Paragraph>
         <Form<ConnectionForm>
           form={form}
           layout="vertical"

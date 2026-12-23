@@ -155,7 +155,7 @@
   /* U1 application chrome and the unchanged decorative brand geometry. */
   --app-min-width: 1100px;
   --app-header-height: 48px;
-  --app-search-trigger-width: 340px;
+  --app-search-trigger-width: 480px;
   --page-header-height: 48px;
   --panel-toolbar-height: 44px;
   --app-sidebar-collapsed: 56px;
@@ -360,6 +360,12 @@
     & .app-sidebar { padding-inline: var(--space-3xs); }
     & .app-nav-link { justify-content: center; padding-inline: 0; }
   }
+}
+
+/* Top bar: brand left, search centered on the page, workspace and user right. */
+.app-header-grid {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
 }
 
 .brand-mark {

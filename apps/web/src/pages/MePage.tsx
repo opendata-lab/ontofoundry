@@ -443,7 +443,7 @@ export function MePage() {
       <div className="flex h-full min-h-0 flex-col bg-canvas">
         {activeTab === "tokens" ? (
           <>
-            <PageHeader title="个人令牌" note="外部智能体网关使用的个人令牌。" />
+            <PageHeader title="个人令牌" />
           <PageBody>
             <div className="flex flex-col gap-4">
               <PageToolbar
@@ -494,7 +494,7 @@ export function MePage() {
           </>
         ) : (
           <>
-            <PageHeader title="个人信息" note="本人账号与所在空间的成员身份。" />
+            <PageHeader title="个人信息" />
           <PageBody>
             <Panel className="w-full max-w-settings">
               <PanelToolbar>

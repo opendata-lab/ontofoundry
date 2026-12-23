@@ -190,8 +190,8 @@ export function AppShell() {
       collapsed={collapsed}
       header={
         <>
-          <div className="flex min-w-0 items-center gap-6">
-            <Link to="/" className="flex shrink-0 items-center text-inherit">
+          <div className="app-header-grid w-full items-center gap-4">
+            <Link to="/" className="flex shrink-0 items-center justify-self-start text-inherit">
               <Brand />
             </Link>
             <button
@@ -206,10 +206,10 @@ export function AppShell() {
                 ⌘K
               </kbd>
             </button>
-          </div>
-          <div className="flex shrink-0 items-center gap-4 text-xs">
-            <WorkspaceSwitcher workspace={workspace} />
-            <UserMenu user={user} />
+            <div className="flex shrink-0 items-center gap-4 justify-self-end text-xs">
+              <WorkspaceSwitcher workspace={workspace} />
+              <UserMenu user={user} />
+            </div>
           </div>
         </>
       }
