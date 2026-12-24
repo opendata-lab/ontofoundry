@@ -115,8 +115,10 @@ test("builder keeps plan cards in conversation and persists splitter width", asy
   const viewBtn = conversation.getByRole("button", { name: "查看完整计划", exact: true });
   await expect(planBody).toBeVisible();
   const permissionSelect = conversation.getByRole("combobox", { name: "权限模式", exact: true });
-  await expect(permissionSelect).toHaveValue("plan");
-  await expect(permissionSelect.locator("option")).toHaveCount(2);
+  await expect(permissionSelect).toHaveAttribute("data-value", "plan");
+  await permissionSelect.click();
+  await expect(conversation.getByRole("listbox", { name: "权限模式" }).getByRole("option")).toHaveCount(2);
+  await permissionSelect.press("Escape");
 
   // Expanding the plan card stays inside the conversation without opening a right-hand PlanPanel.
   await planCard.hover();
@@ -392,16 +394,17 @@ test("builder resets permission mode to plan when opening an unexecuted historic
   await page.goto(`${base}/builder?session=new`);
   const conversation = page.locator("dataagent-conversation");
   const permissionSelect = conversation.getByRole("combobox", { name: "权限模式", exact: true });
-  await expect(permissionSelect).toHaveValue("plan");
-  await permissionSelect.selectOption("acceptEdits");
-  await expect(permissionSelect).toHaveValue("acceptEdits");
+  await expect(permissionSelect).toHaveAttribute("data-value", "plan");
+  await permissionSelect.click();
+  await conversation.getByRole("option", { name: /自动写入/ }).click();
+  await expect(permissionSelect).toHaveAttribute("data-value", "acceptEdits");
 
   await page.getByRole("button", { name: "历史会话", exact: true }).click();
   const history = page.getByRole("dialog", { name: "历史会话", exact: true });
   await history.getByRole("row").filter({ hasText: "供应商范围修订" }).click();
   await expect(history).not.toBeVisible();
   await expect(page).toHaveURL(new RegExp(`/builder\\?session=${REVIEW_SESSION_ID}$`));
-  await expect(permissionSelect).toHaveValue("plan");
+  await expect(permissionSelect).toHaveAttribute("data-value", "plan");
 });
 
 test("builder expands and approves a waiting_permission plan card inside the conversation", async ({ page }) => {
