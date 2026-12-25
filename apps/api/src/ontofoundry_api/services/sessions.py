@@ -596,6 +596,8 @@ def publish_session(
     space = db.scalar(
         select(WorkspaceRecord).where(WorkspaceRecord.id == workspace_id).with_for_update()
     )
+    if space is None or space.disabled_at is not None:
+        raise NotFoundError("没有找到该工作空间", code="WORKSPACE_NOT_FOUND")
     item = db.scalar(
         select(ModelingSessionRecord)
         .where(

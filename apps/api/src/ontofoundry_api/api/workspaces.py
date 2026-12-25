@@ -1,3 +1,5 @@
+from typing import Literal
+
 from fastapi import APIRouter, Depends, Query, Request, Response
 from sqlalchemy.orm import Session
 
@@ -17,12 +19,19 @@ from ontofoundry_api.contracts.users import (
 from ontofoundry_api.database import get_db
 from ontofoundry_api.domain.models import WorkspaceCreate
 from ontofoundry_api.services import gateway_records, users
-from ontofoundry_api.services.access import require_manage, require_read
+from ontofoundry_api.services.access import (
+    require_manage,
+    require_platform_admin,
+    require_read,
+)
 from ontofoundry_api.services.ontology_query import current_version, workspace_overview
 from ontofoundry_api.services.workspaces import (
     create_workspace,
+    delete_workspace,
+    disable_workspace,
     get_workspace,
     list_workspaces,
+    restore_workspace,
     workspace_summary,
 )
 
@@ -34,10 +43,13 @@ feedback_router = APIRouter(
 
 @router.get("", response_model=WorkspaceList)
 def list_all(
+    status: Literal["active", "disabled"] = Query(default="active"),
     session: Session = Depends(get_db),
     principal: Principal = Depends(current_principal),
 ) -> dict:
-    return {"items": list_workspaces(session, principal.id)}
+    if status == "disabled":
+        require_platform_admin(session, principal)
+    return {"items": list_workspaces(session, principal.id, status=status)}
 
 
 @router.post("", status_code=201, response_model=WorkspaceItem)
@@ -108,6 +120,43 @@ def overview(
 def update_space(workspace_id: str, body: SpaceUpdate, db: Session = Depends(get_db), user: Principal = Depends(current_principal)):
     require_manage(db, workspace_id, user)
     return users.update_workspace(db, workspace_id, body, user.id)
+
+
+@router.post("/{workspace_id}/disable", response_model=WorkspaceItem)
+def disable_space(
+    workspace_id: str,
+    session: Session = Depends(get_db),
+    principal: Principal = Depends(current_principal),
+) -> dict:
+    require_platform_admin(session, principal)
+    return disable_workspace(session, workspace_id, principal.id)
+
+
+@router.post("/{workspace_id}/restore", response_model=WorkspaceItem)
+def restore_space(
+    workspace_id: str,
+    session: Session = Depends(get_db),
+    principal: Principal = Depends(current_principal),
+) -> dict:
+    require_platform_admin(session, principal)
+    return restore_workspace(session, workspace_id, principal.id)
+
+
+@router.delete("/{workspace_id}", status_code=204)
+def remove_space(
+    workspace_id: str,
+    request: Request,
+    session: Session = Depends(get_db),
+    principal: Principal = Depends(current_principal),
+) -> Response:
+    require_platform_admin(session, principal)
+    delete_workspace(
+        session,
+        workspace_id,
+        data_dir=request.app.state.settings.data_dir,
+        actor_id=principal.id,
+    )
+    return Response(status_code=204)
 
 
 @router.get("/{workspace_id}/members", response_model=MemberList)

@@ -533,7 +533,7 @@ def resolve_modeling_session(
             status_code=404,
         )
     workspace = db.get(WorkspaceRecord, record.workspace_id)
-    if workspace is None:
+    if workspace is None or workspace.disabled_at is not None:
         raise NotFoundError("工作空间不存在", code="WORKSPACE_NOT_FOUND")
     creator = db.get(UserRecord, record.created_by)
     if creator is None:

@@ -170,6 +170,14 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     if (response.status === 401 && !AUTH_NO_REDIRECT_PATHS.has(path.split("?")[0])) {
       redirectToLogin();
     }
+    if (response.status === 404 && body.error?.code === "WORKSPACE_NOT_FOUND" && workspaceId) {
+      definitionReads.clear();
+      const pathname = window.location.pathname;
+      const prefix = `/workspaces/${workspaceId}`;
+      if (pathname === prefix || pathname.startsWith(`${prefix}/`)) {
+        navigation.assign("/");
+      }
+    }
     throw new ApiError(
       body.hint ? message + "\n" + body.hint : message,
       response.status,
@@ -248,12 +256,21 @@ export const api = {
   logout,
   oauthLoginUrl: (provider: string, returnTo = "/") =>
     `/api/v1/auth/login/${encodeURIComponent(provider)}${query({ return_to: returnTo })}`,
-  workspaces: () => request<Items<Workspace>>("/api/v1/workspaces"),
+  workspaces: (status?: "active" | "disabled") =>
+    request<Items<Workspace>>(
+      "/api/v1/workspaces" + query({ status: status === "disabled" ? "disabled" : undefined }),
+    ),
   createWorkspace: (payload: { name: string; slug: string; description: string }) =>
     request<Workspace>("/api/v1/workspaces", json("POST", payload)),
   workspace: (workspaceId: string) => request<Workspace>("/api/v1/workspaces/" + workspaceId),
   updateWorkspace: (workspaceId: string, body: UpdateWorkspaceRequest) =>
     request<Workspace>(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}`, json("PATCH", body)),
+  disableWorkspace: (workspaceId: string) =>
+    request<Workspace>(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/disable`, { method: "POST" }),
+  restoreWorkspace: (workspaceId: string) =>
+    request<Workspace>(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/restore`, { method: "POST" }),
+  deleteWorkspace: (workspaceId: string) =>
+    request<void>(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}`, { method: "DELETE" }),
   members: (workspaceId: string) =>
     request<Items<Member>>(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/members`),
   addMember: (workspaceId: string, body: AddMemberRequest) =>

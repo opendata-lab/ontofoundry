@@ -34,6 +34,8 @@ def connection_references(db, workspace_id, connection_id):
                 ))
 
     workspace = db.get(WorkspaceRecord, workspace_id)
+    if workspace is None or workspace.disabled_at is not None:
+        raise NotFoundError("没有找到该工作空间", code="WORKSPACE_NOT_FOUND")
     if workspace.current_version_id:
         version = db.scalar(select(OntologyVersionRecord).where(
             OntologyVersionRecord.workspace_id == workspace_id,

@@ -86,6 +86,7 @@ def directory(db, principal, *, members_only=False):
             OntologyVersionRecord,
             OntologyVersionRecord.id == WorkspaceRecord.current_version_id,
         )
+        .where(WorkspaceRecord.disabled_at.is_(None))
     )
     if members_only:
         query = query.where(WorkspaceMemberRecord.role.is_not(None))
@@ -128,6 +129,10 @@ def workspace_version(db, workspace_id, principal, context):
             "空间不存在或不可阅读", code="workspace_unavailable", status_code=404
         )
     space = db.get(WorkspaceRecord, workspace_id)
+    if space is None or space.disabled_at is not None:
+        raise ServiceError(
+            "空间不存在或不可阅读", code="workspace_unavailable", status_code=404
+        )
     number = None
     if space.current_version_id:
         number = db.scalar(select(OntologyVersionRecord.version_number).where(
