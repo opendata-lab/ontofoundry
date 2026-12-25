@@ -658,7 +658,7 @@ def test_postgres_cleanup_migration_guard_and_upgrade(postgres_cutover_database)
         )
         conn.exec_driver_sql("UPDATE proposal_items SET status = 'accepted' WHERE id = 'pg-item'")
 
-    upgrade("head")
+    upgrade("20261202_000001")
 
     module = _load_migration()
     with engine.connect() as conn:
