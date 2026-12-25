@@ -111,8 +111,8 @@ def get_import(db, workspace_id, adapter_id, import_id, *, lock=False):
 def preview_import(db, settings, workspace_id, actor_id, adapter_id, filename, raw):
     adapter = adapter_for(adapter_id)
     workspace = db.get(WorkspaceRecord, workspace_id)
-    if workspace is None:
-        raise NotFoundError("工作空间不存在")
+    if workspace is None or workspace.disabled_at is not None:
+        raise NotFoundError("工作空间不存在", code="WORKSPACE_NOT_FOUND")
     base = baseline(db, workspace)
     from ontofoundry_api.db_models import ConnectionRecord, MetadataSnapshotRecord
     from ontofoundry_api.services.metadata_sync import normalize_schema
@@ -467,6 +467,8 @@ def confirm_import(db, settings, workspace_id, actor_id, adapter_id, import_id, 
         .with_for_update()
         .execution_options(populate_existing=True)
     )
+    if workspace is None or workspace.disabled_at is not None:
+        raise NotFoundError("工作空间不存在", code="WORKSPACE_NOT_FOUND")
     record = get_import(db, workspace_id, adapter_id, import_id, lock=True)
     if record.preview_json.get("invalidated"):
         raise ServiceError(

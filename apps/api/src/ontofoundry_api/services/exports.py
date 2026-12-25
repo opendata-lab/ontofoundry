@@ -47,6 +47,8 @@ def export_snapshot(db, settings, workspace_id, adapter_id, version_id):
     adapter = adapter_for(adapter_id)
     version = current_version(db, workspace_id, version_id)
     workspace = db.get(WorkspaceRecord, workspace_id)
+    if workspace is None or workspace.disabled_at is not None:
+        raise NotFoundError("没有找到该工作空间", code="WORKSPACE_NOT_FOUND")
     model = CoreDraft.model_validate(snapshot_of(version))
     scopes = {}
     connection_names = {}

@@ -59,6 +59,8 @@ def list_feedback(db, workspace_id, principal, settings, *, cursor=None, limit=2
         ["feedback", workspace_id, authorization_fingerprint(db, workspace_id, principal)],
     )
     space = db.get(WorkspaceRecord, workspace_id)
+    if space is None or space.disabled_at is not None:
+        raise NotFoundError("没有找到该工作空间", code="WORKSPACE_NOT_FOUND")
     index = None
     if space and space.current_version_id:
         index = draft_index(read_context(current_version(db, workspace_id)).draft)

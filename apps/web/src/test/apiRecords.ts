@@ -61,6 +61,7 @@ export function workspace(extra: Partial<Workspace> = {}): Workspace {
     object_type_count: 0,
     link_type_count: 0,
     updated_at: "2026-10-16T08:00:00Z",
+    disabled_at: null,
     ...extra,
   };
 }
