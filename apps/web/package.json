@@ -20,7 +20,7 @@
     "@ant-design/icons": "^6.3.4",
     "@ant-design/pro-components": "^3.0.0",
     "@ant-design/x": "^2.10.0",
-    "@opendataagent/agent-conversation": "0.4.0",
+    "@opendataagent/agent-conversation": "0.8.0",
     "@xyflow/react": "^12.10.0",
     "antd": "^6.7.4",
     "dayjs": "1.11.23",

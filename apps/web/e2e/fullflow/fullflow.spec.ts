@@ -660,6 +660,15 @@ function pickSafeUndoCandidate(items: UnpublishedChangeItem[]): UnpublishedChang
   return pool[0];
 }
 
+/**
+ * SDK 0.6+ renders the permission mode as a listbox button (no native select):
+ * the trigger carries the current value in data-value, options appear on click.
+ */
+async function pickPermissionMode(trigger: Locator, value: string): Promise<void> {
+  await trigger.click();
+  await trigger.locator("xpath=..").locator(`[role="option"][data-value="${value}"]`).click();
+}
+
 test("OntoFoundry full-flow E2E (Steps 1-6 + Step 8 LAN IP)", async ({ page, browser }) => {
   const cfg = loadConfig();
   fs.mkdirSync(cfg.screenshots_dir, { recursive: true });
@@ -860,9 +869,9 @@ test("OntoFoundry full-flow E2E (Steps 1-6 + Step 8 LAN IP)", async ({ page, bro
     await newSessionBtn.click();
 
     const conv = page.locator("dataagent-conversation");
-    const permSelect = conv.locator('select[data-control="permission-mode"]');
+    const permSelect = conv.locator('[data-control="permission-mode"]');
     await expect(permSelect).toBeVisible({ timeout: 15_000 });
-    await expect(permSelect).toHaveValue("plan");
+    await expect(permSelect).toHaveAttribute("data-value", "plan");
 
     // Upload fictional business specification markdown using the "+" button
     const attachBtn = conv.locator('button[data-action="attach"]');
@@ -1130,9 +1139,9 @@ test("OntoFoundry full-flow E2E (Steps 1-6 + Step 8 LAN IP)", async ({ page, bro
   // =========================================================================
   await runStep(4, "切换自动写入模式，仅修改一个对象的说明", async (shots, questionCards) => {
     const conv = page.locator("dataagent-conversation");
-    const permSelect = conv.locator('select[data-control="permission-mode"]');
-    await permSelect.selectOption("acceptEdits");
-    await expect(permSelect).toHaveValue("acceptEdits");
+    const permSelect = conv.locator('[data-control="permission-mode"]');
+    await pickPermissionMode(permSelect, "acceptEdits");
+    await expect(permSelect).toHaveAttribute("data-value", "acceptEdits");
     shots.push(await snap("step4-01-autowrite-mode.png"));
 
     const before = await fetchUnpublishedChanges(page, cfg.base_url, workspaceId, mainSessionId);
@@ -1400,10 +1409,10 @@ test("OntoFoundry full-flow E2E (Steps 1-6 + Step 8 LAN IP)", async ({ page, bro
     await installConversationEventTracker(page);
 
     const convA = page.locator("dataagent-conversation:visible");
-    const permSelectA = convA.locator('select[data-control="permission-mode"]');
+    const permSelectA = convA.locator('[data-control="permission-mode"]');
     await expect(permSelectA).toBeVisible({ timeout: 15_000 });
-    await permSelectA.selectOption("acceptEdits");
-    await expect(permSelectA).toHaveValue("acceptEdits");
+    await pickPermissionMode(permSelectA, "acceptEdits");
+    await expect(permSelectA).toHaveAttribute("data-value", "acceptEdits");
 
     const beforeCompleteA = await getCompleteCount(page);
     await convA
@@ -1465,10 +1474,10 @@ test("OntoFoundry full-flow E2E (Steps 1-6 + Step 8 LAN IP)", async ({ page, bro
       await lanPage.waitForURL(/session=new(?:&|$)/, { timeout: 15_000 });
       await installConversationEventTracker(lanPage);
       const lanConv = lanPage.locator("dataagent-conversation:visible");
-      const permSelectB = lanConv.locator('select[data-control="permission-mode"]');
+      const permSelectB = lanConv.locator('[data-control="permission-mode"]');
       await expect(permSelectB).toBeVisible({ timeout: 15_000 });
-      await permSelectB.selectOption("acceptEdits");
-      await expect(permSelectB).toHaveValue("acceptEdits");
+      await pickPermissionMode(permSelectB, "acceptEdits");
+      await expect(permSelectB).toHaveAttribute("data-value", "acceptEdits");
 
       const beforeCompleteB = await getCompleteCount(lanPage);
       await lanConv
