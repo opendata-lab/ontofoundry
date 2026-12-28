@@ -2,14 +2,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import shutil
 from datetime import UTC, datetime
+from pathlib import Path
+from typing import Literal
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ontofoundry_api.db_models import (
+    Base,
     OntologyVersionRecord,
     UserRecord,
     WorkspaceMemberRecord,
@@ -23,6 +28,7 @@ from ontofoundry_api.services.identities import sync_identities
 from .errors import ConflictError, NotFoundError, PublishValidationError
 
 DEV_USER_ID = "00000000-0000-0000-0000-000000000001"
+logger = logging.getLogger("ontofoundry_api.request")
 
 
 def ensure_dev_user(session: Session) -> UserRecord:
@@ -117,6 +123,13 @@ def create_workspace(
 
 def get_workspace(session: Session, workspace_id: str) -> WorkspaceRecord:
     workspace = session.get(WorkspaceRecord, workspace_id)
+    if workspace is None or workspace.disabled_at is not None:
+        raise NotFoundError("没有找到该工作空间", code="WORKSPACE_NOT_FOUND")
+    return workspace
+
+
+def _get_workspace_any_status(session: Session, workspace_id: str) -> WorkspaceRecord:
+    workspace = session.get(WorkspaceRecord, workspace_id)
     if workspace is None:
         raise NotFoundError("没有找到该工作空间", code="WORKSPACE_NOT_FOUND")
     return workspace
@@ -144,6 +157,9 @@ def workspace_summary(session: Session, workspace: WorkspaceRecord, user_id: str
     if role is None and platform_admin(session, user_id):
         role = "admin"
     draft = read_context(version).snapshot if version else {}
+    disabled_at = workspace.disabled_at
+    if disabled_at is not None and disabled_at.tzinfo is None:
+        disabled_at = disabled_at.replace(tzinfo=UTC)
     return {
         "id": workspace.id,
         "slug": workspace.slug,
@@ -158,16 +174,113 @@ def workspace_summary(session: Session, workspace: WorkspaceRecord, user_id: str
         "object_type_count": len(draft.get("object_types", [])),
         "link_type_count": len(draft.get("link_types", [])),
         "updated_at": workspace.updated_at,
+        "disabled_at": disabled_at,
     }
 
 
-def list_workspaces(session: Session, user_id: str) -> list[dict]:
+def list_workspaces(
+    session: Session,
+    user_id: str,
+    *,
+    status: Literal["active", "disabled"] = "active",
+) -> list[dict]:
+    if status == "disabled":
+        workspaces = session.scalars(
+            select(WorkspaceRecord)
+            .where(WorkspaceRecord.disabled_at.is_not(None))
+            .order_by(WorkspaceRecord.disabled_at.desc(), WorkspaceRecord.updated_at.desc())
+        ).all()
+        return [workspace_summary(session, item, user_id) for item in workspaces]
     workspaces = session.scalars(
-        select(WorkspaceRecord).order_by(WorkspaceRecord.updated_at.desc())
+        select(WorkspaceRecord)
+        .where(WorkspaceRecord.disabled_at.is_(None))
+        .order_by(WorkspaceRecord.updated_at.desc())
     ).all()
     from ontofoundry_api.services.access import can_read_workspace
 
-    return [workspace_summary(session, item, user_id) for item in workspaces if can_read_workspace(session, item.id, user_id)]
+    return [
+        workspace_summary(session, item, user_id)
+        for item in workspaces
+        if can_read_workspace(session, item.id, user_id)
+    ]
+
+
+def disable_workspace(session: Session, workspace_id: str, user_id: str) -> dict:
+    workspace = _get_workspace_any_status(session, workspace_id)
+    if workspace.disabled_at is None:
+        workspace.disabled_at = datetime.now(UTC)
+        session.commit()
+    logger.info("workspace disabled workspace_id=%s actor_id=%s", workspace.id, user_id)
+    return workspace_summary(session, workspace, user_id)
+
+
+def restore_workspace(session: Session, workspace_id: str, user_id: str) -> dict:
+    workspace = _get_workspace_any_status(session, workspace_id)
+    if workspace.disabled_at is not None:
+        workspace.disabled_at = None
+        session.commit()
+    logger.info("workspace restored workspace_id=%s actor_id=%s", workspace.id, user_id)
+    return workspace_summary(session, workspace, user_id)
+
+
+def purge_workspace_rows(session: Session, workspace_id: str) -> dict[str, int]:
+    """Delete all rows owned by one workspace in reverse FK order within the current transaction."""
+    tables = Base.metadata.sorted_tables
+    owned = {table.name for table in tables if "workspace_id" in table.c}
+    counts: dict[str, int] = {}
+    for table in reversed(tables):
+        if table.name == "workspaces":
+            continue
+        if "workspace_id" in table.c:
+            result = session.execute(delete(table).where(table.c.workspace_id == workspace_id))
+        else:
+            # Rows reachable only through a workspace-owned parent.
+            links = [
+                (fk.parent, fk.column.table)
+                for fk in table.foreign_keys
+                if fk.column.table.name in owned
+            ]
+            if not links:
+                continue
+            column, parent = links[0]
+            result = session.execute(
+                delete(table).where(
+                    column.in_(select(parent.c.id).where(parent.c.workspace_id == workspace_id))
+                )
+            )
+        if result.rowcount:
+            counts[table.name] = result.rowcount
+    deleted = session.execute(
+        delete(WorkspaceRecord.__table__).where(WorkspaceRecord.id == workspace_id)
+    )
+    if deleted.rowcount:
+        counts["workspaces"] = deleted.rowcount
+    return counts
+
+
+def delete_workspace(
+    session: Session,
+    workspace_id: str,
+    *,
+    data_dir: Path | None = None,
+    actor_id: str | None = None,
+    require_disabled: bool = True,
+) -> dict[str, int]:
+    workspace = _get_workspace_any_status(session, workspace_id)
+    if require_disabled and workspace.disabled_at is None:
+        raise ConflictError("请先停用该工作空间，再彻底删除", code="WORKSPACE_NOT_DISABLED")
+    target_id = workspace.id
+    counts = purge_workspace_rows(session, target_id)
+    session.commit()
+    session.expire_all()
+    # Remove disk files only after the database transaction commits (WD-05).
+    if data_dir is not None:
+        root = Path(data_dir).resolve()
+        target_dir = (root / target_id).resolve()
+        if target_dir.parent == root and target_dir.exists():
+            shutil.rmtree(target_dir)
+    logger.info("workspace deleted workspace_id=%s actor_id=%s", target_id, actor_id or "")
+    return counts
 
 
 def list_accessible_workspaces(

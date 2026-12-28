@@ -13,7 +13,7 @@ const workspace: Workspace = {
   id: "ws-shell-demo", name: "星河示例空间", slug: "xinghe-demo", description: "虚构示例",
   current_version: 1, version_id: "version-demo", is_public: false, role: "admin",
   visibility: "member", version_sha256: "demo-sha", object_type_count: 0, link_type_count: 0,
-  updated_at: "2026-10-17T00:00:00Z",
+  updated_at: "2026-10-17T00:00:00Z", disabled_at: null,
 };
 const user: User = {
   id: "user-demo", username: "linxiao", display_name: "林晓", email: null,

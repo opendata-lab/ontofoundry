@@ -123,4 +123,45 @@ describe("auth client and 401 handling", () => {
     await expect(logout()).resolves.toBeUndefined();
     expect(fetcher).toHaveBeenCalledTimes(3);
   });
+
+  it("redirects to / on 404 WORKSPACE_NOT_FOUND while viewing that workspace", async () => {
+    const assignSpy = vi.spyOn(navigation, "assign").mockImplementation(() => {});
+    const clearSpy = vi.spyOn(definitionReads, "clear");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({ error: { code: "WORKSPACE_NOT_FOUND", message: "没有找到该工作空间" } }),
+          { status: 404 },
+        ),
+      ),
+    );
+
+    await expect(api.workspace("ws-demo")).rejects.toMatchObject({
+      status: 404,
+      code: "WORKSPACE_NOT_FOUND",
+    });
+    expect(clearSpy).toHaveBeenCalled();
+    expect(assignSpy).toHaveBeenCalledWith("/");
+  });
+
+  it("does not redirect on 404 WORKSPACE_NOT_FOUND when already on /", async () => {
+    window.history.replaceState({}, "", "/");
+    const assignSpy = vi.spyOn(navigation, "assign").mockImplementation(() => {});
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({ error: { code: "WORKSPACE_NOT_FOUND", message: "没有找到该工作空间" } }),
+          { status: 404 },
+        ),
+      ),
+    );
+
+    await expect(api.disableWorkspace("ws-demo")).rejects.toMatchObject({
+      status: 404,
+      code: "WORKSPACE_NOT_FOUND",
+    });
+    expect(assignSpy).not.toHaveBeenCalled();
+  });
 });

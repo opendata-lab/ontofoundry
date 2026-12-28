@@ -178,6 +178,7 @@ const FIXTURE_WORKSPACE: Workspace = {
   version_id: "ver-visual-demo-3",
   version_sha256: "a".repeat(64),
   updated_at: "2026-10-16T08:00:00Z",
+  disabled_at: null,
   is_public: false,
   role: "admin",
   visibility: "member",

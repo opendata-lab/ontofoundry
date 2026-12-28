@@ -46,8 +46,8 @@ def lock_workspace(db, workspace_id):
         .with_for_update()
         .execution_options(populate_existing=True)
     )
-    if row is None:
-        raise NotFoundError("工作空间不存在")
+    if row is None or row.disabled_at is not None:
+        raise NotFoundError("工作空间不存在", code="WORKSPACE_NOT_FOUND")
     return row
 
 
@@ -506,6 +506,8 @@ def write(
 
 def published_model(db, workspace_id):
     space = db.get(WorkspaceRecord, workspace_id)
+    if space is None or space.disabled_at is not None:
+        raise NotFoundError("工作空间不存在", code="WORKSPACE_NOT_FOUND")
     version = (
         db.get(OntologyVersionRecord, space.current_version_id)
         if space.current_version_id

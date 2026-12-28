@@ -23,17 +23,31 @@ def _id(principal):
     return principal if isinstance(principal, str) else principal.id
 
 
-def can_read_workspace(db, workspace_id, principal):
+def _active_workspace(db, workspace_id):
     space = db.get(WorkspaceRecord, str(workspace_id))
+    return space if space is not None and space.disabled_at is None else None
+
+
+def can_read_workspace(db, workspace_id, principal):
+    space = _active_workspace(db, workspace_id)
     return bool(space and (platform_admin(db, principal) or space.is_public or membership_role(db, str(workspace_id), _id(principal))))
 
 
 def can_edit_workspace(db, workspace_id, principal):
+    if _active_workspace(db, workspace_id) is None:
+        return False
     return platform_admin(db, principal) or membership_role(db, str(workspace_id), _id(principal)) in {"admin", "member"}
 
 
 def can_manage_workspace(db, workspace_id, principal):
+    if _active_workspace(db, workspace_id) is None:
+        return False
     return platform_admin(db, principal) or membership_role(db, str(workspace_id), _id(principal)) == "admin"
+
+
+def require_platform_admin(db, principal):
+    if not platform_admin(db, principal):
+        raise ForbiddenError("需要平台管理员权限", code="PLATFORM_ADMIN_REQUIRED")
 
 
 def require_read(db, workspace_id, principal):

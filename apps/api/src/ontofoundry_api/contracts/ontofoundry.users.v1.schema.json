@@ -542,6 +542,19 @@
           "title": "Description",
           "type": "string"
         },
+        "disabled_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Disabled At"
+        },
         "id": {
           "title": "Id",
           "type": "string"

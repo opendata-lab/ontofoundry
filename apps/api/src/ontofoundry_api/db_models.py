@@ -52,6 +52,7 @@ class WorkspaceRecord(Base):
     created_by: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
     instance_change_sequence: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     current_version_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    disabled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, nullable=False
     )

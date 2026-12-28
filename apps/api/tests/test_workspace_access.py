@@ -79,6 +79,8 @@ MANAGE = [("GET", W + "/feedback"), ("GET", W + "/members"), ("GET", W + "/users
 # and material deletion (design UM-08).
 MANAGE_WRITES = [("POST", W + "/connections"), ("PATCH", W + "/connections/{connection_id}"),
                  ("DELETE", W + "/connections/{connection_id}"), ("DELETE", W + "/materials/{material_id}")]
+# Platform-admin-only workspace lifecycle routes (design WD-03).
+PLATFORM_ADMIN = [("POST", W + "/disable"), ("POST", W + "/restore"), ("DELETE", W)]
 # GET MCP is a protocol-level 405, not a data read.
 SPECIAL = [("GET", ONTOLOGY_ROOT + "/mcp")]
 
@@ -260,7 +262,7 @@ def minimal(schema, definitions):
 def test_every_write_route_denies_nonmembers_and_viewers_allows_editors_and_platform_admins(matrix, monkeypatch):
     data, client = matrix, matrix["client"]
     routes = workspace_routes(client)
-    writes = [r for r in routes if route_key(r) not in READS + MANAGE + SPECIAL]
+    writes = [r for r in routes if route_key(r) not in READS + MANAGE + PLATFORM_ADMIN + SPECIAL]
     assert writes
     for role, admin in [(None, False), ("viewer", False), ("member", False), (None, True)]:
         actor(data, role, admin=admin)
@@ -289,7 +291,7 @@ def test_every_write_route_denies_nonmembers_and_viewers_allows_editors_and_plat
 
 def test_route_inventory_cannot_silently_omit_new_workspace_endpoints(client):
     actual = {route_key(r) for r in workspace_routes(client)}
-    assert set(READS + MANAGE + MANAGE_WRITES + SPECIAL) <= actual
+    assert set(READS + MANAGE + MANAGE_WRITES + PLATFORM_ADMIN + SPECIAL) <= actual
     # Every non-special route must declare a shared gate as its first statement.
     for route in workspace_routes(client):
         key = route_key(route)
@@ -299,7 +301,15 @@ def test_route_inventory_cannot_silently_omit_new_workspace_endpoints(client):
         statements = [s for s in node.body if not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant) and isinstance(s.value.value, str))]
         call = statements[0].value
         assert isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
-        expected = "require_manage" if key in MANAGE + MANAGE_WRITES else "require_read" if key in READS else "require_edit"
+        expected = (
+            "require_platform_admin"
+            if key in PLATFORM_ADMIN
+            else "require_manage"
+            if key in MANAGE + MANAGE_WRITES
+            else "require_read"
+            if key in READS
+            else "require_edit"
+        )
         assert call.func.id == expected, (key, call.func.id, expected)
 
 

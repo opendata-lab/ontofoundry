@@ -41,8 +41,8 @@ def membership(db, workspace_id, user_id, role, *, create_only=False):
         .where(WorkspaceRecord.id == workspace_id)
         .with_for_update()
     )
-    if space is None:
-        get_workspace(db, workspace_id)
+    if space is None or space.disabled_at is not None:
+        raise NotFoundError("没有找到该工作空间", code="WORKSPACE_NOT_FOUND")
     user = get_user(db, user_id)
     target = db.scalar(
         select(WorkspaceMemberRecord)
@@ -104,7 +104,10 @@ def user_workspaces(db, user_id, *, visibility=False):
     rows = db.execute(
         select(WorkspaceRecord, WorkspaceMemberRecord.role)
         .join(WorkspaceMemberRecord, WorkspaceMemberRecord.workspace_id == WorkspaceRecord.id)
-        .where(WorkspaceMemberRecord.user_id == user_id)
+        .where(
+            WorkspaceMemberRecord.user_id == user_id,
+            WorkspaceRecord.disabled_at.is_(None),
+        )
         .order_by(WorkspaceRecord.name)
     )
     return [
@@ -188,7 +191,11 @@ def create_user(db, body, config, *, dev_mode=False):
 def all_workspaces(db):
     return [
         {"id": space.id, "name": space.name, "is_public": space.is_public}
-        for space in db.scalars(select(WorkspaceRecord).order_by(WorkspaceRecord.name))
+        for space in db.scalars(
+            select(WorkspaceRecord)
+            .where(WorkspaceRecord.disabled_at.is_(None))
+            .order_by(WorkspaceRecord.name)
+        )
     ]
 
 

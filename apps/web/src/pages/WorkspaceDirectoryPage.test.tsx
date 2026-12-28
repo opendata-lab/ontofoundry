@@ -15,6 +15,9 @@ vi.mock("../api/client", async (importOriginal) => {
       workspaces: vi.fn(),
       me: vi.fn(),
       createWorkspace: vi.fn(),
+      disableWorkspace: vi.fn(),
+      restoreWorkspace: vi.fn(),
+      deleteWorkspace: vi.fn(),
       logout: vi.fn(),
     },
   };
@@ -92,4 +95,122 @@ it("creates a workspace and enters its ontology view", async () => {
   fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "创建工作空间" }));
   await waitFor(() => expect(router.state.location.pathname).toBe("/workspaces/w-new/view"));
   expect(api.createWorkspace).toHaveBeenCalledWith({ name: "青禾示例空间", slug: "qinghe-demo", description: "" });
+});
+
+it("hides disabled filter and lifecycle actions for non-platform-admins", async () => {
+  show();
+  expect(await screen.findByRole("link", { name: /^星河示例空间/ })).toBeInTheDocument();
+  expect(screen.queryByText("已停用")).toBeNull();
+  expect(screen.queryByRole("button", { name: "停用" })).toBeNull();
+});
+
+it("U1: platform admin disables a workspace and views it in the disabled filter", async () => {
+  const activeSpace = workspace({ id: "w-xingfan", name: "星帆测试空间" });
+  const keepSpace = workspace({ id: "w-keep", name: "云杉示例空间" });
+  const disabledSpace = workspace({
+    id: "w-xingfan",
+    name: "星帆测试空间",
+    disabled_at: "2026-12-25T10:00:00Z",
+  });
+  vi.mocked(api.me).mockResolvedValue({
+    id: "u1",
+    username: "admin",
+    display_name: "管理员",
+    email: null,
+    is_platform_admin: true,
+    local_account: true,
+  });
+  vi.mocked(api.workspaces)
+    .mockResolvedValueOnce({ items: [activeSpace, keepSpace] })
+    .mockResolvedValueOnce({ items: [keepSpace] })
+    .mockResolvedValueOnce({ items: [disabledSpace] });
+  vi.mocked(api.disableWorkspace).mockResolvedValue(disabledSpace);
+
+  show();
+  const row = (await screen.findByRole("link", { name: /^星帆测试空间/ })).closest("tr");
+  expect(row).not.toBeNull();
+  fireEvent.click(within(row!).getByRole("button", { name: "停用" }));
+
+  const dialog = await screen.findByRole("dialog", { name: "停用工作空间" });
+  fireEvent.click(within(dialog).getByRole("button", { name: "确认停用" }));
+
+  await waitFor(() => expect(api.disableWorkspace).toHaveBeenCalledWith("w-xingfan"));
+  await waitFor(() => expect(screen.queryByRole("link", { name: /^星帆测试空间/ })).toBeNull());
+
+  fireEvent.click(screen.getByText("已停用"));
+  await waitFor(() => expect(api.workspaces).toHaveBeenCalledWith("disabled"));
+  expect(await screen.findByText("星帆测试空间")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "恢复" })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "彻底删除" })).toBeInTheDocument();
+});
+
+it("U2: platform admin restores a disabled workspace", async () => {
+  const disabledSpace = workspace({
+    id: "w-xingfan",
+    name: "星帆测试空间",
+    disabled_at: "2026-12-25T10:00:00Z",
+  });
+  vi.mocked(api.me).mockResolvedValue({
+    id: "u1",
+    username: "admin",
+    display_name: "管理员",
+    email: null,
+    is_platform_admin: true,
+    local_account: true,
+  });
+  vi.mocked(api.workspaces)
+    .mockResolvedValueOnce({ items: [] })
+    .mockResolvedValueOnce({ items: [disabledSpace] })
+    .mockResolvedValueOnce({ items: [] });
+  vi.mocked(api.restoreWorkspace).mockResolvedValue(workspace({ id: "w-xingfan", name: "星帆测试空间" }));
+
+  show();
+  await screen.findByText("已停用");
+  fireEvent.click(screen.getByText("已停用"));
+  const restoreButton = await screen.findByRole("button", { name: "恢复" });
+  fireEvent.click(restoreButton);
+
+  await waitFor(() => expect(api.restoreWorkspace).toHaveBeenCalledWith("w-xingfan"));
+  await waitFor(() => expect(screen.getByText("没有已停用的工作空间。")).toBeInTheDocument());
+});
+
+it("U3: platform admin permanently deletes a disabled workspace only after typing its exact name", async () => {
+  const disabledSpace = workspace({
+    id: "w-xingfan",
+    name: "星帆测试空间",
+    disabled_at: "2026-12-25T10:00:00Z",
+  });
+  vi.mocked(api.me).mockResolvedValue({
+    id: "u1",
+    username: "admin",
+    display_name: "管理员",
+    email: null,
+    is_platform_admin: true,
+    local_account: true,
+  });
+  vi.mocked(api.workspaces)
+    .mockResolvedValueOnce({ items: [] })
+    .mockResolvedValueOnce({ items: [disabledSpace] })
+    .mockResolvedValueOnce({ items: [] });
+  vi.mocked(api.deleteWorkspace).mockResolvedValue(undefined);
+
+  show();
+  await screen.findByText("已停用");
+  fireEvent.click(screen.getByText("已停用"));
+  fireEvent.click(await screen.findByRole("button", { name: "彻底删除" }));
+
+  const dialog = await screen.findByRole("dialog", { name: "彻底删除工作空间" });
+  const confirmButton = within(dialog).getByRole("button", { name: "彻底删除" });
+  const input = within(dialog).getByRole("textbox", { name: "确认空间名称" });
+  expect(confirmButton).toBeDisabled();
+
+  fireEvent.change(input, { target: { value: "星帆测试" } });
+  expect(confirmButton).toBeDisabled();
+
+  fireEvent.change(input, { target: { value: "星帆测试空间" } });
+  expect(confirmButton).toBeEnabled();
+
+  fireEvent.click(confirmButton);
+  await waitFor(() => expect(api.deleteWorkspace).toHaveBeenCalledWith("w-xingfan"));
+  await waitFor(() => expect(screen.getByText("没有已停用的工作空间。")).toBeInTheDocument());
 });

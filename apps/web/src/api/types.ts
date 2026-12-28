@@ -200,6 +200,7 @@ export type Workspace = {
   object_type_count: number;
   link_type_count: number;
   updated_at: ISOTime;
+  disabled_at: ISOTime | null;
 };
 
 export type UpdateWorkspaceRequest = {

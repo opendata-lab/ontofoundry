@@ -138,6 +138,7 @@ class WorkspaceItem(Contract):
     object_type_count: int
     link_type_count: int
     updated_at: datetime
+    disabled_at: datetime | None = None
 
 
 class WorkspaceList(Contract):
